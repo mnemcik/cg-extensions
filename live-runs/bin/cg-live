@@ -185,9 +185,13 @@ live_run() {
   for f in "$events" "$cmdlog"; do
     if [ -e "$f" ] || [ -L "$f" ]; then die "cannot write logs in $dir: $f already exists"; fi
   done
+  # latest.* must be a symlink or missing: ln -sfn would put the link inside a directory.
+  for f in "$dir/latest.events.jsonl" "$dir/latest.cmd.log"; do
+    if [ -e "$f" ] && ! [ -L "$f" ]; then die "cannot write logs in $dir: $f exists and is not a symlink"; fi
+  done
   ( umask 077; set -C; : > "$events" && : > "$cmdlog" ) 2>/dev/null || die "cannot write logs in $dir"
-  ln -sfn "$events" "$dir/latest.events.jsonl"
-  ln -sfn "$cmdlog" "$dir/latest.cmd.log"
+  ln -sfn "$events" "$dir/latest.events.jsonl" && ln -sfn "$cmdlog" "$dir/latest.cmd.log" \
+    || die "cannot update the latest.* links in $dir"
   echo "cg live: $label -> $base.{events.jsonl,cmd.log}" >&2
   open_viewer
 

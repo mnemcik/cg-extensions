@@ -249,6 +249,15 @@ contains "existing symlink" "$(cat "$T/sy.err")" "already exists"
 [ -e "$T/args" ] && bad "existing symlink: claude started" || ok
 ls "$T/fifo" | grep -q -- '-sy.events.jsonl$' && bad "existing symlink: events file created" || ok
 
+# a non-symlink at a latest.* name (e.g. a directory left from when the log directory was shared) is refused
+mkdir -p "$T/lat/latest.cmd.log"; chmod 700 "$T/lat"
+rm -f "$T/args"
+expect "latest.* is a directory" 2 env CG_LIVE_DIR="$T/lat" "$LIVE" run r -- x
+contains "latest.* is a directory" "$err" "is not a symlink"
+[ -e "$T/args" ] && bad "latest.* is a directory: claude started" || ok
+[ -z "$(ls -A "$T/lat/latest.cmd.log")" ] && ok || bad "latest.* is a directory: link put inside it"
+[ -z "$(ls "$T/lat" | grep -E '\.events\.jsonl$|\.cmd\.log$' | grep -v '^latest')" ] && ok || bad "latest.* is a directory: run files created"
+
 # a path with a newline is refused ($(…) would strip a trailing one)
 rm -f "$T/args"
 expect "newline in path" 2 env CG_LIVE_DIR="$T/runs
