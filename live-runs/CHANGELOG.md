@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- **Fixed (security):** `cg live run` refuses a log directory that group or others can write to, or one with a directory above it that isn't owned by you or root, or that others can write to without the sticky bit (as `/tmp` has). In such a directory another local user could read the transcripts and command output or point `latest.*` at another file. The refusal (exit 2, before `claude` starts, nothing written) names the directory and the fix: `chmod go-w <dir>` for a directory of yours, otherwise a directory of your own (unset `CG_LIVE_DIR` for the default `~/.cache/cg-live/`, or `mkdir -m 700 <dir>`). A check that can't be completed refuses too. If you logged runs in such a directory, check it and delete the old runs there.
+- **Changed:** `cg live watch` without a file runs the same check, and refuses when the log directory doesn't exist yet (start a run first; the tmux split is unaffected). A log directory cg live creates is `700` at every level; an existing file with a run's name is never reused.
+
 ## 0.2.0
 
 - **Changed (breaking): requires cg 2.0.** The manifest is v2 and declares its commands (`live`, `live run`, `live watch`) with `commands` instead of `subcommands`; cg 1.x refuses to install it. Update cg on every machine that shares the workspace first (`cg update upgrade`, or `brew upgrade --cask cg` for a Homebrew install), then run `cg extension update` and commit.

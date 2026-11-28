@@ -19,10 +19,15 @@
 #       --until-pane ID: exit when that tmux pane closes (the split viewer uses
 #       it, so quitting the agent also ends the viewer and the session).
 #       WATCH_LINES (default 12): lines per tool result; WATCH_THINKING=1: thinking.
-#   Logs hold full transcripts and command output: a directory cg live creates
-#   gets mode 700 (an existing one keeps its own), every log file 600; nothing
-#   removes old runs.
+#   Logs hold full transcripts and command output, so the log directory must be
+#   yours and not writable by group or others, with every directory above it
+#   owned by you or root and not writable by others unless sticky (like /tmp).
+#   Otherwise cg live refuses (exit 2) before anything is written, and says how
+#   to fix it. A directory cg live creates gets mode 700 at every level; an
+#   existing one keeps its own mode; every log file is 600; nothing removes old
+#   runs.
 set -uo pipefail
+unset CDPATH
 
 here="$(cd "$(dirname "$0")" && pwd)"
 tmux_bin="${CG_LIVE_TMUX:-tmux}"
@@ -30,6 +35,85 @@ dir="${CG_LIVE_DIR:-$HOME/.cache/cg-live}"
 
 die() { echo "cg live: $*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but not on PATH"; }
+
+# ---------------------------------------------------------------- log directory
+# Another user who can write to the log directory, or replace a directory above
+# it, could read the transcripts or point latest.* elsewhere. So the directory is
+# resolved once to its physical path and checked; a check that can't be
+# completed refuses too (fail closed). Mode bits only: ACLs are not inspected.
+
+# has <path> <find predicates…>: 0 when the path matches, 1 when not, 2 on error.
+has() {
+  local p=$1 out; shift
+  out=$(find "$p" -prune "$@" -print 2>/dev/null) || return 2
+  [ -n "$out" ]
+}
+
+refuse() {  # refuse <path> <reason> mine|other
+  local fix
+  if [ "$3" = mine ]; then
+    fix="chmod go-w '$1'"
+  else
+    fix="use a directory of your own: unset CG_LIVE_DIR for the default ~/.cache/cg-live, or create one with 'mkdir -m 700 <dir>' under directories only you or root can change"
+  fi
+  die "refusing log directory $dir: $1 $2 (the logs hold full transcripts); fix: $fix"
+}
+
+incomplete() { die "refusing log directory $dir: the check could not be completed for $1"; }
+
+# check_parent <physical path>: owned by you or root; not writable by group or
+# others, unless sticky.
+check_parent() {
+  local p=$1 owner=mine rc
+  if ! [ -O "$p" ]; then
+    has "$p" -user 0; rc=$?
+    [ "$rc" = 2 ] && incomplete "$p"
+    [ "$rc" = 0 ] || refuse "$p" "(a directory above it) is not owned by you or root" other
+    owner=other
+  fi
+  has "$p" \( -perm -020 -o -perm -002 \); rc=$?
+  [ "$rc" = 2 ] && incomplete "$p"
+  [ "$rc" = 1 ] && return 0
+  has "$p" -perm -1000; rc=$?
+  [ "$rc" = 2 ] && incomplete "$p"
+  [ "$rc" = 0 ] || refuse "$p" "(a directory above it) is writable by group or others and not sticky" "$owner"
+}
+
+check_parents() {  # every directory above a physical path, up to /
+  local a=$1
+  while [ "$a" != / ]; do
+    a=$(dirname "$a")
+    check_parent "$a"
+  done
+}
+
+physical() { (cd -P -- "$1" 2>/dev/null && pwd -P); }
+
+# secure_dir run|watch: check (and for run, create) the log directory, then set
+# dir to its physical path; everything after uses only that path.
+secure_dir() {
+  local p=$dir phys rc
+  if [ "$1" = run ] && ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
+    # Check the deepest part that exists before creating anything below it.
+    while ! [ -e "$p" ] && ! [ -L "$p" ]; do p=$(dirname "$p"); done
+    [ -d "$p" ] || refuse "$p" "is not a directory" other
+    phys=$(physical "$p") || incomplete "$p"
+    check_parent "$phys"
+    check_parents "$phys"
+    ( umask 077; mkdir -p -- "$dir" ) || die "cannot create $dir"
+  fi
+  if [ "$1" = watch ] && ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
+    die "no log directory yet at $dir; start a run first (cg live run)"
+  fi
+  [ -d "$dir" ] || refuse "$dir" "is not a directory" other
+  phys=$(physical "$dir") || incomplete "$dir"
+  [ -O "$phys" ] || refuse "$phys" "is not owned by you" other
+  has "$phys" \( -perm -020 -o -perm -002 \); rc=$?
+  [ "$rc" = 2 ] && incomplete "$phys"
+  [ "$rc" = 0 ] && refuse "$phys" "is writable by group or others" mine
+  check_parents "$phys"
+  dir=$phys
+}
 
 usage() {
   cat >&2 <<'U'
@@ -49,13 +133,14 @@ live_run() {
   label=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-')
   shift
   # Private logs, without changing the umask claude and its tools run with.
-  # A directory that already exists keeps its mode (it may be shared on purpose).
-  [ -d "$dir" ] || { mkdir -p "$dir" && chmod 700 "$dir"; } || die "cannot create $dir"
+  # A directory that already exists keeps its mode; an unsafe one is refused.
+  secure_dir run
   local base events cmdlog
   base="$dir/$(date +%Y%m%d-%H%M%S)-$$-$label"
   events="$base.events.jsonl"
   cmdlog="$base.cmd.log"
-  ( umask 077; : > "$events" && : > "$cmdlog" ) || die "cannot write logs in $dir"
+  # noclobber: an existing file of that name is never reused.
+  ( umask 077; set -C; : > "$events" && : > "$cmdlog" ) 2>/dev/null || die "cannot write logs in $dir"
   ln -sfn "$events" "$dir/latest.events.jsonl"
   ln -sfn "$cmdlog" "$dir/latest.cmd.log"
   echo "cg live: $label -> $base.{events.jsonl,cmd.log}" >&2
@@ -153,6 +238,8 @@ live_watch() {
     esac
   done
   local events="" cmdlog=""
+  # The default follows latest.*: only from a log directory that passes the check.
+  [ $# -eq 0 ] && secure_dir watch
   if [ "$mode" = cmds ]; then
     cmdlog="${1:-$dir/latest.cmd.log}"
   else

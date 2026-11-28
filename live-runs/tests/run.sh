@@ -13,7 +13,8 @@ LIVE="$here/../bin/cg-live"
 TEE="$here/../bin/cg-live-tee"
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/cg-live-test.XXXXXX")
-trap 'rm -rf "$T"' EXIT
+trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
+P=$(cd -P "$T" && pwd -P)   # physical path: on macOS $TMPDIR is under /var -> /private/var
 
 pass=0 fail=0
 ok()  { pass=$((pass + 1)); }
@@ -139,6 +140,96 @@ expect "existing dir" 3 env CG_LIVE_DIR="$T/shared" "$LIVE" run keep -- x
 [ "$(mode "$T/shared")" = 755 ] && ok || bad "existing log dir changed to $(mode "$T/shared"), want it kept at 755"
 [ "$(mode "$(readlink "$T/shared/latest.events.jsonl")")" = 600 ] && ok || bad "log file in an existing dir is not 600"
 
+# --- an unsafe log directory is refused: exit 2, claude not started, nothing written ---
+root=0; [ "$(id -u)" = 0 ] && root=1
+# after_refusal <name> <dir>: run after `expect … 2 …`; nothing on stdout, claude
+# not started, no log file or latest.* link in <dir>.
+after_refusal() {
+  [ -z "$out" ] && ok || bad "$1: stdout not empty: $out"
+  [ -e "$T/args" ] && bad "$1: claude started" || ok
+  if [ -d "$2" ]; then
+    [ -z "$(ls -A "$2" | grep -E '\.events\.jsonl$|\.cmd\.log$|^latest\.')" ] && ok || bad "$1: log files left: $(ls -A "$2")"
+  fi
+}
+refused() {  # refused <name> <dir> <expected text…>: a run with CG_LIVE_DIR=<dir>
+  local name=$1 d=$2; shift 2
+  rm -f "$T/args"
+  expect "$name" 2 env CG_LIVE_DIR="$d" "$LIVE" run r -- x
+  after_refusal "$name" "$d"
+  local s; for s in "$@"; do contains "$name" "$err" "$s"; done
+}
+
+mkdir "$T/w777" "$T/w775"; chmod 777 "$T/w777"; chmod 775 "$T/w775"
+refused "777 dir" "$T/w777" "$P/w777 is writable by group or others" "chmod go-w '$P/w777'"
+[ "$(mode "$T/w777")" = 777 ] && ok || bad "refused dir mode changed to $(mode "$T/w777")"
+refused "775 dir" "$T/w775" "$P/w775 is writable by group or others" "chmod go-w '$P/w775'"
+
+mkdir -p "$T/open/mine"; chmod 700 "$T/open/mine"; chmod 777 "$T/open"
+refused "dir under a 777 parent" "$T/open/mine" "$P/open (a directory above it) is writable by group or others and not sticky" "chmod go-w '$P/open'"
+refused "missing dir under a 777 parent" "$T/open/missing" "$P/open (a directory above it)"
+[ -e "$T/open/missing" ] && bad "refused run created the missing dir" || ok
+chmod 755 "$T/open"
+
+if [ "$root" = 0 ]; then
+  refused "dir not owned (/)" / "/ is not owned by you" "use a directory of your own"
+fi
+: > "$T/afile"
+refused "not a directory" "$T/afile" "is not a directory"
+
+# the default directory under a group-writable ~/.cache: the fix is chmod, not "unset CG_LIVE_DIR"
+mkdir -p "$T/home/.cache"; chmod 775 "$T/home/.cache"
+rm -f "$T/args"
+expect "default dir, 775 ~/.cache" 2 env -u CG_LIVE_DIR HOME="$T/home" "$LIVE" run r -- x
+after_refusal "default dir, 775 ~/.cache" "$T/home/.cache"
+contains "default dir fix" "$err" "chmod go-w '$P/home/.cache'"
+lacks "default dir fix" "$err" "unset CG_LIVE_DIR"
+[ -e "$T/home/.cache/cg-live" ] && bad "default dir created under an unsafe ~/.cache" || ok
+
+# watch without a file: the same check; a missing directory is refused too (--once: never hangs)
+expect "watch 777 dir" 2 env CG_LIVE_DIR="$T/w777" "$LIVE" watch --once
+[ -z "$out" ] && ok || bad "watch 777 dir: stdout not empty: $out"
+contains "watch 777 dir" "$err" "chmod go-w '$P/w777'"
+expect "watch missing dir" 2 env CG_LIVE_DIR="$T/nothere" "$LIVE" watch --once
+contains "watch missing dir" "$err" "no log directory yet"
+
+# fail closed: an unreadable parent, a failing find
+if [ "$root" = 0 ]; then
+  mkdir -p "$T/locked/logs"; chmod 000 "$T/locked"
+  rm -f "$T/args"
+  expect "unreadable parent" 2 env CG_LIVE_DIR="$T/locked/logs" "$LIVE" run r -- x
+  chmod 755 "$T/locked"
+  after_refusal "unreadable parent" "$T/locked/logs"
+  contains "unreadable parent" "$err" "could not be completed for $T/locked"
+fi
+mkdir -p "$T/fbin"; printf '#!/bin/sh\nexit 1\n' > "$T/fbin/find"; chmod +x "$T/fbin/find"
+rm -f "$T/args"
+expect "failing find" 2 env PATH="$T/fbin:$PATH" CG_LIVE_DIR="$T/runs" "$LIVE" run r -- x
+[ -e "$T/args" ] && bad "failing find: claude started" || ok
+contains "failing find" "$err" "could not be completed"
+
+# noclobber: a file with the run's exact name is not reused (fixed stamp, PID known through exec)
+mkdir -p "$T/dbin" "$T/clob"; chmod 700 "$T/clob"
+printf '#!/bin/sh\necho 20000101-000000\n' > "$T/dbin/date"; chmod +x "$T/dbin/date"
+rm -f "$T/args"
+out=$(bash -c 'f="$1/20000101-000000-$$-clob.events.jsonl"; printf orig > "$f"; chmod 666 "$f"
+               exec env PATH="$2:$PATH" CG_LIVE_DIR="$1" "$3" run clob -- x' _ "$T/clob" "$T/dbin" "$LIVE" 2>"$T/stderr"); rc=$?
+pre=$(ls "$T/clob"/*-clob.events.jsonl)
+[ "$rc" = 2 ] && ok || bad "existing name: exit $rc, want 2"
+[ -e "$T/args" ] && bad "existing name: claude started" || ok
+contains "existing name" "$(cat "$T/stderr")" "cannot write logs"
+[ "$(cat "$pre")" = orig ] && ok || bad "existing name: file content changed"
+[ "$(mode "$pre")" = 666 ] && ok || bad "existing name: file mode changed to $(mode "$pre")"
+[ -e "$T/clob/latest.events.jsonl" ] && bad "existing name: latest link created" || ok
+
+# --- safe directories still work ---
+( umask 002; expect "two missing levels" 3 env CG_LIVE_DIR="$T/two/levels" "$LIVE" run lv -- x; exit $fail ) && ok || bad "two missing levels under umask 002 failed"
+[ "$(mode "$T/two")" = 700 ] && [ "$(mode "$T/two/levels")" = 700 ] && ok || bad "created levels: $(mode "$T/two") $(mode "$T/two/levels"), want 700 700"
+mkdir -p "$T/sticky/mine"; chmod 1777 "$T/sticky"; chmod 700 "$T/sticky/mine"
+expect "dir under a sticky parent" 3 env CG_LIVE_DIR="$T/sticky/mine" "$LIVE" run st -- x
+mkdir -p "$T/real"; chmod 700 "$T/real"; ln -s "$T/real" "$T/link"
+expect "symlinked dir" 3 env CG_LIVE_DIR="$T/link" "$LIVE" run sl -- x
+case "$(readlink "$T/real/latest.events.jsonl")" in "$P/real/"*) ok ;; *) bad "symlinked dir: latest -> $(readlink "$T/real/latest.events.jsonl"), want under $P/real" ;; esac
+
 # --- stopping a background viewer kills only the viewer, not its caller ---
 o=$(bash -c '"$0" watch "$1" >/dev/null 2>&1 & p=$!; sleep 1; kill -TERM $p; wait $p; echo caller-survived' "$LIVE" "$(readlink "$ev")" 2>&1)
 contains "kill scope" "$o" "caller-survived"
@@ -157,7 +248,7 @@ chmod +x "$T/tmux"
 odd="$T/runs dir'q"
 expect "split" 3 env -u CG_LIVE_NO_WATCH TMUX=/tmp/s,1,0 TMUX_PANE=%5 CG_LIVE_TMUX="$T/tmux" CG_LIVE_DIR="$odd" "$LIVE" run split -- x
 args=$(cat "$T/split.args" 2>/dev/null)
-contains "split env arg" "$args" "CG_LIVE_DIR=$odd"
+contains "split env arg (physical path)" "$args" "CG_LIVE_DIR=$P/runs dir'q"
 contains "split argv" "$args" "$(printf -- '--\n%s\nwatch\n--until-pane\n%%5' "$(cd "$here/../bin" && pwd)/cg-live")"
 
 # --- --until-pane: the viewer exits when the agent's pane closes ---
