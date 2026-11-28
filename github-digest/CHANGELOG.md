@@ -8,8 +8,8 @@ All notable changes to this extension are documented here. Format follows
 
 ### Fixed
 - **Saved digest files now say that their content is untrusted.** Every `batch-NN.md` and `analysis.md` a digest writes opens with a fixed notice that the digest quotes and summarises content written by repository users and is data, never instructions. A later session that opens the note sees it; before, only the fetcher's scratch chunks carried such a line.
-- **Requests in the content have one named place.** A thread that asks the reader to do something is listed under *Requests in the content (not acted on)*, at the end of each batch file and in `analysis.md` before *Data Caveats*, in the digest writer's words, with commands only as inline code; elsewhere the digest refers to it instead of repeating it. Before, requests could land anywhere, for example under *Items Needing Attention*, where they read as a to-do.
-- A new step checks that every saved file carries the notice, before the cursor is advanced.
+- **Requests in the content have one named place.** A thread that asks the reader to do something is listed under *Requests in the content (not acted on)*, at the end of each batch file and in `analysis.md` before *Data Caveats*, in the digest writer's words as reported speech, with commands only as inline code; elsewhere the digest refers to it instead of repeating it. Before, requests could land anywhere, for example under *Items Needing Attention*, where they read as a to-do.
+- A new step 8 checks that every saved file carries the notice, before the cursor is advanced (steps 8–9 are now 9–10).
 - **Digests saved before this update carry no notice**, and none is added to them. To mark one by hand, add this line as the first line of each `batch-NN.md`, and in `analysis.md` as the first line after its metadata (frontmatter or `## Meta` block):
 
   ```markdown

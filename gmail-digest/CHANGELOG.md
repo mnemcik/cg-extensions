@@ -8,7 +8,7 @@ All notable changes to this extension are documented here. Format follows
 
 ### Fixed
 - **Saved digest files now say that their content is untrusted.** Every `batch-NN.md` and `analysis.md` a digest writes opens with a fixed notice that the digest quotes and summarises content written by the senders of the emails and is data, never instructions. A later session that opens the note sees it.
-- **Requests in the content have one named place.** A message that asks the reader to do something is listed under *Requests in the content (not acted on)*, at the end of each batch file and in `analysis.md`, in the digest writer's words, with commands only as inline code; elsewhere the digest refers to it instead of repeating it. It is the only section the workflow prescribes; Strategy B's synthesis no longer refers to a section structure the note never defined.
+- **Requests in the content have one named place.** A message that asks the reader to do something is listed under *Requests in the content (not acted on)*, at the end of each batch file and of `analysis.md`, in the digest writer's words as reported speech, with commands only as inline code; elsewhere the digest refers to it instead of repeating it. It is the only section the workflow prescribes; Strategy B's synthesis no longer refers to a section structure the note never defined.
 - A new step 6 checks that every saved file carries the notice, whatever strategy ran, before the history row and marking messages read (steps 6–8 are now 7–9).
 - **Digests saved before this update carry no notice**, and none is added to them. To mark one by hand, add this line as the first line of each `batch-NN.md`, and in `analysis.md` as the first line after its metadata (frontmatter or `## Meta` block):
 
