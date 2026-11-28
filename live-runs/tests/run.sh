@@ -36,7 +36,7 @@ mode()     { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 cat > "$T/claude" <<'C'
 #!/usr/bin/env bash
 [ "$1 $2 $3 $4" = "-p --output-format stream-json --verbose" ] || { echo "bad flags: $*" >&2; exit 64; }
-printf '%s\n' "PASSED: ${*:5}" > "$FAKE_ARGS"
+printf '%s\n' "PASSED: ${*:5}" "CDPATH=${CDPATH-unset}" > "$FAKE_ARGS"
 echo '{"type":"system","subtype":"init","model":"m-1","cwd":"/w","session_id":"s-1"}'
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo '"'"'it works'"'"'; echo err >&2; exit 4"}}]}}'
 out=$("$CLAUDE_CODE_SHELL_PREFIX" "true && eval 'echo '\"'\"'it works'\"'\"'; echo err >&2; exit 4' < /dev/null && pwd -P >| /dev/null" 2>&1); rc=$?
@@ -207,6 +207,10 @@ if [ "$root" = 0 ]; then
   chmod 755 "$T/locked"
   after_refusal "unreadable parent" "$T/locked/logs"
   contains "unreadable parent" "$err" "could not be completed for $T/locked"
+  chmod 000 "$T/locked"
+  expect "watch, unreadable parent" 2 env CG_LIVE_DIR="$T/locked/logs" "$LIVE" watch --once
+  chmod 755 "$T/locked"
+  contains "watch, unreadable parent" "$err" "could not be completed for $T/locked"
 fi
 mkdir -p "$T/fbin"; printf '#!/bin/sh\nexit 1\n' > "$T/fbin/find"; chmod +x "$T/fbin/find"
 rm -f "$T/args"
@@ -227,6 +231,37 @@ contains "existing name" "$(cat "$T/stderr")" "cannot write logs"
 [ "$(cat "$pre")" = orig ] && ok || bad "existing name: file content changed"
 [ "$(mode "$pre")" = 666 ] && ok || bad "existing name: file mode changed to $(mode "$pre")"
 [ -e "$T/clob/latest.events.jsonl" ] && bad "existing name: latest link created" || ok
+
+# any existing entry at a run's name is refused before opening it: a FIFO (would block), a symlink
+mkdir -p "$T/fifo"; chmod 700 "$T/fifo"
+bash -c 'mkfifo "$1/20000101-000000-$$-ff.events.jsonl"
+         exec env PATH="$2:$PATH" CG_LIVE_DIR="$1" "$3" run ff -- x' _ "$T/fifo" "$T/dbin" "$LIVE" >/dev/null 2>"$T/fifo.err" & fp=$!
+i=0; while kill -0 $fp 2>/dev/null && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+if kill -0 $fp 2>/dev/null; then bad "existing FIFO: run blocked on it"; kill $fp; else wait $fp; rc=$?
+  [ "$rc" = 2 ] && ok || bad "existing FIFO: exit $rc, want 2"; contains "existing FIFO" "$(cat "$T/fifo.err")" "already exists"; fi
+printf v > "$T/victim"
+rm -f "$T/args"
+bash -c 'ln -s "$4" "$1/20000101-000000-$$-sy.cmd.log"
+         exec env PATH="$2:$PATH" CG_LIVE_DIR="$1" "$3" run sy -- x' _ "$T/fifo" "$T/dbin" "$LIVE" "$T/victim" >/dev/null 2>"$T/sy.err"; rc=$?
+[ "$rc" = 2 ] && ok || bad "existing symlink: exit $rc, want 2"
+contains "existing symlink" "$(cat "$T/sy.err")" "already exists"
+[ "$(cat "$T/victim")" = v ] && ok || bad "existing symlink: its target was written"
+[ -e "$T/args" ] && bad "existing symlink: claude started" || ok
+ls "$T/fifo" | grep -q -- '-sy.events.jsonl$' && bad "existing symlink: events file created" || ok
+
+# a path with a newline is refused ($(…) would strip a trailing one)
+rm -f "$T/args"
+expect "newline in path" 2 env CG_LIVE_DIR="$T/runs
+" "$LIVE" run r -- x
+contains "newline in path" "$err" "contains a newline"
+[ -e "$T/args" ] && bad "newline in path: claude started" || ok
+
+# CDPATH: not used to resolve a relative directory, and passed on to claude unchanged
+mkdir -p "$T/cdp/rel" "$T/cwd"
+expect "CDPATH" 3 env CDPATH="$T/cdp" sh -c 'cd "$1" && CG_LIVE_DIR=rel exec "$2" run cdp -- x' _ "$T/cwd" "$LIVE"
+[ -L "$T/cwd/rel/latest.events.jsonl" ] && ok || bad "CDPATH: logs not in ./rel"
+[ -e "$T/cdp/rel/latest.events.jsonl" ] && bad "CDPATH redirected the log directory" || ok
+contains "CDPATH passed on" "$(cat "$T/args")" "CDPATH=$T/cdp"
 
 # --- safe directories still work ---
 f0=$fail

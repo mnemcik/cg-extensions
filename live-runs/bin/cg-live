@@ -27,9 +27,9 @@
 #   existing one keeps its own mode; every log file is 600; nothing removes old
 #   runs.
 set -uo pipefail
-unset CDPATH
 
-here="$(cd "$(dirname "$0")" && pwd)"
+# CDPATH is cleared only for our own cd calls; claude's environment is untouched.
+here="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 tmux_bin="${CG_LIVE_TMUX:-tmux}"
 dir="${CG_LIVE_DIR:-$HOME/.cache/cg-live}"
 
@@ -61,22 +61,26 @@ refuse() {  # refuse <path> <reason> mine|other
 
 incomplete() { die "refusing log directory $dir: the check could not be completed for $1"; }
 
-# check_parent <physical path>: owned by you or root; not writable by group or
-# others, unless sticky.
+uid=$(id -u) || die "cannot tell your user id"
+
+# check_parent <physical path>: a directory (not a symlink), owned by you or
+# root, not writable by group or others unless sticky. The decision is one find
+# lookup that doesn't follow symlinks, so owner and mode are read from the same
+# entry; the lookups after a failed check only choose the message.
 check_parent() {
-  local p=$1 owner=mine rc
-  if ! [ -O "$p" ]; then
-    has "$p" -user 0; rc=$?
-    [ "$rc" = 2 ] && incomplete "$p"
-    [ "$rc" = 0 ] || refuse "$p" "(a directory above it) is not owned by you or root" other
-    owner=other
+  local p=$1 rc
+  has "$p" -type d \( -user "$uid" -o -user 0 \) \( \( ! -perm -020 ! -perm -002 \) -o -perm -1000 \); rc=$?
+  [ "$rc" = 2 ] && incomplete "$p"
+  [ "$rc" = 0 ] && return 0
+  if [ -L "$p" ] || ! [ -d "$p" ]; then
+    refuse "$p" "(a directory above it) is not a directory" other
+  elif has "$p" -user "$uid"; then
+    refuse "$p" "(a directory above it) is writable by group or others and not sticky" mine
+  elif has "$p" -user 0; then
+    refuse "$p" "(a directory above it) is writable by group or others and not sticky" other
+  else
+    refuse "$p" "(a directory above it) is not owned by you or root" other
   fi
-  has "$p" \( -perm -020 -o -perm -002 \); rc=$?
-  [ "$rc" = 2 ] && incomplete "$p"
-  [ "$rc" = 1 ] && return 0
-  has "$p" -perm -1000; rc=$?
-  [ "$rc" = 2 ] && incomplete "$p"
-  [ "$rc" = 0 ] || refuse "$p" "(a directory above it) is writable by group or others and not sticky" "$owner"
 }
 
 check_parents() {  # every directory above a physical path, up to /
@@ -87,7 +91,7 @@ check_parents() {  # every directory above a physical path, up to /
   done
 }
 
-physical() { (cd -P -- "$1" 2>/dev/null && pwd -P); }
+physical() { (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P); }
 
 parent_of() {  # parent_of <path>: dirname, refusing (fail closed) when it can't tell
   local d
@@ -104,27 +108,36 @@ not_dir() {  # refuse a path that isn't a directory, named by its physical paren
 # secure_dir run|watch: check (and for run, create) the log directory, then set
 # dir to its physical path; everything after uses only that path.
 secure_dir() {
-  local p phys rc
+  local p phys rc rest=""
+  case $dir in *$'\n'*) die "refusing log directory: the path contains a newline" ;; esac
   case $dir in -*) dir=./$dir ;; esac  # never read as an option by dirname, mkdir or cd
   p=$dir
-  if [ "$1" = run ] && ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
-    # Check the deepest part that exists before creating anything below it.
-    while ! [ -e "$p" ] && ! [ -L "$p" ]; do p=$(parent_of "$p") || exit 2; done
+  if ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
+    # Find the deepest part that exists; rest is the missing part below it.
+    while ! [ -e "$p" ] && ! [ -L "$p" ]; do
+      rest="$(basename -- "$p")${rest:+/$rest}"
+      p=$(parent_of "$p") || exit 2
+    done
     [ -d "$p" ] || not_dir "$p"
     phys=$(physical "$p") || incomplete "$p"
+    # watch: an existing parent that can be examined means there is no run yet.
+    [ "$1" = watch ] && die "no log directory yet at $dir; start a run first (cg live run)"
+    # run: check that part before creating anything, then create below its
+    # checked physical path, never below the path as given.
     check_parent "$phys"
     check_parents "$phys"
+    dir="${phys%/}/$rest"
     ( umask 077; mkdir -p -- "$dir" ) || die "cannot create $dir"
-  fi
-  if [ "$1" = watch ] && ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
-    die "no log directory yet at $dir; start a run first (cg live run)"
   fi
   [ -d "$dir" ] || not_dir "$dir"
   phys=$(physical "$dir") || incomplete "$dir"
-  [ -O "$phys" ] || refuse "$phys" "is not owned by you" other
-  has "$phys" \( -perm -020 -o -perm -002 \); rc=$?
+  # One lookup that doesn't follow symlinks: a directory, yours, not writable by group or others.
+  has "$phys" -type d -user "$uid" ! -perm -020 ! -perm -002; rc=$?
   [ "$rc" = 2 ] && incomplete "$phys"
-  [ "$rc" = 0 ] && refuse "$phys" "is writable by group or others" mine
+  if [ "$rc" = 1 ]; then
+    if has "$phys" -user "$uid"; then refuse "$phys" "is writable by group or others" mine; fi
+    refuse "$phys" "is not owned by you" other
+  fi
   check_parents "$phys"
   dir=$phys
 }
@@ -153,7 +166,12 @@ live_run() {
   base="$dir/$(date +%Y%m%d-%H%M%S)-$$-$label"
   events="$base.events.jsonl"
   cmdlog="$base.cmd.log"
-  # noclobber: an existing file of that name is never reused.
+  # An existing entry of that name (file, FIFO, symlink: e.g. left from when the
+  # directory was shared) is never reused; noclobber also guards the create itself.
+  local f
+  for f in "$events" "$cmdlog"; do
+    if [ -e "$f" ] || [ -L "$f" ]; then die "cannot write logs in $dir: $f already exists"; fi
+  done
   ( umask 077; set -C; : > "$events" && : > "$cmdlog" ) 2>/dev/null || die "cannot write logs in $dir"
   ln -sfn "$events" "$dir/latest.events.jsonl"
   ln -sfn "$cmdlog" "$dir/latest.cmd.log"
