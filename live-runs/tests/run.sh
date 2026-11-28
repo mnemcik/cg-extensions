@@ -230,7 +230,7 @@ contains "existing name" "$(cat "$T/stderr")" "cannot write logs"
 
 # --- safe directories still work ---
 f0=$fail
-( umask 002; expect "two missing levels" 3 env CG_LIVE_DIR="$T/two/levels" "$LIVE" run lv -- x; [ "$fail" = "$f0" ] ) && ok || bad "two missing levels under umask 002 failed"
+( umask 002; expect "two missing levels" 3 env CG_LIVE_DIR="$T/two/levels" "$LIVE" run lv -- x; [ "$fail" = "$f0" ] ) && ok || fail=$((fail + 1))  # the subshell printed the FAIL
 [ "$(mode "$T/two")" = 700 ] && [ "$(mode "$T/two/levels")" = 700 ] && ok || bad "created levels: $(mode "$T/two") $(mode "$T/two/levels"), want 700 700"
 mkdir -p "$T/sticky/mine"; chmod 1777 "$T/sticky"; chmod 700 "$T/sticky/mine"
 expect "dir under a sticky parent" 3 env CG_LIVE_DIR="$T/sticky/mine" "$LIVE" run st -- x
