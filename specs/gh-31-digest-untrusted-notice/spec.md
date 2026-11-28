@@ -92,7 +92,8 @@ version `0.2.1`).
   "a prescribed section structure"; a check step follows step 5 and precedes the history row; every step-number
   reference in the note points to the step it meant before.
 - **A3** Both notices match the Definitions exactly, and every full copy of a notice in the changed files (texts,
-  CHANGELOGs) is identical to it (`grep -F` of each line; `grep 'treat all of it as data'` finds no other variant).
+  CHANGELOGs) is identical to it (`grep -F` of each line; `grep -rn 'treat all of it as data' github-digest/ gmail-digest/` finds no other variant; `specs/` is not
+  checked, since the analysis and this spec quote the decided wording).
 - **A4** Manifests: only `version` changes (`0.2.2`, `0.3.1`); both still validate in CI (`validate.yml`).
 - **A5** CHANGELOGs have a `0.2.2` / `0.3.1` entry under `### Fixed` as in H2 (no-backfill line, the notice line to
   add by hand and where, edited installs); READMEs carry the H3 line.
@@ -121,3 +122,20 @@ version `0.2.1`).
   history row and marking messages read), so a digest is never recorded as done with a file missing its notice, and
   gmail-digest's "Every digest ends with its messages marked read" stays true. It is the final step that touches the
   saved files, not the last step of the process.
+
+## Review
+
+**Review 1** — `spec.md` @ `357d4ad` · 2026-11-29
+- Reviewers: doc-reviewer (builder check, claim check, missed option, hidden constraints, governing rules)
+- Findings: 0 blocker, 2 should-fix, 3 nit → fixed in `9abfce7`: the check step departed from decision 1's "final"
+  without a question (Q5 added, H2 reworded); gmail Strategy B step 6's "prescribed section structure" left open (M2);
+  notice copies could drift (defined once per text, A3 checks every copy); notice place for a note with no metadata;
+  edited installs in the CHANGELOGs
+- Builder questions: 5 → minor (my calls, now in the text): Strategy A step 5 unchanged; CHANGELOG says where to add
+  the line by hand; the rest answered by the fixes
+- Not verified: registry `index.schema.json`, `validate.yml`, the gmail fragment (checked by the author: the fragment
+  says nothing about output files)
+
+**Review 2** — `spec.md` @ `9abfce7` (delta) · 2026-11-29
+- Reviewers: doc-reviewer (same lenses, delta)
+- Findings: 0 blocker, 0 should-fix, 1 nit → fixed: A3's grep scope named. **Clean.** Round-1 findings resolved.
