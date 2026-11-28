@@ -256,6 +256,28 @@ expect "newline in path" 2 env CG_LIVE_DIR="$T/runs
 contains "newline in path" "$err" "contains a newline"
 [ -e "$T/args" ] && bad "newline in path: claude started" || ok
 
+# a newline that comes from a symlink's target, not from the path as given, is refused too
+mkdir -p "$T/nl/x
+/logs" "$T/nl/x" "$T/nlh"; chmod 777 "$T/nl/x
+"; chmod 700 "$T/nl/x
+/logs"; ln -s "$T/nl/x
+/logs" "$T/nlh/link"
+rm -f "$T/args"
+expect "newline via symlink" 2 env CG_LIVE_DIR="$T/nlh/link" "$LIVE" run r -- x
+[ -e "$T/args" ] && bad "newline via symlink: claude started" || ok
+[ -z "$(ls -A "$T/nl/x
+/logs")" ] && ok || bad "newline via symlink: logs written"
+chmod 755 "$T/nl/x
+"
+
+# '..' in the missing part is refused before anything is created
+mkdir -p "$T/dd/home" "$T/dd/esc"; chmod 777 "$T/dd/esc"
+rm -f "$T/args"
+expect "'..' in missing part" 2 env CG_LIVE_DIR="$T/dd/home/new/../../esc/logs" "$LIVE" run r -- x
+contains "'..' in missing part" "$err" "contains '..'"
+[ -e "$T/dd/home/new" ] || [ -e "$T/dd/esc/logs" ] && bad "'..' in missing part: created $(ls "$T/dd/home" "$T/dd/esc")" || ok
+chmod 755 "$T/dd/esc"
+
 # CDPATH: not used to resolve a relative directory, and passed on to claude unchanged
 mkdir -p "$T/cdp/rel" "$T/cwd"
 expect "CDPATH" 3 env CDPATH="$T/cdp" sh -c 'cd "$1" && CG_LIVE_DIR=rel exec "$2" run cdp -- x' _ "$T/cwd" "$LIVE"

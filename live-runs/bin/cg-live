@@ -86,12 +86,21 @@ check_parent() {
 check_parents() {  # every directory above a physical path, up to /
   local a=$1
   while [ "$a" != / ]; do
-    a=$(parent_of "$a") || exit 2
+    a=${a%/*}; [ -n "$a" ] || a=/   # physical paths: absolute, no newline, no trailing slash
     check_parent "$a"
   done
 }
 
-physical() { (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P); }
+# physical <path>: the path with every symlink resolved. Fails for a result
+# containing a newline ($(…) would strip a trailing one, and the parent checks
+# would then look at a sibling).
+physical() {
+  local out
+  out=$(CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
+  out=${out%.}; out=${out%$'\n'}
+  case $out in ''|*$'\n'*) return 1 ;; esac
+  printf '%s\n' "$out"
+}
 
 parent_of() {  # parent_of <path>: dirname, refusing (fail closed) when it can't tell
   local d
@@ -114,8 +123,12 @@ secure_dir() {
   p=$dir
   if ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
     # Find the deepest part that exists; rest is the missing part below it.
+    local b
     while ! [ -e "$p" ] && ! [ -L "$p" ]; do
-      rest="$(basename -- "$p")${rest:+/$rest}"
+      b=$(basename -- "$p")
+      # '..' in the missing part would create outside the checked path.
+      [ "$b" = .. ] && die "refusing log directory $dir: its missing part contains '..'"
+      [ "$b" = . ] || rest="$b${rest:+/$rest}"
       p=$(parent_of "$p") || exit 2
     done
     [ -d "$p" ] || not_dir "$p"
