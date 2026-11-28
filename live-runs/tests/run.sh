@@ -160,35 +160,42 @@ refused() {  # refused <name> <dir> <expected text…>: a run with CG_LIVE_DIR=<
 }
 
 mkdir "$T/w777" "$T/w775"; chmod 777 "$T/w777"; chmod 775 "$T/w775"
-refused "777 dir" "$T/w777" "$P/w777 is writable by group or others" "chmod go-w '$P/w777'"
+refused "777 dir" "$T/w777" "$P/w777 is writable by group or others" "chmod go-w $P/w777"
 [ "$(mode "$T/w777")" = 777 ] && ok || bad "refused dir mode changed to $(mode "$T/w777")"
-refused "775 dir" "$T/w775" "$P/w775 is writable by group or others" "chmod go-w '$P/w775'"
+refused "775 dir" "$T/w775" "$P/w775 is writable by group or others" "chmod go-w $P/w775"
 
 mkdir -p "$T/open/mine"; chmod 700 "$T/open/mine"; chmod 777 "$T/open"
-refused "dir under a 777 parent" "$T/open/mine" "$P/open (a directory above it) is writable by group or others and not sticky" "chmod go-w '$P/open'"
+refused "dir under a 777 parent" "$T/open/mine" "$P/open (a directory above it) is writable by group or others and not sticky" "chmod go-w $P/open"
 refused "missing dir under a 777 parent" "$T/open/missing" "$P/open (a directory above it)"
 [ -e "$T/open/missing" ] && bad "refused run created the missing dir" || ok
+# a relative path starting with '-' is still checked before anything is created
+mkdir -p "$T/rel/-open"; chmod 777 "$T/rel/-open"
+rm -f "$T/args"
+out=$(cd "$T/rel" && CG_LIVE_DIR=-open/sub "$LIVE" run r -- x 2>"$T/stderr"); rc=$?
+[ "$rc" = 2 ] && ok || bad "'-' relative dir: exit $rc, want 2"
+contains "'-' relative dir" "$(cat "$T/stderr")" "$P/rel/-open (a directory above it)"
+[ -e "$T/rel/-open/sub" ] && bad "'-' relative dir: sub created before the check" || ok
 chmod 755 "$T/open"
 
 if [ "$root" = 0 ]; then
   refused "dir not owned (/)" / "/ is not owned by you" "use a directory of your own"
 fi
 : > "$T/afile"
-refused "not a directory" "$T/afile" "is not a directory"
+refused "not a directory" "$T/afile" "$P/afile is not a directory"
 
 # the default directory under a group-writable ~/.cache: the fix is chmod, not "unset CG_LIVE_DIR"
 mkdir -p "$T/home/.cache"; chmod 775 "$T/home/.cache"
 rm -f "$T/args"
 expect "default dir, 775 ~/.cache" 2 env -u CG_LIVE_DIR HOME="$T/home" "$LIVE" run r -- x
 after_refusal "default dir, 775 ~/.cache" "$T/home/.cache"
-contains "default dir fix" "$err" "chmod go-w '$P/home/.cache'"
+contains "default dir fix" "$err" "chmod go-w $P/home/.cache"
 lacks "default dir fix" "$err" "unset CG_LIVE_DIR"
 [ -e "$T/home/.cache/cg-live" ] && bad "default dir created under an unsafe ~/.cache" || ok
 
 # watch without a file: the same check; a missing directory is refused too (--once: never hangs)
 expect "watch 777 dir" 2 env CG_LIVE_DIR="$T/w777" "$LIVE" watch --once
 [ -z "$out" ] && ok || bad "watch 777 dir: stdout not empty: $out"
-contains "watch 777 dir" "$err" "chmod go-w '$P/w777'"
+contains "watch 777 dir" "$err" "chmod go-w $P/w777"
 expect "watch missing dir" 2 env CG_LIVE_DIR="$T/nothere" "$LIVE" watch --once
 contains "watch missing dir" "$err" "no log directory yet"
 
@@ -222,7 +229,8 @@ contains "existing name" "$(cat "$T/stderr")" "cannot write logs"
 [ -e "$T/clob/latest.events.jsonl" ] && bad "existing name: latest link created" || ok
 
 # --- safe directories still work ---
-( umask 002; expect "two missing levels" 3 env CG_LIVE_DIR="$T/two/levels" "$LIVE" run lv -- x; exit $fail ) && ok || bad "two missing levels under umask 002 failed"
+f0=$fail
+( umask 002; expect "two missing levels" 3 env CG_LIVE_DIR="$T/two/levels" "$LIVE" run lv -- x; [ "$fail" = "$f0" ] ) && ok || bad "two missing levels under umask 002 failed"
 [ "$(mode "$T/two")" = 700 ] && [ "$(mode "$T/two/levels")" = 700 ] && ok || bad "created levels: $(mode "$T/two") $(mode "$T/two/levels"), want 700 700"
 mkdir -p "$T/sticky/mine"; chmod 1777 "$T/sticky"; chmod 700 "$T/sticky/mine"
 expect "dir under a sticky parent" 3 env CG_LIVE_DIR="$T/sticky/mine" "$LIVE" run st -- x
@@ -250,6 +258,11 @@ expect "split" 3 env -u CG_LIVE_NO_WATCH TMUX=/tmp/s,1,0 TMUX_PANE=%5 CG_LIVE_TM
 args=$(cat "$T/split.args" 2>/dev/null)
 contains "split env arg (physical path)" "$args" "CG_LIVE_DIR=$P/runs dir'q"
 contains "split argv" "$args" "$(printf -- '--\n%s\nwatch\n--until-pane\n%%5' "$(cd "$here/../bin" && pwd)/cg-live")"
+
+# the split gets the physical path of a symlinked log directory (differs from $T on every OS)
+rm -f "$T/split.args"
+expect "split via symlink" 3 env -u CG_LIVE_NO_WATCH TMUX=/tmp/s,1,0 TMUX_PANE=%5 CG_LIVE_TMUX="$T/tmux" CG_LIVE_DIR="$T/link" "$LIVE" run split2 -- x
+contains "split env arg (symlink resolved)" "$(cat "$T/split.args" 2>/dev/null)" "CG_LIVE_DIR=$P/real"
 
 # --- --until-pane: the viewer exits when the agent's pane closes ---
 touch "$T/pane-alive"

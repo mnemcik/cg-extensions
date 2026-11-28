@@ -52,7 +52,7 @@ has() {
 refuse() {  # refuse <path> <reason> mine|other
   local fix
   if [ "$3" = mine ]; then
-    fix="chmod go-w '$1'"
+    fix="chmod go-w $(printf %q "$1")"
   else
     fix="use a directory of your own: unset CG_LIVE_DIR for the default ~/.cache/cg-live, or create one with 'mkdir -m 700 <dir>' under directories only you or root can change"
   fi
@@ -82,21 +82,35 @@ check_parent() {
 check_parents() {  # every directory above a physical path, up to /
   local a=$1
   while [ "$a" != / ]; do
-    a=$(dirname "$a")
+    a=$(parent_of "$a") || exit 2
     check_parent "$a"
   done
 }
 
 physical() { (cd -P -- "$1" 2>/dev/null && pwd -P); }
 
+parent_of() {  # parent_of <path>: dirname, refusing (fail closed) when it can't tell
+  local d
+  d=$(dirname -- "$1" 2>/dev/null) && [ -n "$d" ] || incomplete "$1"
+  printf '%s\n' "$d"
+}
+
+not_dir() {  # refuse a path that isn't a directory, named by its physical parent when possible
+  local pp
+  pp=$(physical "$(dirname -- "$1")") && refuse "${pp%/}/$(basename -- "$1")" "is not a directory" other
+  refuse "$1" "is not a directory" other
+}
+
 # secure_dir run|watch: check (and for run, create) the log directory, then set
 # dir to its physical path; everything after uses only that path.
 secure_dir() {
-  local p=$dir phys rc
+  local p phys rc
+  case $dir in -*) dir=./$dir ;; esac  # never read as an option by dirname, mkdir or cd
+  p=$dir
   if [ "$1" = run ] && ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
     # Check the deepest part that exists before creating anything below it.
-    while ! [ -e "$p" ] && ! [ -L "$p" ]; do p=$(dirname "$p"); done
-    [ -d "$p" ] || refuse "$p" "is not a directory" other
+    while ! [ -e "$p" ] && ! [ -L "$p" ]; do p=$(parent_of "$p") || exit 2; done
+    [ -d "$p" ] || not_dir "$p"
     phys=$(physical "$p") || incomplete "$p"
     check_parent "$phys"
     check_parents "$phys"
@@ -105,7 +119,7 @@ secure_dir() {
   if [ "$1" = watch ] && ! [ -e "$dir" ] && ! [ -L "$dir" ]; then
     die "no log directory yet at $dir; start a run first (cg live run)"
   fi
-  [ -d "$dir" ] || refuse "$dir" "is not a directory" other
+  [ -d "$dir" ] || not_dir "$dir"
   phys=$(physical "$dir") || incomplete "$dir"
   [ -O "$phys" ] || refuse "$phys" "is not owned by you" other
   has "$phys" \( -perm -020 -o -perm -002 \); rc=$?
