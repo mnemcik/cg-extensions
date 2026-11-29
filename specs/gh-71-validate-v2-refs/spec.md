@@ -58,11 +58,11 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
   above), so what CI passes, cg's skill read accepts:
   - **a** *Paths.* `src` and each `executables` entry are cleaned as cg's `CleanSubdir` does (trim spaces, `\` → `/`,
     `posixpath.normpath`). Fail when the result is absolute, names a drive (`C:`), or is or starts with `..`; and,
-    for `src`, when it is `.` (the extension's own directory). When `src` fails, checks b–f are skipped for the entry.
+    for `src`, when it is `.` (the extension's own directory). When `src` fails, checks b–e are skipped for the entry.
     The skill's name is the base name of the cleaned `src`; `<dir>` is `<extension>/<cleaned src>`.
   - **b** *The directory.* Fail when `<dir>` doesn't exist or isn't a directory (`src is not a directory`), is itself
     a symbolic link, or resolves (`os.path.realpath`) outside the extension's directory (a link above it). When b
-    fails, checks c–f are skipped for the entry.
+    fails, checks c–e are skipped for the entry.
   - **c** *The files.* Walking `<dir>` without following links: fail for every entry that is a symbolic link (file or
     directory; the message names its path), every entry that isn't a regular file or directory, every file whose
     name has leading or trailing spaces or a backslash, and a file directly in `<dir>` named `SKILL.local.md` in any
