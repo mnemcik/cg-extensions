@@ -58,15 +58,20 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
   above), so what CI passes, cg's skill read accepts:
   - **a** *Paths.* `src` and each `executables` entry are cleaned as cg's `CleanSubdir` does (trim spaces, `\` → `/`,
     `posixpath.normpath`). Fail when the result is absolute, names a drive (`C:`), or is or starts with `..`; and,
-    for `src`, when it is `.` (the extension's own directory). When `src` fails, checks b–e are skipped for the entry.
+    for `src`, when it is `.` (the extension's own directory); and, for `executables`, when two entries clean to the
+    same path (listed twice). When `src` fails, checks b–e are skipped for the entry; an `executables` entry that
+    fails here is not checked again in e.
     The skill's name is the base name of the cleaned `src`; `<dir>` is `<extension>/<cleaned src>`.
   - **b** *The directory.* Fail when `<dir>` doesn't exist or isn't a directory (`src is not a directory`), is itself
-    a symbolic link, or resolves (`os.path.realpath`) outside the extension's directory (a link above it). When b
+    a symbolic link, or resolves outside the extension's directory through a link above it: `os.path.realpath` of
+    both `<dir>` and the extension's directory, compared by whole path components (`os.path.commonpath`), as cg's
+    `withinDir` does, so a checkout under a linked directory (macOS `/tmp`) still passes. When b
     fails, checks c–e are skipped for the entry.
   - **c** *The files.* Walking `<dir>` without following links: fail for every entry that is a symbolic link (file or
     directory; the message names its path), every entry that isn't a regular file or directory, every file whose
-    name has leading or trailing spaces or a backslash, and a file directly in `<dir>` named `SKILL.local.md` in any
-    case (only at the top, as in cg).
+    path relative to `<dir>` (slash form) contains a backslash or changes under the S2a cleaning or fails it (cg's
+    rule: `CleanSubdir(rel)` must equal `rel`, so for example a leading or trailing space on the whole relative
+    path), and a file directly in `<dir>` named `SKILL.local.md` in any case (only at the top, as in cg).
   - **d** *`SKILL.md`.* Fail when there is no `SKILL.md` at the top of `<dir>`; otherwise, with cg's delimiter rule
     (a leading BOM stripped, CRLF read as LF, the first line `---` and a later closing line `---`, each allowing
     trailing spaces or tabs), fail when the frontmatter is missing or not closed, isn't valid YAML, has a duplicate
@@ -76,9 +81,11 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
   - **e** *Executables.* Fail for each `executables` entry whose cleaned path names no regular file under `<dir>`
     (the message names the entry).
   Every failing check for an entry is reported, except where a or b says to skip. PyYAML (`yaml.safe_load`, with a
-  loader that refuses duplicate keys) reads YAML 1.1 where cg's yaml.v3 reads 1.2: an unquoted `yes`, `no`, `on` or
-  `off` as the `name` or `description` is a bool here, so CI refuses a value cg would accept as a string. That
-  direction only makes CI stricter; the PR description says so.
+  loader that refuses duplicate keys) reads YAML 1.1 where cg's yaml.v3 reads 1.2, so an unquoted scalar can get a
+  different type: `yes`/`no`/`on`/`off`, timestamps and `1:20`-style numbers are not strings in PyYAML (CI refuses
+  what cg accepts), while `0o17` is a string in PyYAML and an int in yaml.v3 (CI accepts what cg refuses). These
+  affect only an unquoted `name` or `description` that is such a value; the PR description lists them as known
+  differences.
 - **S3** The job installs PyYAML next to jsonschema (`pip install jsonschema pyyaml`) to parse the frontmatter.
 - **S4** A manifest that fails any check is not printed as `valid`. The `valid` line is printed per manifest only when
   that manifest passed (today it is skipped for every manifest after the first failure, because it tests the
@@ -123,7 +130,7 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
   `executables` path leaving its directory or a `src` of `.` (#300 S6)? **Proposed: yes (all of S2).** They are all failures a user
   would hit at install, they come from the same directory walk and frontmatter parse, and they keep the job's rule
   "what CI passes, cg installs" for a skill. The path and link rules also keep the check from reading outside the extension.
-  Known difference: the YAML 1.1 reading in S2 (CI stricter only).
+  Known difference: the YAML 1.1 reading in S2 (unquoted scalars that look like bools, dates or numbers).
   Not checked (left to cg): rules that depend on the workspace or other extensions (skill names clashing, framework
   skill names for the `claude` target), the skill-name format and duplicate skills (cg's manifest validation; a wrong
   name already fails S2d unless `SKILL.md` repeats it), notes or templates placed inside a skill directory, and the
