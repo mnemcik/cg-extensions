@@ -81,8 +81,9 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
     names the field.
   - **e** *Executables.* Fail for each `executables` entry whose cleaned path names no regular file under `<dir>`
     (the message names the entry).
-  Every failing check for an entry is reported, except where a or b says to skip. Any exception raised while parsing
-  the frontmatter is reported as "isn't valid YAML" (never a traceback). PyYAML (`yaml.safe_load`, with a loader that
+  Every failing check for an entry is reported, except where a or b says to skip. Any exception raised while reading,
+  decoding (UTF-8) or parsing `SKILL.md` is reported as "isn't valid YAML" (never a traceback); a duplicate key keeps
+  its own message. PyYAML (`yaml.safe_load`, with a loader that
   refuses duplicate keys) reads YAML 1.1 where cg's yaml.v3 reads 1.2, so unquoted scalars anywhere in the frontmatter
   can be typed differently. Examples: `yes`/`no`/`on`/`off`, dates and `1:20` are not strings in PyYAML, so CI refuses
   such a `name` or `description`, and an invalid date or keys `yes:` and `true:` (both `True`, so a duplicate) fail
