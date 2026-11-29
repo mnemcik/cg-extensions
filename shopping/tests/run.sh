@@ -350,7 +350,7 @@ ls "$T/shopdir"/*-override-*.md >/dev/null 2>&1 && ok || bad "CG_SHOP_DIR: item 
 out=$(cd "$T/ext" && CG_SHOP_DIR="$T/shopdir" CG_EXTENSION_WORKSPACE="$ws" "$SHOP" add "Override two" -s lcsc 2>&1)
 [ $? -eq 0 ] && ok || bad "CG_SHOP_DIR outside the workspace: add refused: $out"
 
-# Neither set (cg 1.x): the current work tree, as before.
+# Neither set (cg-shop run directly, or through cg's $PATH fallback): the current work tree, as before.
 out=$(cd "$T/ext" && "$SHOP" add "Here" -s lcsc 2>&1)
 [ $? -eq 0 ] && ok || bad "no cg variables: add failed: $out"
 [ "$(count "$T/ext")" -eq 1 ] && ok || bad "no cg variables: item not in the current work tree"

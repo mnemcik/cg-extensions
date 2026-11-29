@@ -34,7 +34,8 @@ today() {
 #   4. CG_EXTENSION_WORKSPACE set, the current directory outside it, no worktree:
 #      reads use that workspace; writes are refused, so they never land in its
 #      main checkout from somewhere else.
-#   5. Neither set (cg 1.x, or run directly): the current git work tree.
+#   5. Neither set (cg-shop run directly, or through cg's $PATH fallback): the
+#      current git work tree.
 SHOP_DIR=""
 # enter_dir DIR VAR: DIR with symlinks resolved, or exit naming VAR.
 enter_dir() {
