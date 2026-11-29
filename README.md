@@ -103,7 +103,7 @@ Anyone may review a PR. The automated reviewer (CodeRabbit) reviews only when th
 
 ### Impact review
 
-Extensions run on users' machines, so every PR gets an **impact review** by the maintainer before it can merge, whoever opened it. PRs opened by Dependabot or Renovate are exempt. The review checks:
+Extensions run on users' machines, so every PR gets an **impact review** by the maintainer before it can merge, whoever opened it. PRs opened by Dependabot or Renovate need no impact review of the bot's own change; the maintainer sets `impact-review` on them after the **bot-PR check**: the head adds nothing beyond `main` and the bot's own changes. The review checks:
 
 - **No private data** in the diff, the description or the commit messages: no names of people, or of the employers, clients or customers behind a workspace, and no internal hosts or paths, ticket keys or incidents. The repository is public.
 - **Fit:** one extension per concern; a single workspace's preference stays in that workspace.
@@ -116,14 +116,14 @@ The flow:
 
 1. **The outcome comes as a PR comment:** agreed, or changes requested. A plain agree on the maintainer's own PR may come without a comment.
 2. **The author carries it from there** (see [Author](#author)).
-3. **The `impact-review` check** (required) is a commit status on the PR's head commit. Until it is `success`, the PR can't merge. The Impact Review workflow sets it for the bots and posts nothing for other PRs. After the review, the maintainer sets it on that commit:
+3. **The `impact-review` check** (required) is a commit status on the PR's head commit. Until it is `success`, the PR can't merge. After the review (on a bot PR, after the bot-PR check described above), the maintainer sets it on that commit:
 
    ```bash
    gh api -X POST repos/mnemcik/cg-extensions/statuses/<head-sha> \
      -f state=success -f context=impact-review -f description="Impact reviewed"
    ```
 
-   A status belongs to one commit, so **a push needs a new review** at the new head, including an update from `main`. Bot PRs are exempt by who opened them, so a person's push to a bot's branch gets `success` too: don't push changes to bot branches, open a separate PR.
+   A status belongs to one commit, so **a push needs a new review** at the new head, including an update from `main`. Don't push changes to a bot's branch: a person's commit there fails the bot-PR check; open a separate PR.
 4. **One approving review** is required by branch protection. The approval is the maintainer's: the maintainer approves, or obtains an automated reviewer's approval.
 5. **Merging is the maintainer's.** Only the maintainer, or someone acting with the maintainer's authorisation, merges.
 
