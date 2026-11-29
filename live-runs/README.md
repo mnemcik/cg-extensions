@@ -28,7 +28,7 @@ With `claude -p --output-format json` a run shows nothing until it ends, then on
 ```sh
 cg extension install cg/live-runs
 cg live run 019-implement --permission-mode acceptEdits --allowedTools "Read" "Edit" -- '/speckit-implement …'
-cg live watch                 # in another pane; or let the tmux split open it
+cg live watch                 # in another pane, once a run has created the log directory; or let the tmux split open it
 cg live watch --once <file>   # replay a finished run
 ```
 
@@ -37,9 +37,9 @@ cg live watch --once <file>   # replay a finished run
 - cg 2.0 or later (manifest v2): cg 1.x refuses to install this version.
 - Running `cg live` from a repo outside the workspace needs cg 2.0+ and a session started with `cg`, so the session carries its workspace (see the note).
 - `claude` (Claude Code) and `jq` on PATH; macOS or Linux.
-- The logs hold full transcripts and every command's output. They are private to you (the files are `600`; a directory cg live creates is `700`, an existing one keeps its mode), and nothing removes them: delete `~/.cache/cg-live/` when you no longer need them.
+- The logs hold full transcripts and every command's output. They are private to you: the files are `600`, and a directory cg live creates is `700` at every level. The log directory (`CG_LIVE_DIR`, default `~/.cache/cg-live/`) must be yours and not writable by group or others, and every directory above it must be owned by you or root and not writable by others unless sticky (like `/tmp`); otherwise `cg live run` and `cg live watch` refuse before writing or reading anything and say how to fix it (`chmod go-w <dir>`, or a directory of your own). An existing directory's mode is never changed. Nothing removes old runs: delete `~/.cache/cg-live/` when you no longer need them.
 - Optional: tmux, for the automatic split (see the `tmux` extension). Without it, run `cg live watch` yourself.
 
 ## Tests
 
-`tests/run.sh` runs `cg live run` against a fake claude that emits stream-json events and sends one Bash tool call and one hook through the shell prefix the way Claude Code does. The tool calls use the exact invocation shapes Claude Code 2.1.325 sends (captured from the real CLI): a one-word command, a quoted one, a pipeline, and a hook containing `eval '`. It checks the result JSON, the exit code, the event and command logs and their permissions, the prefix's pass-through and exit codes, the tmux split's arguments (with a fake tmux), the viewer exiting when its pane closes, stopping the viewer without killing its caller, and `cg live watch --once` rendering.
+`tests/run.sh` runs `cg live run` against a fake claude that emits stream-json events and sends one Bash tool call and one hook through the shell prefix the way Claude Code does. The tool calls use the exact invocation shapes Claude Code 2.1.325 sends (captured from the real CLI): a one-word command, a quoted one, a pipeline, and a hook containing `eval '`. It checks the result JSON, the exit code, the event and command logs and their permissions, the refusal of unsafe log directories (group- or world-writable, an unsafe directory above, not a directory, the default under a group-writable `~/.cache`, an unreadable parent, a failing check) and that safe ones still work (two new levels, a sticky parent, a symlinked directory), not reusing an existing log name (file, FIFO or symlink), a path with a newline, `CDPATH` neither redirecting the directory nor being dropped from claude's environment, the prefix's pass-through and exit codes, the tmux split's arguments (with a fake tmux), the viewer exiting when its pane closes, stopping the viewer without killing its caller, and `cg live watch --once` rendering.
