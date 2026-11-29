@@ -44,7 +44,8 @@ jobs:
               try:
                   fm = yaml.safe_load("\n".join(body))
               except Exception as e:
-                  return None, f"SKILL.md's frontmatter isn't valid YAML: {e}"
+                  msg = " ".join(str(e).split())  # PyYAML errors span lines
+                  return None, f"SKILL.md's frontmatter isn't valid YAML: {msg}"
               if fm is None:
                   fm = {}
               if not isinstance(fm, dict):
