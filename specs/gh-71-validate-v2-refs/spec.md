@@ -56,10 +56,11 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
 - **S2** For each `contributes.skills[]` entry, fail with a message naming the entry
   (`<manifest>: skills[<i>] (<src>): …`) when any of the following holds. The checks follow cg's own code (cited
   above), so what CI passes, cg's skill read accepts:
-  - **a** *Paths.* `src` and each `executables` entry are cleaned as cg's `CleanSubdir` does (trim spaces, `\` → `/`,
-    `posixpath.normpath`). Fail when the result is absolute, names a drive (`C:`), or is or starts with `..`; and,
+  - **a** *Paths.* `src` and each `executables` entry are cleaned as cg's `CleanSubdir` does (trim the characters Go's
+    `unicode.IsSpace` treats as space, `\` → `/`, `posixpath.normpath`). Fail when the result is absolute, names a
+    drive (`C:`), or is `..` or starts with `../` (a name like `..notes.md` is fine); and,
     for `src`, when it is `.` (the extension's own directory); and, for `executables`, when two entries clean to the
-    same path (listed twice). When `src` fails, checks b–e are skipped for the entry; an `executables` entry that
+    same path (the later entry is reported as listed twice, as in cg). When `src` fails, checks b–e are skipped for the entry; an `executables` entry that
     fails here is not checked again in e.
     The skill's name is the base name of the cleaned `src`; `<dir>` is `<extension>/<cleaned src>`.
   - **b** *The directory.* Fail when `<dir>` doesn't exist or isn't a directory (`src is not a directory`), is itself
@@ -80,12 +81,14 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
     names the field.
   - **e** *Executables.* Fail for each `executables` entry whose cleaned path names no regular file under `<dir>`
     (the message names the entry).
-  Every failing check for an entry is reported, except where a or b says to skip. PyYAML (`yaml.safe_load`, with a
-  loader that refuses duplicate keys) reads YAML 1.1 where cg's yaml.v3 reads 1.2, so an unquoted scalar can get a
-  different type: `yes`/`no`/`on`/`off`, timestamps and `1:20`-style numbers are not strings in PyYAML (CI refuses
-  what cg accepts), while `0o17` is a string in PyYAML and an int in yaml.v3 (CI accepts what cg refuses). These
-  affect only an unquoted `name` or `description` that is such a value; the PR description lists them as known
-  differences.
+  Every failing check for an entry is reported, except where a or b says to skip. Any exception raised while parsing
+  the frontmatter is reported as "isn't valid YAML" (never a traceback). PyYAML (`yaml.safe_load`, with a loader that
+  refuses duplicate keys) reads YAML 1.1 where cg's yaml.v3 reads 1.2, so unquoted scalars anywhere in the frontmatter
+  can be typed differently. Examples: `yes`/`no`/`on`/`off`, dates and `1:20` are not strings in PyYAML, so CI refuses
+  such a `name` or `description`, and an invalid date or keys `yes:` and `true:` (both `True`, so a duplicate) fail
+  the whole frontmatter, where cg accepts them; `0o17` and `1e3` are strings in PyYAML and numbers in yaml.v3, so CI
+  accepts such a `name` or `description` where cg refuses it. A quoted value reads the same in both. The PR
+  description lists these as known differences.
 - **S3** The job installs PyYAML next to jsonschema (`pip install jsonschema pyyaml`) to parse the frontmatter.
 - **S4** A manifest that fails any check is not printed as `valid`. The `valid` line is printed per manifest only when
   that manifest passed (today it is skipped for every manifest after the first failure, because it tests the
@@ -110,9 +113,12 @@ Every current manifest satisfies all of the above: github-digest's one skill (`s
   10. an `executables` entry naming no file;
   11. a symbolic link to a file, and one to a directory, inside the skill directory;
   12. a `SKILL.local.md` (and `skill.local.md`) at the top of the skill directory;
-  13. a file in the skill directory whose name ends in a space.
-  And these still pass: a `src` written `skills/github-digest/` or `./skills/github-digest`, and a `SKILL.md` with a
-  BOM, CRLF line ends and trailing spaces after `---`.
+  13. a file in the skill directory whose name ends in a space, and a file `f.md` in a top-level directory whose name
+      starts with a space (` sub/f.md`: cg refuses the whole relative path);
+  14. two `executables` entries that clean to the same path (`x.py` and `./x.py`).
+  And these still pass: a `src` written `skills/github-digest/` or `./skills/github-digest`, a `SKILL.md` with a
+  BOM, CRLF line ends and trailing spaces after `---`, a file named `..notes.md` in the skill, and a nested file with
+  a leading space in its own name (`sub/ f.md`, which cg accepts).
 - **A2** On unchanged `main` plus this change, the job prints `valid` for every one of the 11 manifests and exits 0.
 - **A3** v1 manifests are checked exactly as before: the new code reads only `skills` and `commands`, which the
   schema allows in v1 only empty; the existing reference list is unchanged.
