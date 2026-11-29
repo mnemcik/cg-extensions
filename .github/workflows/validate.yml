@@ -12,12 +12,44 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - run: pip install jsonschema
+      - run: pip install jsonschema pyyaml
       - name: Validate every */cg-extension.json against the canonical schema
         run: |
           python - <<'PY'
-          import json, glob, os, sys, urllib.request
+          import json, glob, os, posixpath, sys, urllib.request
+          import yaml
           from jsonschema import Draft202012Validator
+
+          def frontmatter(path):
+              # cg's rule (checkSkillFrontmatter): BOM stripped, CRLF read as LF,
+              # first line "---", closed by a later "---" line; trailing spaces
+              # or tabs allowed on both. Returns (mapping, None) or (None, error).
+              try:
+                  with open(path, "rb") as f:
+                      text = f.read().decode("utf-8")
+              except Exception as e:
+                  return None, f"SKILL.md isn't valid YAML: {e}"
+              text = text.removeprefix("\ufeff").replace("\r\n", "\n")
+              first, sep, rest = text.partition("\n")
+              if not sep or first.rstrip(" \t") != "---":
+                  return None, "SKILL.md has no YAML frontmatter"
+              body, closed = [], False
+              for line in rest.split("\n"):
+                  if line.rstrip(" \t") == "---":
+                      closed = True
+                      break
+                  body.append(line)
+              if not closed:
+                  return None, "SKILL.md's frontmatter isn't closed with ---"
+              try:
+                  fm = yaml.safe_load("\n".join(body))
+              except Exception as e:
+                  return None, f"SKILL.md's frontmatter isn't valid YAML: {e}"
+              if fm is None:
+                  fm = {}
+              if not isinstance(fm, dict):
+                  return None, "SKILL.md's frontmatter isn't valid YAML: it isn't a mapping"
+              return fm, None
 
           SCHEMA_URL = "https://raw.githubusercontent.com/mnemcik/cg-extensions-registry/main/schema/cg-extension.schema.json"
           schema = json.load(urllib.request.urlopen(SCHEMA_URL))
@@ -39,11 +71,12 @@ jobs:
                       print(f"{mf}: {e.message}", file=sys.stderr)
                   continue
 
+              problems = []  # this manifest's own failures
+
               # The manifest's own name must match its subdir (so registry path
               # resolution and the install name agree).
               if manifest["name"] != base:
-                  failed = True
-                  print(f"{mf}: name {manifest['name']!r} must match subdir {base!r}", file=sys.stderr)
+                  problems.append(f"name {manifest['name']!r} must match subdir {base!r}")
 
               # Every referenced payload file must exist, resolved within the subdir.
               c = manifest.get("contributes", {})
@@ -55,10 +88,51 @@ jobs:
               refs += [g["path"] for g in c.get("gitignore", [])]
               for rel in refs:
                   if not os.path.isfile(os.path.join(base, rel)):
-                      failed = True
-                      print(f"{mf}: referenced file missing: {rel}", file=sys.stderr)
+                      problems.append(f"referenced file missing: {rel}")
 
-              if not failed:
+              # Manifest v2: each command's binary must exist in bin/ and not be
+              # a directory (cg counts a command only then).
+              for i, cmd in enumerate(c.get("commands", [])):
+                  if not os.path.isfile(os.path.join(base, "bin", cmd["binary"])):
+                      problems.append(f"commands[{i}] ({cmd['command']}): binary missing: bin/{cmd['binary']}")
+
+              # Manifest v2: each skill's src must be a directory holding SKILL.md,
+              # whose frontmatter name is the directory's base name and whose
+              # description is 1-1024 characters; executables must name files.
+              for i, sk in enumerate(c.get("skills", [])):
+                  src = sk["src"]
+                  where = f"skills[{i}] ({src})"
+                  clean = posixpath.normpath(src.replace("\\", "/").strip())
+                  name = posixpath.basename(clean)
+                  d = os.path.join(base, clean)
+                  if not os.path.isdir(d):
+                      problems.append(f"{where}: src is not a directory")
+                      continue
+                  md = os.path.join(d, "SKILL.md")
+                  if not os.path.isfile(md):
+                      problems.append(f"{where}: no SKILL.md")
+                  else:
+                      fm, err = frontmatter(md)
+                      if err:
+                          problems.append(f"{where}: {err}")
+                      else:
+                          got = fm.get("name")
+                          if not isinstance(got, str) or got != name:
+                              problems.append(f"{where}: field name in SKILL.md's frontmatter is {got!r}; it must equal the directory name {name!r}")
+                          desc = fm.get("description")
+                          if not isinstance(desc, str) or not desc.strip():
+                              problems.append(f"{where}: field description in SKILL.md's frontmatter is missing or empty")
+                          elif len(desc) > 1024:
+                              problems.append(f"{where}: field description in SKILL.md's frontmatter is longer than 1024 characters ({len(desc)})")
+                  for e in sk.get("executables", []):
+                      if not os.path.isfile(os.path.join(d, e)):
+                          problems.append(f"{where}: executables entry {e!r} names no file in the skill")
+
+              if problems:
+                  failed = True
+                  for p in problems:
+                      print(f"{mf}: {p}", file=sys.stderr)
+              else:
                   print(f"{mf}: valid (v{manifest['manifest']}, {manifest['name']} {manifest['version']})")
 
           sys.exit(1 if failed else 0)
