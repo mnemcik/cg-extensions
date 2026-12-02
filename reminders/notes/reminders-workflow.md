@@ -35,13 +35,13 @@ Below the frontmatter: free notes, then a `## History` section that `cg remind` 
 ## Commands
 
 ```sh
-cg remind add "Renew the domain" --due 2027-01-15 --project homelab
-cg remind add "Check the backups" --due +1w --area homelab --every month --day -1
+cg remind add "Renew the domain" --due 2027-01-15 --project website
+cg remind add "Check the backups" --due +1w --area website --every month --day -1
 cg remind add "Weekly review" --due tomorrow --project life --every week --on MO,FR
 cg remind add "Change the filter" --due 2027-03-01 --project home --every month --interval 3 --repeat-from completion
 cg remind list                         # open reminders, sorted by due date
 cg remind list --overdue
-cg remind list --project homelab --by week
+cg remind list --project website --by week
 cg remind list --area energy --due-before +2w
 cg remind list --status all --json     # every field, plus id, path and overdue_days
 cg remind show <id>                    # the file, and a recurring reminder's next dates

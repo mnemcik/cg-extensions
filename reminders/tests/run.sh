@@ -57,7 +57,7 @@ due_of() { field "$1" due; }
 
 # ================================================================ S1, S2, W1 add
 newrepo
-add_r "Renew the domain" --due 2026-12-07 --project homelab
+add_r "Renew the domain" --due 2026-12-07 --project website
 case "$ID" in 2026-12-02-renew-the-domain-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ok ;; *) bad "S1 id should be created-slug-6hex: $ID" ;; esac
 [ -f "reminders/$ID.md" ] && ok || bad "S1: reminders/$ID.md not created"
 f="reminders/$ID.md"
@@ -66,13 +66,13 @@ file_has "S2 schema" "$f" 'schema: 1'
 file_has "S2 summary quoted" "$f" 'summary: "Renew the domain"'
 file_has "S2 status" "$f" 'status: needs-action'
 file_has "S2 due" "$f" 'due: 2026-12-07'
-file_has "S2 project" "$f" 'project: homelab'
+file_has "S2 project" "$f" 'project: website'
 file_has "S2 created" "$f" 'created: 2026-12-02'
 file_has "S2 history heading" "$f" '## History'
 file_has "S2 history line" "$f" '- 2026-12-02: added, due 2026-12-07'
 RENEW=$ID
 
-add_r "Renew the domain" --due 2026-12-07 --project homelab
+add_r "Renew the domain" --due 2026-12-07 --project website
 [ "$ID" != "$RENEW" ] && ok || bad "S1: the same reminder twice must get two ids"
 rm -f "reminders/$ID.md"
 add_r "$(printf 'x%.0s' $(seq 60))" --due today --area home
@@ -300,7 +300,7 @@ contains "R4 all completed" "One-off"
 contains "R4 all cancelled" "Cancel me"
 expect "R4 status completed" 0 "$REMIND" list --status completed
 lacks "R4 completed only" "Renew the domain"
-expect "R4 project filter" 0 "$REMIND" list --project homelab
+expect "R4 project filter" 0 "$REMIND" list --project website
 contains "R4 project match" "Renew the domain"
 lacks "R4 project excludes" "Recurring"
 expect "R4 area filter" 0 "$REMIND" list --area a1

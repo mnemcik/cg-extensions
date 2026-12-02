@@ -805,7 +805,7 @@ cmd_add() {
     esac
   done
   summary=$(trimmed "$(oneline "$summary")")
-  [ -n "$summary" ] || usage_die "add: the reminder's text is required, e.g. cg remind add \"Renew the domain\" --due 2027-01-15 --project homelab"
+  [ -n "$summary" ] || usage_die "add: the reminder's text is required, e.g. cg remind add \"Renew the domain\" --due 2027-01-15 --project website"
   [ -n "$due" ] || usage_die "add: --due is required (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)"
   [ -n "$project$areas" ] || usage_die "add: give --project <slug> or --area <slug> (a reminder belongs to a project or an area)"
   [ -z "$project" ] || valid_slug "$project" || usage_die "project: '$project' is not a slug ([a-z0-9][a-z0-9-]*)"

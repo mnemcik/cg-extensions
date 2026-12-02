@@ -28,8 +28,8 @@ The extension contributes:
 ## Usage
 
 ```sh
-cg remind add "Renew the domain" --due 2027-01-15 --project homelab
-cg remind add "Check the backups" --due +1w --area homelab --every month --day -1
+cg remind add "Renew the domain" --due 2027-01-15 --project website
+cg remind add "Check the backups" --due +1w --area website --every month --day -1
 cg remind list                     # open reminders, sorted by due date
 cg remind list --overdue --by project
 cg remind list --area energy --due-before +2w --json
