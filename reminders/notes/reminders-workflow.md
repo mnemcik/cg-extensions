@@ -38,11 +38,11 @@ Below the frontmatter: free notes, then a `## History` section that `cg remind` 
 cg remind add "Renew the domain" --due 2027-01-15 --project website
 cg remind add "Check the backups" --due +1w --area website --every month --day -1
 cg remind add "Weekly review" --due tomorrow --project life --every week --on MO,FR
-cg remind add "Change the filter" --due 2027-03-01 --project home --every month --interval 3 --repeat-from completion
+cg remind add "Change the filter" --due 2027-03-01 --project garden --every month --interval 3 --repeat-from completion
 cg remind list                         # open reminders, sorted by due date
 cg remind list --overdue
 cg remind list --project website --by week
-cg remind list --area energy --due-before +2w
+cg remind list --area car --due-before +2w
 cg remind list --status all --json     # every field, plus id, path and overdue_days
 cg remind show <id>                    # the file, and a recurring reminder's next dates
 cg remind done <id> [--date <date>]
@@ -52,7 +52,7 @@ cg remind edit <id> --due 2027-02-01 --summary "Renew the domain and the certifi
 cg remind lint
 ```
 
-Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`. Ids can be shortened to any unique prefix (they start with the created date, e.g. `2026-12-02-renew`). In `add`, everything after `--` is the summary.
+Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and `--due-after` leave out the day itself. Ids can be shortened to any unique prefix (they start with the created date, e.g. `2026-12-02-renew`). In `add`, everything after `--` is the summary.
 
 ## Recurrence and snooze
 

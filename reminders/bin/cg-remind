@@ -247,17 +247,17 @@ function feed(line,   key, val, rest, c, i, out, q, n, el, j, s) {
     }
     if (!q) { err(key, "unterminated quoted value"); F[key] = ""; return }
     if (q != length(val)) { err(key, "text after the closing quote"); F[key] = ""; return }
-    if (key == "areas") { err(key, "write a flow list of slugs, e.g. [home, energy]"); F[key] = ""; return }
+    if (key == "areas") { err(key, "write a flow list of slugs, e.g. [garden, car]"); F[key] = ""; return }
     F[key] = out; Q[key] = 1; return
   }
   if (key == "areas") {
-    if (val !~ /^\[.*\]$/) { err(key, "write a flow list of slugs, e.g. [home, energy]"); F[key] = ""; return }
+    if (val !~ /^\[.*\]$/) { err(key, "write a flow list of slugs, e.g. [garden, car]"); F[key] = ""; return }
     s = trim(substr(val, 2, length(val) - 2)); out = ""
     if (s != "") {
       n = split(s, el, ",")
       for (j = 1; j <= n; j++) {
         el[j] = trim(el[j])
-        if (el[j] !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) { err(key, "write a flow list of slugs, e.g. [home, energy]"); F[key] = ""; return }
+        if (el[j] !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) { err(key, "write a flow list of slugs, e.g. [garden, car]"); F[key] = ""; return }
         out = out (j > 1 ? "," : "") el[j]
       }
     }
@@ -1191,8 +1191,9 @@ Usage:
   cg remind lint [--strict] | lint --staged
   cg remind version
 
-Dates: YYYY-MM-DD, today, tomorrow, +Nd or +Nw. Ids can be shortened to any
-unique prefix. CG_REMIND_TODAY=YYYY-MM-DD sets the day cg remind takes as today.
+Dates: YYYY-MM-DD, today, tomorrow, +Nd or +Nw; --due-before and --due-after
+leave out the day itself. Ids can be shortened to any unique prefix.
+CG_REMIND_TODAY=YYYY-MM-DD sets the day cg remind takes as today.
 
 Exit codes: 0 ok, 1 error, 2 usage.
 EOF

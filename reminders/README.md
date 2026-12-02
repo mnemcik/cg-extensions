@@ -32,7 +32,7 @@ cg remind add "Renew the domain" --due 2027-01-15 --project website
 cg remind add "Check the backups" --due +1w --area website --every month --day -1
 cg remind list                     # open reminders, sorted by due date
 cg remind list --overdue --by project
-cg remind list --area energy --due-before +2w --json
+cg remind list --area car --due-before +2w --json
 cg remind show <id>
 cg remind done <id>
 cg remind snooze <id> --days 3
@@ -59,12 +59,18 @@ cg remind help
 
 [`schema/reminder.schema.json`](schema/reminder.schema.json) (JSON Schema 2020-12) is the published description of a reminder's frontmatter; `cg remind` implements the same rules itself, and the test suite checks that both accept and reject the same fixtures. The schema applies to the frontmatter read with **every scalar as its source text**: a bare token as written, a double-quoted string with its quotes removed and `\"` and `\\` decoded, and `areas` as an array of strings. A tool reading the files with a YAML library must load scalars as their source text (for example PyYAML's `BaseLoader`), not resolve types and convert back, which loses the original text (`007`, `1.10`, `on`).
 
-The files use a flat subset of YAML: one `key: value` line per field; `summary` and `source` always double-quoted; `areas` a flow list (`[home, energy]`); no comments, block lists, multi-line values, single quotes or anchors. Every file in the subset is valid YAML; anything outside it is a lint error.
+The files use a flat subset of YAML: one `key: value` line per field; `summary` and `source` always double-quoted; `areas` a flow list (`[garden, car]`); no comments, block lists, multi-line values, single quotes or anchors. Every file in the subset is valid YAML; anything outside it is a lint error.
 
 ## Install
 
 ```sh
 cg extension install cg/reminders
+```
+
+Until the extension is listed in the registry, install it from this repository:
+
+```sh
+cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 ```
 
 ## Requirements and limits

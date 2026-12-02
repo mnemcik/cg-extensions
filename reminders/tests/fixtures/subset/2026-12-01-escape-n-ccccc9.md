@@ -3,6 +3,6 @@ schema: 1
 summary: "a\nb"
 status: needs-action
 due: 2026-12-07
-project: home
+project: garden
 created: 2026-12-01
 ---

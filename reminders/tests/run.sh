@@ -75,18 +75,18 @@ RENEW=$ID
 add_r "Renew the domain" --due 2026-12-07 --project website
 [ "$ID" != "$RENEW" ] && ok || bad "S1: the same reminder twice must get two ids"
 rm -f "reminders/$ID.md"
-add_r "$(printf 'x%.0s' $(seq 60))" --due today --area home
+add_r "$(printf 'x%.0s' $(seq 60))" --due today --area garden
 same "S1 slug at most 40 chars" "$(printf '%s' "$ID" | sed 's/^2026-12-02-//; s/-[0-9a-f]*$//' | awk '{ print length }')" 40
 rm -f "reminders/$ID.md"
-add_r '!!!' --due today --area home
+add_r '!!!' --due today --area garden
 case "$ID" in 2026-12-02-reminder-*) ok ;; *) bad "S1 empty slug falls back to 'reminder': $ID" ;; esac
 rm -f "reminders/$ID.md"
 
-add_r "Quotes \"and\" back\\slash, café" --due tomorrow --area home --area energy --source "https://example.com/a?b=1"
+add_r "Quotes \"and\" back\\slash, café" --due tomorrow --area garden --area car --source "https://example.com/a?b=1"
 f="reminders/$ID.md"
 file_has "W1 escapes" "$f" 'summary: "Quotes \"and\" back\\slash, café"'
 file_has "W1 tomorrow" "$f" 'due: 2026-12-03'
-file_has "W1 areas" "$f" 'areas: [home, energy]'
+file_has "W1 areas" "$f" 'areas: [garden, car]'
 file_has "W1 source" "$f" 'source: "https://example.com/a?b=1"'
 rm -f "$f"
 add_r "Plus days" --due +5d --project p; same "W1 +Nd" "$(due_of "$ID")" 2026-12-07; rm -f "reminders/$ID.md"
@@ -323,8 +323,8 @@ expect "R4 bad status" 2 "$REMIND" list --status open
 # a small fresh repo for exact ordering, overdue and grouping
 newrepo
 add_r "C later" --due 2026-12-20 --project beta
-add_r "A overdue" --due 2026-11-28 --project alpha --area home
-add_r "B today" --due 2026-12-02 --area home --area energy
+add_r "A overdue" --due 2026-11-28 --project alpha --area garden
+add_r "B today" --due 2026-12-02 --area garden --area car
 add_r "D week" --due 2026-12-07 --project alpha
 expect "R4 sorted by due" 0 "$REMIND" list
 same "R4 order" "$(printf '%s\n' "$out" | awk '{ print $1 }' | tr '\n' ' ')" "2026-11-28 2026-12-02 2026-12-07 2026-12-20 "
@@ -335,7 +335,7 @@ same "R4 overdue only" "$(printf '%s\n' "$out" | grep -c .)" 1
 expect "R4 by project" 0 "$REMIND" list --by project
 same "R4 project groups" "$(printf '%s\n' "$out" | grep -v '^ ' | grep . | tr '\n' '|')" "alpha|beta|(no project)|"
 expect "R4 by area" 0 "$REMIND" list --by area
-same "R4 area groups" "$(printf '%s\n' "$out" | grep -v '^ ' | grep . | tr '\n' '|')" "energy|home|(no area)|"
+same "R4 area groups" "$(printf '%s\n' "$out" | grep -v '^ ' | grep . | tr '\n' '|')" "car|garden|(no area)|"
 contains "R4 a reminder in each of its areas" "B today"
 same "R4 B under both areas" "$(printf '%s\n' "$out" | grep -c 'B today')" 2
 expect "R4 by week" 0 "$REMIND" list --by week
@@ -344,7 +344,7 @@ expect "R4 json" 0 "$REMIND" list --json
 contains "R4 json id" '"id":"'
 contains "R4 json path" '"path":"reminders/'
 contains "R4 json overdue" '"overdue_days":4'
-contains "R4 json areas array" '"areas":["home","energy"]'
+contains "R4 json areas array" '"areas":["garden","car"]'
 if command -v python3 >/dev/null 2>&1; then
   n=$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d), d[0]["summary"], d[0]["overdue_days"])' 2>&1)
   same "R4 json parses" "$n" "4 A overdue 4"
@@ -478,6 +478,15 @@ expect "L2 a reminder changed into a symlink" 1 "$REMIND" lint --staged
 contains "L2 type change" "not a regular file"
 rm -f "reminders/$ID.md"; git reset -q -- reminders; git checkout -q -- reminders
 same "L2 type-change cleanup" "$(git status --porcelain)" ""
+# Two ids that differ only in case can't share a case-insensitive work tree, but
+# git's index (and a case-sensitive disk) can hold both: L1's duplicate-id rule.
+B=$(git hash-object -w "reminders/$ID.md")
+git update-index --add --cacheinfo "100644,$B,reminders/2026-12-02-dup-abcdef.md"
+git update-index --add --cacheinfo "100644,$B,reminders/2026-12-02-dup-ABCDEF.md"
+expect "L1/L2 duplicate id" 1 "$REMIND" lint --staged
+contains "L1 duplicate id" "(file name): duplicate id (also reminders/2026-12-02-dup-"
+git rm -q --cached reminders/2026-12-02-dup-abcdef.md reminders/2026-12-02-dup-ABCDEF.md
+same "L1 duplicate-id cleanup" "$(git status --porcelain)" ""
 
 # the hook, through a fake cg that runs this cg-remind
 mkdir -p "$T/fakebin" "$T/nocg"
