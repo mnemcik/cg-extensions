@@ -6,12 +6,12 @@ The workspace keeps its **dated reminders**, one-off and recurring, as structure
 
 Each reminder is a markdown file, `reminders/<id>.md` at the root of the workspace's work tree. The id is `<created date>-<slug of the summary>-<6 random hex digits>`, so two sessions adding the same reminder on the same day still create different files and their lands don't conflict. Reminder files are workspace content like any other: **stage and commit them by name** with the session's work, or they never reach the landing branch.
 
-The frontmatter fields are named after iCalendar `VTODO` and checked against the extension's published schema (`schema/reminder.schema.json` in the extension):
+The frontmatter fields are named after iCalendar `VTODO` and checked against the extension's published schema (`schema/reminder.schema.json` in the extension). Files are UTF-8; text values hold no control characters (C0, DEL, C1) and no Unicode bidi controls:
 
 | Field | Meaning |
 |---|---|
 | `schema` | `1` |
-| `summary` | One line, 1–200 characters (always double-quoted) |
+| `summary` | One line, 1–200 characters, without control characters (always double-quoted) |
 | `due` | The day it is due, `YYYY-MM-DD`; required while open |
 | `status` | `needs-action` (open), `completed` or `cancelled` |
 | `project`, `areas` | The project slug and/or a list of area slugs; at least one is required |

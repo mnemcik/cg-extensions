@@ -619,6 +619,72 @@ expect "S5 empty landed file" 0 "$REMIND" list --status all --json
 contains "S5 empty landed reported" "1 invalid reminder skipped"
 lacks "S5 empty landed not listed" '"id"'
 
+# ================================================================ terminal output, file names, encodings
+ESC=$(printf '\033')
+# an ambiguous prefix with no landed ref (no commit yet): the ids come from file names
+rm -rf "$T/nc"; mkdir -p "$T/nc/reminders"; cd "$T/nc" && git init -q -b main
+printf -- '---\n' >"reminders/2026-12-02-amb${ESC}x-abcdef.md"
+printf -- '---\n' >"reminders/2026-12-02-amb${ESC}y-abcdef.md"
+expect "ambiguous prefix refused" 1 "$REMIND" show 2026-12-02-amb
+contains "ambiguous prefix names the matches" "matches 2 reminders"
+case "$out" in *"$ESC"*) bad "ambiguous prefix printed a control byte from a file name" ;; *) ok ;; esac
+# W6 with a hand-edited landed value: the message never prints control bytes
+newrepo
+add_r "Landed edit" --due 2026-12-07 --project p; LE=$ID
+commit base
+git worktree add -q -b s "$T/wle"
+( cd "$T/wle" && "$REMIND" snooze "$LE" --days 1 >/dev/null ) || bad "W6 edit: snooze in s"
+sed "s/^due: .*/due: 2026-12-0${ESC}[31m9/" "reminders/$LE.md" >"$T/le" && cp "$T/le" "reminders/$LE.md" && commit landed-edit
+out=$(cd "$T/wle" && "$REMIND" done "$LE" 2>&1); rc=$?
+same "W6 hand-edited landed value refused" "$rc" 1
+contains "W6 hand-edited landed value shown as ?" "changed in the landed state (due 2026-12-0?[31m9 there)"
+case "$out" in *"$ESC"*) bad "W6 printed a control byte from the landed file" ;; *) ok ;; esac
+git worktree remove --force "$T/wle"
+# invalid UTF-8 is refused, so list --json stays valid JSON
+newrepo
+add_r "Fine" --due 2026-12-07 --project p
+printf -- '---\nschema: 1\nsummary: "caf\351"\nstatus: needs-action\ndue: 2026-12-07\nproject: p\ncreated: 2026-12-02\n---\n' >reminders/2026-12-02-latin1-abcdef.md
+expect "invalid UTF-8 refused" 1 "$REMIND" lint
+contains "invalid UTF-8 named" "summary: must be valid UTF-8"
+json=$("$REMIND" list --json 2>/dev/null)
+if command -v python3 >/dev/null 2>&1; then
+  printf '%s' "$json" | python3 -c 'import json, sys; d = json.loads(sys.stdin.buffer.read().decode("utf-8")); assert len(d) == 1, d' && ok || bad "list --json is not valid UTF-8 JSON with one reminder: $json"
+else
+  skip "list --json UTF-8 check (needs python3)"
+fi
+rm -f reminders/2026-12-02-latin1-abcdef.md
+# C1 and bidi controls: refused in values, shown as ? from the body
+expect "bidi control in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\256b')" --due today --project p
+contains "bidi control named" "summary: must be one line without control characters"
+printf 'body \302\205 and \342\200\256 and \342\201\246 end\n' >>"reminders/$ID.md"
+expect "show maps C1 and bidi controls" 0 "$REMIND" show "$ID"
+contains "C1 and bidi as ?" "body ? and ? and ? end"
+# names git quotes (a '"' here) are reported, never skipped silently
+newrepo
+add_r "Quoted" --due 2026-12-07 --project p
+cp "reminders/$ID.md" 'reminders/2026-12-02-q"x-abcdef.md'
+git add reminders
+expect "staged quoted name refused" 1 "$REMIND" lint --staged
+contains "staged quoted name reported" 'reminders/2026-12-02-q\"x-abcdef.md": (file name): must be'
+contains "staged quoted name counted" "1 invalid reminder file(s) staged"
+git commit -q -m quoted; git checkout -q -b s
+expect "landed quoted name" 0 "$REMIND" list
+contains "landed quoted name counted" "1 invalid reminder skipped"
+contains "landed valid reminder listed" "Quoted"
+# lint --staged with --strict first still checks the index being committed
+newrepo
+add_r "Index" --due 2026-12-07 --project p
+git add reminders; cp .git/index "$T/alt-index"
+sed 's/^status: .*/status: open/' "reminders/$ID.md" >"$T/s" && cp "$T/s" "reminders/$ID.md" && git add reminders
+expect "staged with --strict first: the index being committed" 0 env GIT_INDEX_FILE="$T/alt-index" "$REMIND" lint --strict --staged
+expect "staged with --strict first: the default index" 1 "$REMIND" lint --strict --staged
+# show on a snoozed recurring reminder lists occurrences after the snoozed date
+newrepo
+add_r "Snoozed weekly" --due 2026-12-07 --project p --every week --on MO
+"$REMIND" snooze "$ID" --to 2026-12-16 >/dev/null || bad "snooze for show"
+expect "show snoozed recurring" 0 "$REMIND" show "$ID"
+contains "show snoozed: next after the snoozed date" "Next occurrences: 2026-12-21, 2026-12-28, 2027-01-04"
+
 # ================================================================ where it reads and writes
 newrepo
 git worktree add -q -b session "$T/wt"

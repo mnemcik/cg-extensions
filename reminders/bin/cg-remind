@@ -19,8 +19,9 @@ export LC_ALL
 VERSION="0.1.0"
 US=$'\037'
 
-die()       { printf 'cg remind: %s\n' "$*" >&2; exit 1; }
-usage_die() { printf 'cg remind: %s\n' "$*" >&2; printf "Run 'cg remind help' for usage.\n" >&2; exit 2; }
+# Messages can carry file names and values from the workspace: control bytes are shown as '?'.
+die()       { printf 'cg remind: %s\n' "$*" | noctl >&2; exit 1; }
+usage_die() { printf 'cg remind: %s\n' "$*" | noctl >&2; printf "Run 'cg remind help' for usage.\n" >&2; exit 2; }
 
 # ---------------------------------------------------------------- awk library
 # Shared by every awk program below. Dates are "YYYY-MM-DD" strings or day
@@ -61,7 +62,15 @@ function sdn(s) { return dn(substr(s, 1, 4) + 0, substr(s, 6, 2) + 0, substr(s, 
 function wday(z) { return ((z + 3) % 7 + 7) % 7 }
 function wdidx(s) { return (index("MOTUWETHFRSASU", s) - 1) / 2 }
 function isslug(s) { return s ~ /^[a-z0-9][a-z0-9-]*$/ }
-function hasctl(s) { return s ~ /[\001-\037\177]/ }
+# hasctl: C0 controls, DEL, C1 controls (UTF-8) and the Unicode bidi controls
+# U+202A-U+202E and U+2066-U+2069.
+function hasctl(s) { return s ~ /[\001-\037\177]/ || s ~ /\302[\200-\237]/ || s ~ /\342\200[\252-\256]/ || s ~ /\342\201[\246-\251]/ }
+# badutf8: s holds a byte that is not part of a well-formed UTF-8 sequence.
+function badutf8(s,   t) {
+  t = s
+  gsub(/[\302-\337][\200-\277]|\340[\240-\277][\200-\277]|[\341-\354\356\357][\200-\277][\200-\277]|\355[\200-\237][\200-\277]|\360[\220-\277][\200-\277][\200-\277]|[\361-\363][\200-\277][\200-\277][\200-\277]|\364[\200-\217][\200-\277][\200-\277]/, "", t)
+  return t ~ /[\200-\377]/
+}
 # nchars: UTF-8 characters (bytes that are not continuation bytes).
 function nchars(s,   t, n) { t = s; n = gsub(/[\200-\277]/, "", t); return length(s) - n }
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
@@ -230,6 +239,7 @@ function feed(line,   key, val, rest, c, i, out, q, n, el, j, s) {
   if (index(KNOWN, " " key " ") == 0 && key !~ /^x-[A-Za-z0-9_-]+$/) { err(key, "unknown field (other tools can use fields starting x-)"); return }
   if (key in F) { err(key, "repeated field"); return }
   if (rest !~ /^[ \t]/ || trim(rest) == "") { err(key, "empty value"); F[key] = ""; return }
+  if (badutf8(rest)) { err(key, "must be valid UTF-8"); F[key] = ""; return }
   val = trim(rest)
   KO[++NK] = key
   c = substr(val, 1, 1)
@@ -481,6 +491,20 @@ check_files() {
 }
 id_of() { local b=${1##*/}; printf '%s' "${b%.md}"; }
 
+# quoted_x ORIGIN: reads a git listing on stdin (one path per line, or
+# ls-tree / ls-files -s lines with the path after a tab) and prints an X line
+# for each reminders/*.md path git C-quoted even with core.quotePath=false (a
+# name with '"', '\', a tab or a control character). cg remind never reads
+# such a file, and it must not drop out of a view or lint silently either.
+quoted_x() {
+  O="$1" awk -F'\t' '
+    { p = (NF > 1 ? $2 : $1) }
+    p ~ /^"reminders\/[^\/]*\.md"$/ {
+      id = p; sub(/^"reminders\//, "", id); sub(/\.md"$/, "", id)
+      printf "X\037%s\037%s\037%s\037(file name)\037must be <created date>-<slug>-<6 hex digits>.md\n", id, ENVIRON["O"], p
+    }'
+}
+
 # validate_set BATCH_INPUT FILE...: runs the validator over git objects (lines
 # "<blob sha> <origin> <path>", read with one git cat-file --batch) and
 # session files. BATCH_INPUT may be empty.
@@ -502,30 +526,33 @@ validate_set() {
 
 # tmp_list: a scratch file for check_files' list, in the git dir (never in the
 # work tree), removed on exit.
-TMPLIST=""
+TMPLIST="" TMPW=""
 tmp_list() {
   local gd
   gd=$(git rev-parse --absolute-git-dir 2>/dev/null) || die "cannot find the git directory"
   TMPLIST="$gd/cg-remind.$$.list"
   rm -f "$TMPLIST"
   ( set -C; : >"$TMPLIST" ) 2>/dev/null || die "cannot create $TMPLIST"
-  trap 'rm -f "$TMPLIST" "$TMPLIST.links"' EXIT
+  trap 'rm -f "$TMPLIST" "$TMPLIST.links" ${TMPW:+"$TMPW"}' EXIT
 }
 
 # view_records: V/X lines for the view (R3): for each id, the session tree's
 # file when it differs from its version at the merge base of HEAD and the
 # landed ref, else the landed ref's file.
 view_records() {
-  local changed="" batch="" files=() f
+  local changed="" batch="" files=() f listing tree
   if [ -n "$BASE" ]; then
-    changed=$({ git -c core.quotePath=false diff --name-only --no-renames "$BASE" -- reminders/ 2>/dev/null
-                git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null; } |
-              grep -E "$NAME_RE" | sort -u)
+    listing=$({ git -c core.quotePath=false diff --name-only --no-renames "$BASE" -- reminders/ 2>/dev/null
+                git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null; } | sort -u)
+    changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
+    printf '%s\n' "$listing" | quoted_x S
   else
     changed=$(session_files)
   fi
   if [ -n "$LANDED" ]; then
-    batch=$(git -c core.quotePath=false ls-tree "$LANDED" -- reminders/ 2>/dev/null |
+    tree=$(git -c core.quotePath=false ls-tree "$LANDED" -- reminders/ 2>/dev/null)
+    printf '%s\n' "$tree" | quoted_x L
+    batch=$(printf '%s\n' "$tree" |
       CH="$changed" awk -F'\t' '
         BEGIN { n = split(ENVIRON["CH"], c, "\n"); for (i = 1; i <= n; i++) skip[c[i]] = 1 }
         $2 ~ /^reminders\/[^.\/][^\/]*\.md$/ && !($2 in skip) {
@@ -620,7 +647,8 @@ slugify() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40 | sed -e 's/-$//'
 }
 yq_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
-noctl() { tr -d '\r' | tr '\001-\010\013-\037\177' '?'; }
+C1_RE=$(printf '\302[\200-\237]'); BIDI1_RE=$(printf '\342\200[\252-\256]'); BIDI2_RE=$(printf '\342\201[\246-\251]')
+noctl() { tr -d '\r' | tr '\001-\010\013-\037\177' '?' | sed "s/$C1_RE/?/g; s/$BIDI1_RE/?/g; s/$BIDI2_RE/?/g"; }
 oneline() { printf '%s' "$1" | tr '\t\r\n' '   '; }
 trimmed() { printf '%s' "$1" | sed -e 's/^ *//' -e 's/ *$//'; }
 rand_hex() {
@@ -699,6 +727,7 @@ save() {
   mkdir -p reminders || die "cannot create $ROOT/reminders"
   [ ! -L reminders ] || die "$ROOT/reminders is a symbolic link; refusing to write through it"
   tmp="reminders/.$R_ID.md.tmp.$$"
+  TMPW=$tmp
   rm -f "$tmp"
   ( set -C; emit_reminder >"$tmp" ) 2>/dev/null || { rm -f "$tmp"; die "cannot write $tmp"; }
   [ -f "$tmp" ] && [ ! -L "$tmp" ] || { rm -f "$tmp"; die "$tmp is not a regular file"; }
@@ -1087,7 +1116,10 @@ cmd_show() {
     if [ "${R_REPEAT:-schedule}" = completion ]; then
       printf '\nNext due if done today: %s\n' "$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY")"
     else
-      printf '\nNext occurrences: %s\n' "$(calc next "$R_RRULE" "$R_DTSTART" "${R_RECID:-$R_DUE}" 3 | tr '\n' ' ' | sed 's/ $//; s/ /, /g')"
+      local from=$R_DUE
+      # A snoozed occurrence: the next ones come after the later of the two dates.
+      if [ -n "$R_RECID" ] && [ "$R_RECID" \> "$R_DUE" ]; then from=$R_RECID; fi
+      printf '\nNext occurrences: %s\n' "$(calc next "$R_RRULE" "$R_DTSTART" "$from" 3 | tr '\n' ' ' | sed 's/ $//; s/ /, /g')"
     fi
   fi
 }
@@ -1112,16 +1144,19 @@ cmd_lint() {
   done
   local out nerr nfiles warns="" nwarn=0
   if [ -n "$staged" ]; then
-    local names batch
-    names=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AMT -- reminders/ 2>/dev/null | grep -E "$NAME_RE")
-    [ -n "$names" ] || return 0
-    batch=$(printf '%s\n' "$names" | while IFS= read -r f; do git -c core.quotePath=false ls-files -s -- "$f"; done |
+    local listing names quoted batch
+    listing=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AMT -- reminders/ 2>/dev/null)
+    names=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
+    quoted=$(printf '%s\n' "$listing" | quoted_x I)
+    [ -n "$names" ] || [ -n "$quoted" ] || return 0
+    batch=$(printf '%s\n' "$names" | while IFS= read -r f; do [ -n "$f" ] && git -c core.quotePath=false ls-files -s -- "$f"; done |
       awk -F'\t' '{ split($1, m, " "); if (m[1] == "120000") printf "LINK %s\n", $2; else printf "%s I %s\n", m[2], $2 }')
     out=$( { printf '%s\n' "$batch" | awk '$1 == "LINK" { sub(/^LINK /, ""); print }' | while IFS= read -r f; do
                [ -n "$f" ] && printf 'X%s%s%sI%s%s%s(file)%snot a regular file (a symbolic link is never read)\n' "$US" "$(id_of "$f")" "$US" "$US" "$f" "$US" "$US"
              done
+             [ -z "$quoted" ] || printf '%s\n' "$quoted"
              validate_set "$(printf '%s\n' "$batch" | grep -v '^LINK ')"; } )
-    nfiles=$(printf '%s\n' "$names" | grep -c .)
+    nfiles=$(( $(printf '%s\n' "$names" | grep -c .) + $(printf '%s\n' "$quoted" | grep -c .) ))
   else
     local files=() f
     while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <<EOF
@@ -1207,7 +1242,9 @@ main() {
     add|done|snooze|cancel|edit|list|ls|show|lint) ;;
     *) usage_die "unknown command '$cmd'" ;;
   esac
-  if [ "$cmd" = lint ] && [ "${1-}" = --staged ]; then
+  local a staged=""
+  if [ "$cmd" = lint ]; then for a in "$@"; do [ "$a" = --staged ] && staged=1; done; fi
+  if [ -n "$staged" ]; then
     # From a git hook: the repository and index are the ones being committed.
     ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git work tree"
     cd "$ROOT" || die "cannot enter $ROOT"
