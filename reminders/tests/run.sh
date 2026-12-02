@@ -184,6 +184,8 @@ same "R2 ordinal fifth skips"      "$(rec 'FREQ=MONTHLY;BYDAY=5TU' 2026-12-29 20
 same "R2 yearly"                   "$(rec FREQ=YEARLY 2026-12-24 2026-12-24)" 2027-12-24
 same "R2 yearly from 29 February"  "$(rec FREQ=YEARLY 2024-02-29 2024-02-29)" 2028-02-29
 same "R2 yearly 29 Feb, century"   "$(rec FREQ=YEARLY 2096-02-29 2096-02-29)" 2104-02-29
+same "R2 yearly interval 400"      "$(rec 'FREQ=YEARLY;INTERVAL=400' 2026-03-01 2026-03-01)" 2426-03-01
+same "R2 monthly interval 999"     "$(rec 'FREQ=MONTHLY;INTERVAL=999' 2026-03-31 2026-03-31)" 2275-12-31
 same "R2 yearly interval 2"        "$(rec 'FREQ=YEARLY;INTERVAL=2' 2026-06-01 2026-06-01)" 2028-06-01
 same "R2 done early (weekly)"      "$(rec 'FREQ=WEEKLY;BYDAY=MO' 2026-12-14 2026-12-03 --dtstart 2026-12-07)" 2026-12-21
 same "R2 done late skips missed"   "$(rec 'FREQ=WEEKLY;BYDAY=MO' 2026-12-07 2026-12-22)" 2026-12-28
@@ -362,7 +364,13 @@ contains "R6 next three" "Next occurrences: 2026-12-14, 2026-12-21, 2026-12-28"
 add_r "Show completion" --due 2026-12-07 --project p --every month --repeat-from completion
 expect "R6 show completion" 0 "$REMIND" show "$ID"
 contains "R6 next if done today" "Next due if done today: 2027-01-02"
+printf '\nnote \033]0;title\007 here\n' >>"reminders/$ID.md"
+expect "R6 show strips control bytes" 0 "$REMIND" show "$ID"
+case "$out" in *"$(printf '\033')"*|*"$(printf '\007')"*) bad "R6: show printed control bytes" ;; *) ok ;; esac
+contains "R6 control bytes as ?" "note ?]0;title? here"
 printf -- '---\nschema: 1\n---\n' >reminders/2026-12-02-bad-show-abcdef.md
+expect "R6/L3 show reports other invalid files" 0 "$REMIND" show "$ID"
+contains "R6/L3 line" "invalid reminder skipped; run cg remind lint"
 expect "R6 show invalid" 1 "$REMIND" show 2026-12-02-bad-show-abcdef
 contains "R6 invalid errors" "summary: required"
 
@@ -383,6 +391,10 @@ rm -f reminders/wrong-name.md reminders/2026-12-01-date-mismatch-abcdef.md
 expect "L1 empty file" 1 "$REMIND" lint
 contains "L1 empty" "the file is empty"
 rm -f reminders/2026-12-02-empty-abcdef.md
+printf -- '---\n' >"reminders/2026-12-02-esc$(printf '\033')x-abcdef.md"
+expect "L1 odd file name" 1 "$REMIND" lint
+case "$out" in *"$(printf '\033')"*) bad "L1: lint printed a control byte from a file name" ;; *) ok ;; esac
+rm -f reminders/2026-12-02-esc*
 printf 'not a reminder\n' >reminders/README.txt
 expect "L1 ignores non-.md files" 0 "$REMIND" lint
 rm -f reminders/README.txt
@@ -446,9 +458,19 @@ contains "L2 marker" "1 invalid reminder file(s) staged"
 git checkout -q -- reminders 2>/dev/null; git rm -q --cached -r reminders >/dev/null 2>&1
 add_r "Fixed" --due 2026-12-07 --project p
 rm -f "reminders/$STAGED.md"; git add -A reminders
+: >reminders/2026-12-02-empty-staged-abcdef.md; git add reminders
+expect "L2 empty staged file" 1 "$REMIND" lint --staged
+contains "L2 empty" "the file is empty"
+git rm -q --cached reminders/2026-12-02-empty-staged-abcdef.md; rm -f reminders/2026-12-02-empty-staged-abcdef.md
 expect "L2 deleted files are fine" 0 "$REMIND" lint --staged
 git commit -q -m ok
 expect "L2 nothing staged" 0 "$REMIND" lint --staged
+same "L2 type-change setup: committed" "$(git ls-files -- "reminders/$ID.md")" "reminders/$ID.md"
+ln -s /etc/hosts "reminders/$ID.md.tmp" && rm -f "reminders/$ID.md" && mv "reminders/$ID.md.tmp" "reminders/$ID.md" && git add -A reminders
+expect "L2 a reminder changed into a symlink" 1 "$REMIND" lint --staged
+contains "L2 type change" "not a regular file"
+rm -f "reminders/$ID.md"; git reset -q -- reminders; git checkout -q -- reminders
+same "L2 type-change cleanup" "$(git status --porcelain)" ""
 
 # the hook, through a fake cg that runs this cg-remind
 mkdir -p "$T/fakebin" "$T/nocg"
@@ -564,10 +586,22 @@ contains "landed ref: origin/main once fetched, local main untouched" "From c2"
   git checkout -q trunk && git merge -q --ff-only s6 && git checkout -q -b s7 HEAD~1 )
 out=$(cd "$T/c1" && "$REMIND" list 2>&1)
 contains "landed ref: local trunk from .cg.json" "Local trunk"
+( cd "$T/c1" && printf '%s\n' '{"worktree":{"landingStrategy":"local","landingBranch":"m;echo${IFS}hi"}}' >.cg.json )
+out=$(cd "$T/c1" && "$REMIND" list 2>&1); rc=$?
+same "landed ref: shell characters in the branch refused" "$rc" 1
+lacks "landed ref: the raw value is not echoed" "echo"
 ( cd "$T/c1" && printf '%s\n' '{"worktree":{"landingBranch":"no..pe"}}' >.cg.json )
 out=$(cd "$T/c1" && "$REMIND" list 2>&1); rc=$?
 same "landed ref: bad branch name" "$rc" 1
 contains "landed ref: names the field" "landingBranch"
+
+# an empty file in the landed state is invalid, not an empty reminder (S5)
+newrepo
+: >reminders.keep; mkdir reminders; : >reminders/2026-03-01-empty-aaaaaa.md; git add -A; git commit -q -m empty
+git checkout -q -b s
+expect "S5 empty landed file" 0 "$REMIND" list --status all --json
+contains "S5 empty landed reported" "1 invalid reminder skipped"
+lacks "S5 empty landed not listed" '"id"'
 
 # ================================================================ where it reads and writes
 newrepo

@@ -148,7 +148,7 @@ function nextocc(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, m
   if (RF == "MONTHLY") {
     civ(start); mi0 = y0 * 12 + m0 - 1; mi = CY * 12 + CM - 1
     k = (mi - mi0) % RI; if (k) mi += RI - k
-    for (it = 0; it < 4800; it += RI) {
+    for (it = 0; it < 4800; it++) {
       y = int(mi / 12); m = mi % 12 + 1
       if (y > 9999) return -1
       mcands(y, m, d0); best = -1
@@ -161,7 +161,7 @@ function nextocc(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, m
   if (RF == "YEARLY") {
     civ(start); y = CY
     k = (y - y0) % RI; if (k) y += RI - k
-    for (it = 0; it < 400; it += RI) {
+    for (it = 0; it < 400; it++) {
       if (y > 9999) return -1
       if (d0 <= mlen(y, m0)) { x = dn(y, m0, d0); if (x >= start) return x }
       y += RI
@@ -266,7 +266,7 @@ function feed(line,   key, val, rest, c, i, out, q, n, el, j, s) {
   if (c == SQ) { err(key, "single-quoted values are not supported; use double quotes"); F[key] = ""; return }
   if (key == "summary" || key == "source") { err(key, "must be a double-quoted string"); F[key] = ""; return }
   if (key ~ /^x-/) {
-    if (val !~ /^[A-Za-z0-9._\/-]+$/) { err(key, "must be a double-quoted string or a bare [A-Za-z0-9._/-] token"); F[key] = ""; return }
+    if (val !~ /^[A-Za-z0-9._\/][A-Za-z0-9._\/-]*$/) { err(key, "must be a double-quoted string or a bare [A-Za-z0-9._/-] token that does not start with -"); F[key] = ""; return }
   } else if (val !~ /^[A-Za-z0-9][-A-Za-z0-9._\/=;,+]*$/) { err(key, "this value must be double-quoted"); F[key] = ""; return }
   F[key] = val; Q[key] = 0
 }
@@ -277,6 +277,7 @@ function absent(k, why) { if (k in F) err(k, why) }
 function finish(   base, id, i, ar, n, s, j, json, k, line) {
   if (!open) return
   open = 0
+  if (st == 0) err("(frontmatter)", "the file is empty")
   if (st == 1) err("(frontmatter)", "not closed with a --- line")
   base = path; sub(/^.*\//, "", base); id = base; sub(/\.md$/, "", id)
   if (base !~ /\.md$/ || id !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[a-z0-9]+(-[a-z0-9]+)*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/)
@@ -433,6 +434,10 @@ $(awk "$CFG_PROG" .cg.json 2>/dev/null)
 EOF
   fi
   [ -n "$branch" ] || branch=main
+  # Only plain branch names: the name is printed in a suggested command (W6).
+  case "$branch" in
+    -*|*[!A-Za-z0-9._/-]*) die ".cg.json worktree.landingBranch is not a plain branch name (letters, digits, '.', '_', '/', '-')" ;;
+  esac
   git check-ref-format --branch "$branch" >/dev/null 2>&1 || die ".cg.json worktree.landingBranch '$branch' is not a valid branch name"
   case "$strategy" in
     local) ref="refs/heads/$branch" ;;
@@ -614,6 +619,7 @@ slugify() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40 | sed -e 's/-$//'
 }
 yq_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
+noctl() { tr -d '\r' | tr '\001-\010\013-\037\177' '?'; }
 oneline() { printf '%s' "$1" | tr '\t\r\n' '   '; }
 trimmed() { printf '%s' "$1" | sed -e 's/^ *//' -e 's/ *$//'; }
 rand_hex() {
@@ -701,6 +707,8 @@ save() {
     die "refused: the result would be invalid, nothing was written:
 $errs"
   fi
+  # Re-checked right before the rename: never move into a link (a directory link would take the file elsewhere).
+  if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then rm -f "$tmp"; die "$target is not a regular file; refusing to replace it"; fi
   mv -f "$tmp" "$target" || { rm -f "$tmp"; die "cannot replace $target"; }
 }
 
@@ -1060,11 +1068,13 @@ cmd_show() {
   load_view
   local id line origin errs
   id=$(resolve_id "$1") || exit 1
+  report_invalid
   origin=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$2 == ENVIRON["I"] { print $3; exit }')
   printf 'reminders/%s.md%s\n\n' "$id" "$([ "$origin" = L ] && printf ' (landed state, %s)' "$LANDED_REF")"
   errs=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s\n", $5, $6 }')
-  if [ "$origin" = L ]; then git cat-file blob "$LANDED:reminders/$id.md" 2>/dev/null
-  elif [ -f "reminders/$id.md" ] && [ ! -L "reminders/$id.md" ]; then cat "reminders/$id.md"
+  # Control bytes (terminal escapes) are shown as '?': the file is data.
+  if [ "$origin" = L ]; then git cat-file blob "$LANDED:reminders/$id.md" 2>/dev/null | noctl
+  elif [ -f "reminders/$id.md" ] && [ ! -L "reminders/$id.md" ]; then noctl <"reminders/$id.md"
   fi
   if [ -n "$errs" ]; then
     printf '\ncg remind: %s is invalid, so cg remind won'"'"'t act on it:\n%s\n' "$id" "$errs" >&2
@@ -1102,7 +1112,7 @@ cmd_lint() {
   local out nerr nfiles warns="" nwarn=0
   if [ -n "$staged" ]; then
     local names batch
-    names=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AM -- reminders/ 2>/dev/null | grep -E "$NAME_RE")
+    names=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AMT -- reminders/ 2>/dev/null | grep -E "$NAME_RE")
     [ -n "$names" ] || return 0
     batch=$(printf '%s\n' "$names" | while IFS= read -r f; do git -c core.quotePath=false ls-files -s -- "$f"; done |
       awk -F'\t' '{ split($1, m, " "); if (m[1] == "120000") printf "LINK %s\n", $2; else printf "%s I %s\n", m[2], $2 }')
@@ -1132,7 +1142,7 @@ EOF
   [ -z "$dups" ] || out="$out
 $dups"
   nerr=$(printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { n++ } END { print n + 0 }')
-  printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { printf "%s: %s: %s\n", $4, $5, $6 }'
+  printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { printf "%s: %s: %s\n", $4, $5, $6 }' | noctl
   if [ -n "$warns" ]; then
     printf '%s\n' "$warns" | sed "s/: open todo/: warning: open todo/"
   fi
