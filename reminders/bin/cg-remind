@@ -520,7 +520,8 @@ id_of() { local b=${1##*/}; printf '%s' "${b%.md}"; }
 # SKIP_BEGIN: an awk BEGIN block reading ENVIRON["CH_FILE"] (when set) into skip[].
 SKIP_BEGIN='BEGIN { f = ENVIRON["CH_FILE"]; if (f != "") { while ((r = (getline l <f)) > 0) skip[l] = 1; if (r < 0) exit 2; close(f) } }'
 
-# write_tmp FILE CONTENT: a scratch file in the git dir, never an existing one.
+# write_tmp FILE CONTENT: a scratch file in the git dir; noclobber refuses an
+# existing regular file (the git dir is the user's own, as for $TMPLIST).
 write_tmp() {
   rm -f "$1"
   ( set -C; printf '%s\n' "$2" >"$1" ) 2>/dev/null || die "cannot create $1"
