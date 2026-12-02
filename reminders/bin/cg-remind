@@ -551,10 +551,11 @@ EOF
 VIEW=""
 load_view() { VIEW=$(view_records); }
 
-# report_invalid: the L3 line on stderr when the view holds invalid files.
+# report_invalid [ID]: the L3 line on stderr when the view holds invalid
+# files other than ID (show reports the one it shows in full instead).
 report_invalid() {
   local n
-  n=$(printf '%s\n' "$VIEW" | awk -F"$US" '$1 == "X" && !seen[$2]++ { n++ } END { print n + 0 }')
+  n=$(printf '%s\n' "$VIEW" | I="${1:-}" awk -F"$US" '$1 == "X" && $2 != ENVIRON["I"] && !seen[$2]++ { n++ } END { print n + 0 }')
   [ "$n" -gt 0 ] && printf '%s invalid reminder%s skipped; run cg remind lint\n' "$n" "$([ "$n" -eq 1 ] || echo s)" >&2
   return 0
 }
@@ -1068,7 +1069,7 @@ cmd_show() {
   load_view
   local id line origin errs
   id=$(resolve_id "$1") || exit 1
-  report_invalid
+  report_invalid "$id"
   origin=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$2 == ENVIRON["I"] { print $3; exit }')
   printf 'reminders/%s.md%s\n\n' "$id" "$([ "$origin" = L ] && printf ' (landed state, %s)' "$LANDED_REF")"
   errs=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s\n", $5, $6 }')
@@ -1144,7 +1145,7 @@ $dups"
   nerr=$(printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { n++ } END { print n + 0 }')
   printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { printf "%s: %s: %s\n", $4, $5, $6 }' | noctl
   if [ -n "$warns" ]; then
-    printf '%s\n' "$warns" | sed "s/: open todo/: warning: open todo/"
+    printf '%s\n' "$warns" | sed "s/: open todo/: warning: open todo/" | noctl
   fi
   if [ "$nerr" -gt 0 ]; then
     if [ -n "$staged" ]; then

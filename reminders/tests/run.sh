@@ -185,6 +185,7 @@ same "R2 yearly"                   "$(rec FREQ=YEARLY 2026-12-24 2026-12-24)" 20
 same "R2 yearly from 29 February"  "$(rec FREQ=YEARLY 2024-02-29 2024-02-29)" 2028-02-29
 same "R2 yearly 29 Feb, century"   "$(rec FREQ=YEARLY 2096-02-29 2096-02-29)" 2104-02-29
 same "R2 yearly interval 400"      "$(rec 'FREQ=YEARLY;INTERVAL=400' 2026-03-01 2026-03-01)" 2426-03-01
+same "R2 monthly 31, many skips"   "$(rec 'FREQ=MONTHLY;INTERVAL=989' 2027-01-31 2027-01-31)" 2521-07-31
 same "R2 monthly interval 999"     "$(rec 'FREQ=MONTHLY;INTERVAL=999' 2026-03-31 2026-03-31)" 2275-12-31
 same "R2 yearly interval 2"        "$(rec 'FREQ=YEARLY;INTERVAL=2' 2026-06-01 2026-06-01)" 2028-06-01
 same "R2 done early (weekly)"      "$(rec 'FREQ=WEEKLY;BYDAY=MO' 2026-12-14 2026-12-03 --dtstart 2026-12-07)" 2026-12-21
@@ -373,6 +374,7 @@ expect "R6/L3 show reports other invalid files" 0 "$REMIND" show "$ID"
 contains "R6/L3 line" "invalid reminder skipped; run cg remind lint"
 expect "R6 show invalid" 1 "$REMIND" show 2026-12-02-bad-show-abcdef
 contains "R6 invalid errors" "summary: required"
+lacks "R6 show invalid not counted as skipped" "invalid reminder skipped"
 
 # ================================================================ L1, L4 lint
 newrepo
@@ -422,6 +424,11 @@ contains "L4 around" "projects/beta/todo.md:1:"
 contains "L4 count" "5 warning(s)"
 expect "L4 strict" 1 "$REMIND" lint --strict
 same "L4 never edits" "$(grep -c '' projects/alpha/todo.md)" 8
+mkdir "projects/a$(printf '\033')b"
+printf -- '- [ ] review by 2026-12-15\n' >"projects/a$(printf '\033')b/todo.md"
+expect "L4 odd project folder" 0 "$REMIND" lint
+case "$out" in *"$(printf '\033')"*) bad "L4: lint printed a control byte from a folder name" ;; *) ok ;; esac
+contains "L4 folder name as ?" "projects/a?b/todo.md:1:"
 rm -rf projects
 
 # symbolic links are never read
