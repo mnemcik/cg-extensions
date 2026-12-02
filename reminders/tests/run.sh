@@ -959,6 +959,14 @@ json_ok "A6 long slugs: under the cap"
 if command -v python3 >/dev/null 2>&1; then
   case "$(json_field msg)" in *"  +"*" more: cg remind today"*) ok ;; *) bad "A6 long slugs: the rest is counted" ;; esac
 fi
+( mkdir -p "$T/huge" && cd "$T/huge" && git init -q -b main && git commit -q --allow-empty -m init
+  add_r "Huge" --due 2026-11-30 --area "$(printf 'b%.0s' $(seq 1 9000))" >/dev/null
+  out=$("$REMIND" session-start 2>&1)
+  if command -v python3 >/dev/null 2>&1; then
+    same "A6 first line over the budget: only +N more" "$(json_field msg)" "Reminders for 2026-12-02: 1 due (1 overdue)
+  +1 more: cg remind today
+cg remind start <id> opens a session for one"
+  fi )
 expect "R5 today lists all 18" 0 "$REMIND" today
 same "R5 all 18" "$(printf '%s\n' "$out" | grep -c overdue)" 18
 
