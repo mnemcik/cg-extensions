@@ -233,9 +233,13 @@ calc() {
 VALIDATE_PROG='
 BEGIN {
   SEP = "\037"; SQ = sprintf("%c", 39); KNOWN = " schema summary due status project areas source created completed rrule dtstart repeat-from recurrence-id last-done "
-  # The batch input ("<sha> <origin> <path>" lines), to name a file whose object is missing.
-  nb = split(ENVIRON["BATCH_IN"], bl, "\n")
-  for (i = 1; i <= nb; i++) { j = index(bl[i], " "); if (j) BQ[substr(bl[i], 1, j - 1), ++BN[substr(bl[i], 1, j - 1)]] = substr(bl[i], j + 1) }
+  # The batch input ("<sha> <origin> <path>" lines, a file of our own in the
+  # git dir), to name a file whose object is missing.
+  bf = ENVIRON["BATCH_FILE"]
+  if (bf != "") {
+    while ((getline bl < bf) > 0) { j = index(bl, " "); if (j) BQ[substr(bl, 1, j - 1), ++BN[substr(bl, 1, j - 1)]] = substr(bl, j + 1) }
+    close(bf)
+  }
 }
 function err(field, rule) { E[++NE] = field SEP rule }
 function begin(p, o) { finish(); open = 1; path = p; origin = o; ln = 0; st = 0; NE = 0; split("", F); split("", Q); split("", KO); NK = 0 }
@@ -542,9 +546,11 @@ validate_set() {
   fi
   # A failed read (git or awk) fails the whole set, never a partial result.
   if [ -n "$batch" ]; then
+    rm -f "$TMPLIST.batch"
+    ( set -C; printf '%s\n' "$batch" >"$TMPLIST.batch" ) 2>/dev/null || die "cannot create $TMPLIST.batch"
     ( set -o pipefail
       printf '%s\n' "$batch" | git cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' |
-        BATCH_IN="$batch" awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"} )
+        BATCH_FILE="$TMPLIST.batch" awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"} )
   elif [ "${#readable[@]}" -gt 0 ]; then
     awk "$AWK_LIB$VALIDATE_PROG" "${readable[@]}"
   fi
@@ -559,7 +565,7 @@ tmp_list() {
   TMPLIST="$gd/cg-remind.$$.list"
   rm -f "$TMPLIST"
   ( set -C; : >"$TMPLIST" ) 2>/dev/null || die "cannot create $TMPLIST"
-  trap 'rm -f "$TMPLIST" "$TMPLIST.links" ${TMPW:+"$TMPW"}' EXIT
+  trap 'rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" ${TMPW:+"$TMPW"}' EXIT
 }
 
 # view_records: V/X lines for the view (R3): for each id, the session tree's

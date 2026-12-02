@@ -849,6 +849,16 @@ else
   skip "L6 schema agreement (needs python3 with jsonschema)"
 fi
 
+# ================================================================ a large landed store
+# Over 128 KiB of batch input (Linux caps one environment string there): the
+# landed view still reads every file.
+newrepo
+mkdir reminders
+awk 'BEGIN { for (i = 0; i < 1500; i++) { f = sprintf("reminders/2026-12-02-large-store-reminder-number-%d-%06x.md", i, i)
+  printf "---\nschema: 1\nsummary: \"Large %d\"\nstatus: needs-action\ndue: 2026-12-07\nproject: p\ncreated: 2026-12-02\n---\n", i >f; close(f) } }'
+commit large; git checkout -q -b session
+same "a landed store of 1500 reminders" "$("$REMIND" list --json 2>&1 | grep -c '"id"')" 1500
+
 # ================================================================ R7 timing (reported, not gated)
 newrepo
 mkdir reminders
