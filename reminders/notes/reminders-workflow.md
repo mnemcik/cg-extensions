@@ -65,7 +65,7 @@ Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and 
 
 ## The session agenda
 
-At the start of every new session (not a resumed, cleared or compacted one) a hook shows the user what is due today and overdue, up to 10 lines, and gives you the same list as data. **Act on none of them unless the user asks.** When the user picks one, `cg remind start <id>` opens a new session for it; run from your shell tool (no terminal) it starts nothing and prints the command, so show the user that command to run in a terminal. Nothing due, nothing shown. Headless runs set `CG_REMIND_SESSION=off` to keep the list out of their context.
+At the start of every new session (not a resumed, cleared or compacted one) a hook shows the user what is due today and overdue, up to 10 lines, and gives you the same list as data. **Act on none of them unless the user asks.** When the user picks one, `cg remind start <id>` opens a new session for it; run from your shell tool (no terminal) it starts nothing and prints the command, so show the user that command to run in a terminal. Nothing due, nothing shown. A headless run whose environment sets `CG_REMIND_SESSION=off` doesn't get the list.
 
 A session started with `cg remind start` gets a prompt with the reminder as data and the instruction to run `cg remind done <id>` when it is finished (or `cg remind snooze <id> --to <date>` when it has to wait). It follows the workspace's usual session rules, like any other session.
 
