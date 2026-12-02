@@ -116,7 +116,7 @@ Extensions run on users' machines, so every PR gets an **impact review** by the 
   - **Manifests** (`cg-extension.json`): contribution points that run without the user typing a command; changes that loosen what installs; any ref a manifest names (none today) pinned to a tag or commit.
   - **Workflows** (`.github/workflows/`): which triggers run with secrets or a write token, and on whose refs; no checkout of a PR's head under them; explicit, minimal `permissions:`; untrusted event fields never interpolated into `run:`; secrets kept out of logs, artifacts and shared caches. A workflow job named like a required check (`impact-review` above all) is rejected, since its result would satisfy that check without a review.
   - **Dependencies** (action pins today; any manifest or lockfile an extension adds): a new version comes from the same upstream owner; no new install-time or build-time scripts; a new dependency is named and justified. For actions, here and in workflows, a major-version tag is acceptable; a new third-party action, or a change of an action's owner, gets the scrutiny.
-  - **Release config:** none today. Release config, when added, gets the release-config checks: what is published and signed; token and app scopes; who can trigger a release.
+  - **Release config:** none today. Release config, when added, gets the release-config checks: what is published and signed; token and app scopes; who can trigger a release; install-time actions in anything it publishes (a cask, a package's install scripts).
 
 The flow:
 
