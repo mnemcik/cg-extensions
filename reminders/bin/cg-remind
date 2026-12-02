@@ -1002,7 +1002,7 @@ $1 != "V" { next }
   else if (status == "completed") state = "completed " $15
   else state = "cancelled"
   where = project; if (areas != "") where = where (where != "" ? "; " : "") "areas " areas
-  line = sprintf("  %s  %-11s %s  (%s)%s  %s", (due == "" ? "----------" : due), state, $16, where, (rrule != "" ? "  [repeats]" : ""), $2)
+  line = sprintf("  %s  %-11s  %s  (%s)%s  %s", (due == "" ? "----------" : due), state, $16, where, (rrule != "" ? "  [repeats]" : ""), $2)
   if (by == "project") emit(project == "" ? "~(no project)" : project, project == "" ? "(no project)" : project, dk, $2, line)
   else if (by == "area") {
     if (areas == "") emit("~(no area)", "(no area)", dk, $2, line)
