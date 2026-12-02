@@ -45,6 +45,9 @@ cg remind list --project website --by week
 cg remind list --area car --due-before +2w
 cg remind list --status all --json     # every field, plus id, path and overdue_days
 cg remind show <id>                    # the file, and a recurring reminder's next dates
+cg remind today                        # due today and overdue, overdue first (--json too)
+cg remind start <id>                   # in a terminal: a new session for this reminder
+cg remind start <id> --print           # only the prompt
 cg remind done <id> [--date <date>]
 cg remind snooze <id> --to 2027-01-20  # or --days 3
 cg remind cancel <id> --reason "no longer needed"
@@ -59,6 +62,12 @@ Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and 
 - A rule is `--every day|week|month|year`, with `--interval N`, `--on MO,TU,…` (weekly days, or monthly ordinal days such as `1MO` or `-1FR`) and `--day 1,15,-1` (monthly days, `-1` the last day), or `--rrule` with the same subset of iCalendar `RRULE` (`FREQ`, `INTERVAL`, one `BYDAY` or `BYMONTHDAY`). Anything else (`COUNT`, `UNTIL`, times, time zones) is refused. A date that doesn't exist (31 April) is skipped.
 - **Done** on a recurring reminder moves `due` to the next occurrence after both the done date and the current occurrence, so finishing early never repeats an occurrence and occurrences missed while it was overdue or snoozed are skipped, not stacked. With `repeat-from: completion`, the next date is the done date plus the interval (a month end is clamped). A recurring reminder never becomes `completed`; `cancel` ends the series.
 - **Snooze** moves `due` to a later day. On a recurring reminder it records the original date (`recurrence-id`) once, so the series doesn't shift.
+
+## The session agenda
+
+At the start of every new session (not a resumed, cleared or compacted one) a hook shows the user what is due today and overdue, up to 10 lines, and gives you the same list as data. **Act on none of them unless the user asks.** When the user picks one, `cg remind start <id>` opens a new session for it; run from your shell tool (no terminal) it starts nothing and prints the command, so show the user that command to run in a terminal. Nothing due, nothing shown. Headless runs set `CG_REMIND_SESSION=off` to keep the list out of their context.
+
+A session started with `cg remind start` gets a prompt with the reminder as data and the instruction to run `cg remind done <id>` when it is finished (or `cg remind snooze <id> --to <date>` when it has to wait). It follows the workspace's usual session rules, like any other session.
 
 ## How views are read
 

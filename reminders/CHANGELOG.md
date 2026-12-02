@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- **Added:** the session agenda: a `SessionStart` hook (`matcher: startup`) that shows what is due today and overdue, up to 10 lines, at the start of every new Claude Code session, and gives the same list to the agent as data; nothing when nothing is due; `CG_REMIND_SESSION=off` turns it off.
+- **Added:** `cg remind today [--json]`: the due set of today, overdue first.
+- **Added:** `cg remind start <id> [--print] [-- <agent args>…]`: from a terminal, opens a new agent session for one reminder through `cg start` in the main worktree; without a terminal it prints the command to run instead.
+
 ## 0.1.0
 
 - **Added:** the reminder store: one file per reminder, `reminders/<id>.md`, with YAML frontmatter named after iCalendar `VTODO`, and the published schema `schema/reminder.schema.json` (schema `1`).
