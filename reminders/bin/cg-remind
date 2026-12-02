@@ -1,0 +1,1221 @@
+#!/usr/bin/env bash
+# cg remind — dated reminders in a Consigliere workspace.
+#
+# Every reminder is one markdown file, reminders/<id>.md at the root of the
+# workspace's work tree, with its fields in YAML frontmatter named after
+# iCalendar VTODO. Every write goes through this script, which validates the
+# result against the rules of schema/reminder.schema.json and writes nothing
+# when it is invalid. Views (lists, filters, groups) are computed when read:
+# the landed state (read through git, never checked out) with this session's
+# own changes on top.
+#
+# Portable bash 3.2+ with POSIX awk/sed/sort, git and od only (macOS and
+# Linux). Dates are integer day numbers computed in awk; no date(1) flags.
+
+set -u
+LC_ALL=C
+export LC_ALL
+
+VERSION="0.1.0"
+US=$'\037'
+
+die()       { printf 'cg remind: %s\n' "$*" >&2; exit 1; }
+usage_die() { printf 'cg remind: %s\n' "$*" >&2; printf "Run 'cg remind help' for usage.\n" >&2; exit 2; }
+
+# ---------------------------------------------------------------- awk library
+# Shared by every awk program below. Dates are "YYYY-MM-DD" strings or day
+# numbers (days since 1970-01-01; algorithms from H. Hinnant, "chrono-
+# compatible low-level date algorithms"). No interval expressions ({n}) in
+# regexes: some awks lack them.
+AWK_LIB='
+function isleap(y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+function mlen(y, m) { return m == 2 ? (isleap(y) ? 29 : 28) : ((m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31) }
+function dn(y, m, d,   era, yoe, doy, doe) {
+  y -= (m <= 2)
+  era = int((y >= 0 ? y : y - 399) / 400)
+  yoe = y - era * 400
+  doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+  doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+}
+# civ(z): sets CY, CM, CD and returns the date string.
+function civ(z,   era, doe, yoe, doy, mp) {
+  z += 719468
+  era = int((z >= 0 ? z : z - 146096) / 146097)
+  doe = z - era * 146097
+  yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+  CY = yoe + era * 400
+  doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+  mp = int((5 * doy + 2) / 153)
+  CD = doy - int((153 * mp + 2) / 5) + 1
+  CM = mp + (mp < 10 ? 3 : -9)
+  CY += (CM <= 2)
+  return sprintf("%04d-%02d-%02d", CY, CM, CD)
+}
+function isdate(s,   y, m, d) {
+  if (s !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) return 0
+  y = substr(s, 1, 4) + 0; m = substr(s, 6, 2) + 0; d = substr(s, 9, 2) + 0
+  return y >= 1 && m >= 1 && m <= 12 && d >= 1 && d <= mlen(y, m)
+}
+function sdn(s) { return dn(substr(s, 1, 4) + 0, substr(s, 6, 2) + 0, substr(s, 9, 2) + 0) }
+function wday(z) { return ((z + 3) % 7 + 7) % 7 }
+function wdidx(s) { return (index("MOTUWETHFRSASU", s) - 1) / 2 }
+function isslug(s) { return s ~ /^[a-z0-9][a-z0-9-]*$/ }
+function hasctl(s) { return s ~ /[\001-\037\177]/ }
+# nchars: UTF-8 characters (bytes that are not continuation bytes).
+function nchars(s,   t, n) { t = s; n = gsub(/[\200-\277]/, "", t); return length(s) - n }
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function jstr(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return "\"" s "\"" }
+
+# The rrule subset, in its written order: FREQ, then INTERVAL, then one BY part.
+function rr_ok(r,   N, D, M, O) {
+  N = "[1-9]([0-9]([0-9])?)?"
+  D = "(MO|TU|WE|TH|FR|SA|SU)"
+  M = "(-1|[1-9]|[12][0-9]|3[01])"
+  O = "(-?[1-5])" D
+  if (r ~ ("^FREQ=(DAILY|YEARLY)(;INTERVAL=" N ")?$")) return 1
+  if (r ~ ("^FREQ=WEEKLY(;INTERVAL=" N ")?(;BYDAY=" D "(," D ")*)?$")) return 1
+  if (r ~ ("^FREQ=MONTHLY(;INTERVAL=" N ")?(;BYMONTHDAY=" M "(," M ")*|;BYDAY=" O "(," O ")*)?$")) return 1
+  return 0
+}
+function rr_parse(r,   n, p, i, k, v) {
+  RF = ""; RI = 1; RBD = ""; RBMD = ""
+  n = split(r, p, ";")
+  for (i = 1; i <= n; i++) {
+    k = p[i]; v = k; sub(/=.*/, "", k); sub(/^[^=]*=/, "", v)
+    if (k == "FREQ") RF = v; else if (k == "INTERVAL") RI = v + 0
+    else if (k == "BYDAY") RBD = v; else if (k == "BYMONTHDAY") RBMD = v
+  }
+}
+# canon(r): the canonical form of a rule typed in any part order and case, or
+# "ERR:<why>".
+function canon(r,   n, p, i, k, v, seen, f, iv, bd, bm, out) {
+  r = toupper(r); sub(/^RRULE:/, "", r)
+  if (r == "") return "ERR:the rule is empty"
+  n = split(r, p, ";")
+  for (i = 1; i <= n; i++) {
+    if (p[i] !~ /^[A-Z]+=[^=]+$/) return "ERR:\"" p[i] "\" is not a NAME=VALUE part"
+    k = p[i]; v = k; sub(/=.*/, "", k); sub(/^[^=]*=/, "", v)
+    if (k in seen) return "ERR:" k " is given twice"
+    seen[k] = 1
+    if (k == "FREQ") f = v; else if (k == "INTERVAL") iv = v
+    else if (k == "BYDAY") bd = v; else if (k == "BYMONTHDAY") bm = v
+    else return "ERR:" k " is not supported (only FREQ, INTERVAL, BYDAY and BYMONTHDAY)"
+  }
+  if (f == "") return "ERR:FREQ is missing"
+  if (bd != "" && bm != "") return "ERR:give BYDAY or BYMONTHDAY, not both"
+  out = "FREQ=" f
+  if (iv != "" && iv != "1") out = out ";INTERVAL=" iv
+  if (bd != "") out = out ";BYDAY=" bd
+  if (bm != "") out = out ";BYMONTHDAY=" bm
+  if (!rr_ok(out)) return "ERR:" out " is outside the supported subset"
+  return out
+}
+# mcands(y, m, d0): the occurrence day numbers of month y-m, for the parsed
+# MONTHLY rule (d0: dtstart day of month), in MC[1..MCN].
+function mcands(y, m, d0,   n, l, i, v, ml, first, last, w, ord, k, x) {
+  MCN = 0; ml = mlen(y, m)
+  if (RBMD != "") {
+    n = split(RBMD, l, ",")
+    for (i = 1; i <= n; i++) { v = l[i] + 0; if (v == -1) v = ml; if (v >= 1 && v <= ml) MC[++MCN] = dn(y, m, v) }
+  } else if (RBD != "") {
+    n = split(RBD, l, ",")
+    first = dn(y, m, 1); last = dn(y, m, ml)
+    for (i = 1; i <= n; i++) {
+      w = wdidx(substr(l[i], length(l[i]) - 1)); ord = substr(l[i], 1, length(l[i]) - 2) + 0
+      if (ord > 0) { x = first + (w - wday(first) + 7) % 7 + (ord - 1) * 7 }
+      else { x = last - (wday(last) - w + 7) % 7 + (ord + 1) * 7 }
+      if (x >= first && x <= last) MC[++MCN] = x
+    }
+  } else if (d0 <= ml) MC[++MCN] = dn(y, m, d0)
+}
+# nextocc(r, ds, after): the first occurrence of rule r anchored at day number
+# ds that is after day number after (and not before ds); -1 when there is none
+# (within 400 years).
+function nextocc(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, mi0, it, best, y, m, x) {
+  rr_parse(r)
+  start = after + 1; if (start < ds) start = ds
+  if (RF == "DAILY") { k = start - ds; return ds + int((k + RI - 1) / RI) * RI }
+  if (RF == "WEEKLY") {
+    if (RBD == "") WS[wday(ds)] = 1
+    else { n = split(RBD, l, ","); for (i = 1; i <= n; i++) WS[wdidx(l[i])] = 1 }
+    w0 = ds - wday(ds)
+    for (d = start; d < start + 7 * RI + 7; d++)
+      if (int((d - w0) / 7) % RI == 0 && (wday(d) in WS)) return d
+    return -1
+  }
+  civ(ds); y0 = CY; m0 = CM; d0 = CD
+  if (RF == "MONTHLY") {
+    civ(start); mi0 = y0 * 12 + m0 - 1; mi = CY * 12 + CM - 1
+    k = (mi - mi0) % RI; if (k) mi += RI - k
+    for (it = 0; it < 4800; it += RI) {
+      y = int(mi / 12); m = mi % 12 + 1
+      if (y > 9999) return -1
+      mcands(y, m, d0); best = -1
+      for (i = 1; i <= MCN; i++) if (MC[i] >= start && (best < 0 || MC[i] < best)) best = MC[i]
+      if (best >= 0) return best
+      mi += RI
+    }
+    return -1
+  }
+  if (RF == "YEARLY") {
+    civ(start); y = CY
+    k = (y - y0) % RI; if (k) y += RI - k
+    for (it = 0; it < 400; it += RI) {
+      if (y > 9999) return -1
+      if (d0 <= mlen(y, m0)) { x = dn(y, m0, d0); if (x >= start) return x }
+      y += RI
+    }
+    return -1
+  }
+  return -1
+}
+# addfreq(f, n, z): day number z plus n units of FREQ f, a month end clamped.
+function addfreq(f, n, z,   y, m, d, mi) {
+  if (f == "DAILY") return z + n
+  if (f == "WEEKLY") return z + 7 * n
+  civ(z); y = CY; m = CM; d = CD
+  if (f == "MONTHLY") { mi = y * 12 + m - 1 + n; y = int(mi / 12); m = mi % 12 + 1 }
+  else y += n
+  if (d > mlen(y, m)) d = mlen(y, m)
+  return dn(y, m, d)
+}
+'
+
+# calc OP ARG... — one date or rule computation, printed on stdout.
+#   valid D | add D N | next RULE DTSTART AFTER COUNT | addfreq FREQ N D |
+#   canon RULE | week D (Monday of its ISO week and the ISO week label)
+calc() {
+  OP=$1 A1=${2-} A2=${3-} A3=${4-} A4=${5-} awk "$AWK_LIB"'
+  BEGIN {
+    op = ENVIRON["OP"]; a1 = ENVIRON["A1"]; a2 = ENVIRON["A2"]; a3 = ENVIRON["A3"]; a4 = ENVIRON["A4"]
+    if (op == "valid") { print (isdate(a1) ? 1 : 0); exit }
+    if (op == "add") { print civ(sdn(a1) + a2); exit }
+    if (op == "addfreq") { print civ(addfreq(a1, a2 + 0, sdn(a3))); exit }
+    if (op == "canon") { print canon(a1); exit }
+    if (op == "next") {
+      after = sdn(a3)
+      for (i = 0; i < a4 + 0; i++) { x = nextocc(a1, sdn(a2), after); if (x < 0) exit; print civ(x); after = x }
+      exit
+    }
+  }'
+}
+
+# ---------------------------------------------------------------- the validator
+# Reads reminder files and prints one line per file (fields separated by \037):
+#   V id origin path status due project areas rrule dtstart repeat-from
+#     recurrence-id last-done created completed summary source json
+#   X id origin path field rule        (one per error; the file is invalid)
+# Input: files named as arguments (origin S, the session tree), and/or the
+# output of git cat-file --batch on /dev/stdin, whose %(rest) is "<origin>
+# <path>". ENVIRON["AS_PATH"], when set, names the path to report for the one
+# file given (a temp file about to replace it).
+VALIDATE_PROG='
+BEGIN { SEP = "\037"; SQ = sprintf("%c", 39); KNOWN = " schema summary due status project areas source created completed rrule dtstart repeat-from recurrence-id last-done " }
+function err(field, rule) { E[++NE] = field SEP rule }
+function begin(p, o) { finish(); open = 1; path = p; origin = o; ln = 0; st = 0; NE = 0; split("", F); split("", Q); split("", KO); NK = 0 }
+function feed(line,   key, val, rest, c, i, out, q, n, el, j, s) {
+  sub(/\r$/, "", line); ln++
+  if (st == 0) {
+    if (line ~ /^---[ \t]*$/) { st = 1; return }
+    err("(frontmatter)", "the file must start with a --- line"); st = 2; return
+  }
+  if (st != 1) return
+  if (line ~ /^---[ \t]*$/) { st = 3; return }
+  if (line ~ /^[ \t]*$/) return
+  if (line ~ /^#/) { err("(line " ln ")", "comments are not supported in the frontmatter"); return }
+  if (line ~ /^[ \t]/) { err("(line " ln ")", "indented line: block lists and multi-line values are not supported"); return }
+  if (!match(line, /^[A-Za-z0-9_-]+:/)) { err("(line " ln ")", "not a \"key: value\" line"); return }
+  key = substr(line, 1, RLENGTH - 1); rest = substr(line, RLENGTH + 1)
+  if (index(KNOWN, " " key " ") == 0 && key !~ /^x-[A-Za-z0-9_-]+$/) { err(key, "unknown field (other tools can use fields starting x-)"); return }
+  if (key in F) { err(key, "repeated field"); return }
+  if (rest !~ /^[ \t]/ || trim(rest) == "") { err(key, "empty value"); F[key] = ""; return }
+  val = trim(rest)
+  KO[++NK] = key
+  c = substr(val, 1, 1)
+  if (c == "\"") {
+    out = ""; q = 0
+    for (i = 2; i <= length(val); i++) {
+      c = substr(val, i, 1)
+      if (c == "\\") {
+        c = substr(val, i + 1, 1)
+        if (c != "\"" && c != "\\") { err(key, "only \\\" and \\\\ escapes are supported in a quoted value"); F[key] = ""; return }
+        out = out c; i++; continue
+      }
+      if (c == "\"") { q = i; break }
+      out = out c
+    }
+    if (!q) { err(key, "unterminated quoted value"); F[key] = ""; return }
+    if (q != length(val)) { err(key, "text after the closing quote"); F[key] = ""; return }
+    if (key == "areas") { err(key, "write a flow list of slugs, e.g. [home, energy]"); F[key] = ""; return }
+    F[key] = out; Q[key] = 1; return
+  }
+  if (key == "areas") {
+    if (val !~ /^\[.*\]$/) { err(key, "write a flow list of slugs, e.g. [home, energy]"); F[key] = ""; return }
+    s = trim(substr(val, 2, length(val) - 2)); out = ""
+    if (s != "") {
+      n = split(s, el, ",")
+      for (j = 1; j <= n; j++) {
+        el[j] = trim(el[j])
+        if (el[j] !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) { err(key, "write a flow list of slugs, e.g. [home, energy]"); F[key] = ""; return }
+        out = out (j > 1 ? "," : "") el[j]
+      }
+    }
+    F[key] = out; Q[key] = 2; return
+  }
+  if (c == SQ) { err(key, "single-quoted values are not supported; use double quotes"); F[key] = ""; return }
+  if (key == "summary" || key == "source") { err(key, "must be a double-quoted string"); F[key] = ""; return }
+  if (key ~ /^x-/) {
+    if (val !~ /^[A-Za-z0-9._\/-]+$/) { err(key, "must be a double-quoted string or a bare [A-Za-z0-9._/-] token"); F[key] = ""; return }
+  } else if (val !~ /^[A-Za-z0-9][-A-Za-z0-9._\/=;,+]*$/) { err(key, "this value must be double-quoted"); F[key] = ""; return }
+  F[key] = val; Q[key] = 0
+}
+function fv(k) { return (k in F) ? F[k] : "" }
+function given(k) { return (k in F) && (F[k] != "" || ((k in Q) && Q[k] == 1)) }
+function chkdate(k) { if (given(k) && !isdate(fv(k))) err(k, "must be a real date, YYYY-MM-DD") }
+function absent(k, why) { if (k in F) err(k, why) }
+function finish(   base, id, i, ar, n, s, j, json, k, line) {
+  if (!open) return
+  open = 0
+  if (st == 1) err("(frontmatter)", "not closed with a --- line")
+  base = path; sub(/^.*\//, "", base); id = base; sub(/\.md$/, "", id)
+  if (base !~ /\.md$/ || id !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[a-z0-9]+(-[a-z0-9]+)*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/)
+    err("(file name)", "must be <created date>-<slug>-<6 hex digits>.md")
+  else if (isdate(fv("created")) && substr(id, 1, 10) != fv("created")) err("(file name)", "the id must start with the created date (" fv("created") ")")
+  if (st == 3) {
+    if (!("schema" in F)) err("schema", "required"); else if (given("schema") && fv("schema") != "1") err("schema", "must be 1")
+    if (!("summary" in F)) err("summary", "required")
+    else if (given("summary")) {
+      s = trim(fv("summary"))
+      if (hasctl(fv("summary"))) err("summary", "must be one line without control characters")
+      else if (nchars(s) < 1 || nchars(s) > 200) err("summary", "must be 1-200 characters after trimming")
+    }
+    if (!("status" in F)) err("status", "required")
+    else if (given("status") && fv("status") !~ /^(needs-action|completed|cancelled)$/) err("status", "must be needs-action, completed or cancelled")
+    chkdate("due")
+    if (fv("status") == "needs-action" && !("due" in F)) err("due", "required while status is needs-action")
+    if (given("project") && !isslug(fv("project"))) err("project", "must be a slug ([a-z0-9][a-z0-9-]*)")
+    if ("areas" in F) { n = split(fv("areas"), ar, ","); for (j = 1; j <= n; j++) if (!isslug(ar[j])) { err("areas", "\"" ar[j] "\" is not a slug ([a-z0-9][a-z0-9-]*)"); break } }
+    if (!("project" in F) && (!("areas" in F) || fv("areas") == "")) err("project", "a reminder needs a project or at least one area")
+    if (given("source") && (fv("source") == "" || hasctl(fv("source")))) err("source", "must be one non-empty line without control characters")
+    if (!("created" in F)) err("created", "required"); else chkdate("created")
+    chkdate("completed")
+    if (fv("status") == "completed" && !("completed" in F)) err("completed", "required when status is completed")
+    if (fv("status") != "completed") absent("completed", "only allowed when status is completed")
+    if ("rrule" in F) {
+      if (given("rrule") && !rr_ok(fv("rrule"))) err("rrule", "outside the supported subset: FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, then INTERVAL=N, then BYDAY (weekly days, or monthly 1MO..-1SU) or BYMONTHDAY (1..31, -1), in that order")
+      if (!("dtstart" in F)) err("dtstart", "required with rrule")
+      if (fv("status") == "completed") err("status", "a recurring reminder is never completed: done moves its due date; cancel ends the series")
+    } else {
+      absent("dtstart", "only allowed with rrule"); absent("repeat-from", "only allowed with rrule")
+      absent("recurrence-id", "only allowed with rrule"); absent("last-done", "only allowed with rrule")
+    }
+    chkdate("dtstart"); chkdate("recurrence-id"); chkdate("last-done")
+    if (given("repeat-from")) {
+      if (fv("repeat-from") !~ /^(schedule|completion)$/) err("repeat-from", "must be schedule or completion")
+      else if (fv("repeat-from") == "completion" && fv("rrule") ~ /BY/) err("repeat-from", "completion takes a rule without a BY part")
+    }
+    for (i = 1; i <= NK; i++) { k = KO[i]; if (k ~ /^x-/ && hasctl(fv(k))) err(k, "must not contain control characters") }
+  }
+  if (NE) { for (i = 1; i <= NE; i++) print "X" SEP id SEP origin SEP path SEP E[i]; return }
+  json = "\"schema\":" jstr(fv("schema")) ",\"summary\":" jstr(fv("summary")) ",\"status\":" jstr(fv("status"))
+  if ("due" in F) json = json ",\"due\":" jstr(fv("due"))
+  if ("project" in F) json = json ",\"project\":" jstr(fv("project"))
+  if ("areas" in F) { n = split(fv("areas"), ar, ","); s = ""; for (j = 1; j <= n; j++) s = s (j > 1 ? "," : "") jstr(ar[j]); json = json ",\"areas\":[" s "]" }
+  split("source created completed rrule dtstart repeat-from recurrence-id last-done", ar, " ")
+  for (j = 1; j <= 8; j++) if (ar[j] in F) json = json "," jstr(ar[j]) ":" jstr(fv(ar[j]))
+  for (i = 1; i <= NK; i++) { k = KO[i]; if (k ~ /^x-/) json = json "," jstr(k) ":" jstr(fv(k)) }
+  json = json ",\"id\":" jstr(id) ",\"path\":" jstr("reminders/" base)
+  print "V" SEP id SEP origin SEP path SEP fv("status") SEP fv("due") SEP fv("project") SEP fv("areas") SEP fv("rrule") SEP fv("dtstart") SEP fv("repeat-from") SEP fv("recurrence-id") SEP fv("last-done") SEP fv("created") SEP fv("completed") SEP trim(fv("summary")) SEP fv("source") SEP json
+}
+FILENAME == "/dev/stdin" {
+  if (bm == "body") { feed($0); rem -= length($0) + 1; if (rem <= 0) { finish(); bm = (rem == 0) ? "sep" : "" }; next }
+  if (bm == "skip") { rem -= length($0) + 1; if (rem <= 0) bm = (rem == 0) ? "sep" : ""; next }
+  if (bm == "sep") { bm = ""; next }
+  n = split($0, h, " ")
+  if (h[2] == "missing" || n < 5) next
+  p = $0; for (i = 1; i <= 4; i++) sub(/^[^ ]* /, "", p)
+  begin(p, h[4]); rem = h[3] + 0
+  if (h[2] != "blob") { err("(file)", "not a regular file"); finish(); bm = (rem > 0) ? "skip" : "sep"; next }
+  bm = (rem > 0) ? "body" : "sep"
+  next
+}
+FNR == 1 { begin(ENVIRON["AS_PATH"] != "" ? ENVIRON["AS_PATH"] : FILENAME, "S") }
+{ feed($0) }
+END { finish() }
+'
+
+# ---------------------------------------------------------------- where to read and write
+# init_root MODE: cd to the root of the work tree cg remind reads (MODE read)
+# or writes (MODE write), in the order of cg's "Writers: where to write"
+# (the shopping extension's init_dir):
+#   1. CG_SESSION_WORKTREE (cg 2.0+): the session's worktree.
+#   2. CG_EXTENSION_WORKSPACE (cg 2.0+) when the current directory is inside it.
+#   3. CG_EXTENSION_WORKSPACE set, the current directory outside it, no
+#      worktree: reads use that workspace; writes are refused.
+#   4. Neither set: the current git work tree.
+# A root is the top level of its git work tree.
+enter_dir() {
+  [ -d "$1" ] || die "$2 names $1, which is not a directory"
+  CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P || die "cannot enter $1 ($2)"
+}
+root_of() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$1"; }
+is_inside() {
+  local d=$1
+  while :; do
+    [ "$d" -ef "$2" ] && return 0
+    case "$d" in /|'') return 1 ;; esac
+    d=${d%/*}; [ -n "$d" ] || d=/
+  done
+}
+ROOT=""
+init_root() {
+  local mode=$1 ws here
+  if [ -n "${CG_SESSION_WORKTREE:-}" ]; then
+    ws=$(enter_dir "$CG_SESSION_WORKTREE" CG_SESSION_WORKTREE) || exit 1
+    ROOT=$(root_of "$ws")
+  elif [ -n "${CG_EXTENSION_WORKSPACE:-}" ]; then
+    ws=$(enter_dir "$CG_EXTENSION_WORKSPACE" CG_EXTENSION_WORKSPACE) || exit 1
+    here=$(pwd -P) || die "cannot read the current directory"
+    if is_inside "$here" "$ws" || [ "$mode" = read ]; then
+      ROOT=$(root_of "$ws")
+    else
+      die "$here is outside the workspace ($ws) and this session has no worktree to write to.
+  Create one with 'cg worktree create <slug>', or record the one you work in with
+  'cg session set-context --worktree <path>'; or run cg remind from inside the workspace."
+    fi
+  else
+    ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git work tree (run it from your workspace)"
+  fi
+  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || die "$ROOT is not in a git repository; reminders live in the workspace's git work tree"
+  cd "$ROOT" || die "cannot enter $ROOT"
+  if [ -L reminders ] || { [ -e reminders ] && [ ! -d reminders ]; }; then
+    die "$ROOT/reminders is not a directory; cg remind reads and writes only a real reminders/ folder"
+  fi
+}
+
+# ---------------------------------------------------------------- the landed ref
+# .cg.json worktree.landingStrategy / landingBranch, read with a small JSON
+# tokenizer (no jq).
+CFG_PROG='
+BEGIN { RS = "\001" }
+{ s = s $0 }
+END {
+  n = length(s); i = 1; d = 0
+  while (i <= n) {
+    c = substr(s, i, 1)
+    if (c == "\"") {
+      j = i + 1; t = ""
+      while (j <= n) { ch = substr(s, j, 1); if (ch == "\\") { t = t substr(s, j, 2); j += 2; continue }; if (ch == "\"") break; t = t ch; j++ }
+      i = j + 1
+      if (ty[d] == "o" && want[d]) { key[d] = t; want[d] = 0 }
+      else if (d == 2 && ty[1] == "o" && ty[2] == "o" && key[1] == "worktree") {
+        if (key[2] == "landingStrategy") print "strategy=" t
+        if (key[2] == "landingBranch") print "branch=" t
+      }
+      continue
+    }
+    if (c == "{") { d++; ty[d] = "o"; want[d] = 1; key[d] = "" }
+    else if (c == "[") { d++; ty[d] = "a" }
+    else if (c == "}" || c == "]") d--
+    else if (c == "," && ty[d] == "o") want[d] = 1
+    i++
+  }
+}'
+LANDED="" LANDED_REF="" BASE=""
+init_landed() {
+  local strategy="" branch="" line ref head
+  if [ -f .cg.json ]; then
+    while IFS= read -r line; do
+      case "$line" in strategy=*) strategy=${line#strategy=} ;; branch=*) branch=${line#branch=} ;; esac
+    done <<EOF
+$(awk "$CFG_PROG" .cg.json 2>/dev/null)
+EOF
+  fi
+  [ -n "$branch" ] || branch=main
+  git check-ref-format --branch "$branch" >/dev/null 2>&1 || die ".cg.json worktree.landingBranch '$branch' is not a valid branch name"
+  case "$strategy" in
+    local) ref="refs/heads/$branch" ;;
+    '') if git remote get-url origin >/dev/null 2>&1; then ref="refs/remotes/origin/$branch"; else ref="refs/heads/$branch"; fi ;;
+    *) ref="refs/remotes/origin/$branch" ;;
+  esac
+  LANDED_REF=${ref#refs/heads/}; LANDED_REF=${LANDED_REF#refs/remotes/}
+  LANDED=$(git rev-parse -q --verify "$ref^{commit}" 2>/dev/null) || LANDED=""
+  head=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || head=""
+  BASE=""
+  if [ -n "$LANDED" ] && [ -n "$head" ]; then
+    BASE=$(git merge-base "$head" "$LANDED" 2>/dev/null) || BASE=""
+  fi
+}
+
+# ---------------------------------------------------------------- reading
+NAME_RE='^reminders/[^./][^/]*\.md$'
+
+# session_files: every reminders/*.md path in the session tree.
+session_files() {
+  local f
+  for f in reminders/*.md; do
+    { [ -e "$f" ] || [ -L "$f" ]; } && printf '%s\n' "$f"
+  done
+  return 0
+}
+
+# check_files PATH...: prints X lines for paths that are not readable regular
+# files (links, special files, empty files); prints the readable ones to fd 3.
+check_files() {
+  local f
+  for f in "$@"; do
+    if [ -L "$f" ] || [ ! -f "$f" ]; then
+      printf 'X%s%s%sS%s%s%s(file)%snot a regular file (a symbolic link or special file is never read)\n' "$US" "$(id_of "$f")" "$US" "$US" "$f" "$US" "$US"
+    elif [ ! -s "$f" ]; then
+      printf 'X%s%s%sS%s%s%s(frontmatter)%sthe file is empty\n' "$US" "$(id_of "$f")" "$US" "$US" "$f" "$US" "$US"
+    else
+      printf '%s\n' "$f" >&3
+    fi
+  done
+}
+id_of() { local b=${1##*/}; printf '%s' "${b%.md}"; }
+
+# validate_set BATCH_INPUT FILE...: runs the validator over git objects (lines
+# "<blob sha> <origin> <path>", read with one git cat-file --batch) and
+# session files. BATCH_INPUT may be empty.
+validate_set() {
+  local batch=$1; shift
+  local readable=() f bad=""
+  if [ "$#" -gt 0 ]; then
+    bad=$(check_files "$@" 3>"$TMPLIST") || true
+    [ -n "$bad" ] && printf '%s\n' "$bad"
+    while IFS= read -r f; do [ -n "$f" ] && readable+=("$f"); done <"$TMPLIST"
+  fi
+  if [ -n "$batch" ]; then
+    printf '%s\n' "$batch" | git cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' |
+      awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"}
+  elif [ "${#readable[@]}" -gt 0 ]; then
+    awk "$AWK_LIB$VALIDATE_PROG" "${readable[@]}"
+  fi
+}
+
+# tmp_list: a scratch file for check_files' list, in the git dir (never in the
+# work tree), removed on exit.
+TMPLIST=""
+tmp_list() {
+  local gd
+  gd=$(git rev-parse --absolute-git-dir 2>/dev/null) || die "cannot find the git directory"
+  TMPLIST="$gd/cg-remind.$$.list"
+  rm -f "$TMPLIST"
+  ( set -C; : >"$TMPLIST" ) 2>/dev/null || die "cannot create $TMPLIST"
+  trap 'rm -f "$TMPLIST" "$TMPLIST.links"' EXIT
+}
+
+# view_records: V/X lines for the view (R3): for each id, the session tree's
+# file when it differs from its version at the merge base of HEAD and the
+# landed ref, else the landed ref's file.
+view_records() {
+  local changed="" batch="" files=() f
+  if [ -n "$BASE" ]; then
+    changed=$({ git -c core.quotePath=false diff --name-only --no-renames "$BASE" -- reminders/ 2>/dev/null
+                git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null; } |
+              grep -E "$NAME_RE" | sort -u)
+  else
+    changed=$(session_files)
+  fi
+  if [ -n "$LANDED" ]; then
+    batch=$(git -c core.quotePath=false ls-tree "$LANDED" -- reminders/ 2>/dev/null |
+      CH="$changed" awk -F'\t' '
+        BEGIN { n = split(ENVIRON["CH"], c, "\n"); for (i = 1; i <= n; i++) skip[c[i]] = 1 }
+        $2 ~ /^reminders\/[^.\/][^\/]*\.md$/ && !($2 in skip) {
+          split($1, m, " ")
+          if (m[1] == "120000") printf "%s L %s\n", "0000000000000000000000000000000000000000", $2 > "/dev/stderr"
+          else if (m[2] == "blob") printf "%s L %s\n", m[3], $2
+        }' 2>"$TMPLIST.links")
+    while IFS= read -r f; do
+      [ -n "$f" ] && printf 'X%s%s%sL%s%s%s(file)%snot a regular file (a symbolic link is never read)\n' "$US" "$(id_of "${f#* L }")" "$US" "$US" "${f#* L }" "$US" "$US"
+    done <"$TMPLIST.links"
+    rm -f "$TMPLIST.links"
+  fi
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    { [ -e "$f" ] || [ -L "$f" ]; } && files+=("$f")
+  done <<EOF
+$changed
+EOF
+  validate_set "$batch" ${files[@]+"${files[@]}"}
+}
+
+# load_view: VIEW holds the view's V/X lines.
+VIEW=""
+load_view() { VIEW=$(view_records); }
+
+# report_invalid: the L3 line on stderr when the view holds invalid files.
+report_invalid() {
+  local n
+  n=$(printf '%s\n' "$VIEW" | awk -F"$US" '$1 == "X" && !seen[$2]++ { n++ } END { print n + 0 }')
+  [ "$n" -gt 0 ] && printf '%s invalid reminder%s skipped; run cg remind lint\n' "$n" "$([ "$n" -eq 1 ] || echo s)" >&2
+  return 0
+}
+
+# resolve_id ID-OR-PREFIX: prints the full id of exactly one reminder in the view.
+resolve_id() {
+  local want=$1 matches n
+  case "$want" in
+    ''|.*|*[!a-z0-9-]*) die "'$want' is not a reminder id (ids use only a-z, 0-9 and '-')" ;;
+  esac
+  matches=$(printf '%s\n' "$VIEW" | P="$want" awk -F"$US" '$2 != "" && !seen[$2]++ && ($2 == ENVIRON["P"] || index($2, ENVIRON["P"]) == 1) { print $2 }')
+  if printf '%s\n' "$matches" | grep -qxF -- "$want"; then printf '%s\n' "$want"; return; fi
+  n=$(printf '%s' "$matches" | grep -c . || true)
+  [ "$n" -eq 1 ] || {
+    [ "$n" -eq 0 ] && die "no reminder matches '$want'"
+    die "'$want' matches $n reminders: $(printf '%s' "$matches" | tr '\n' ' ')"
+  }
+  printf '%s\n' "$matches"
+}
+
+# record_of ID: the view's V line for ID, or exit naming why it is invalid.
+record_of() {
+  local id=$1 errs
+  errs=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s: %s\n", $4, $5, $6 }')
+  [ -z "$errs" ] || die "$id is invalid, so cg remind won't act on it:
+$errs
+Fix the file (cg remind lint lists every error)."
+  printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "V" && $2 == ENVIRON["I"] { print; exit }'
+}
+
+# ---------------------------------------------------------------- dates and values
+today() {
+  local t=${CG_REMIND_TODAY:-}
+  if [ -z "$t" ]; then t=$(date +%Y-%m-%d); fi
+  [ "$(calc valid "$t")" = 1 ] || die "CG_REMIND_TODAY must be a date YYYY-MM-DD, got '$t'"
+  printf '%s\n' "$t"
+}
+TODAY=""
+
+# resolve_date WHAT VALUE: YYYY-MM-DD, today, tomorrow, +Nd or +Nw as a date.
+resolve_date() {
+  local what=$1 v=$2 n
+  case "$v" in
+    today) printf '%s\n' "$TODAY"; return ;;
+    tomorrow) calc add "$TODAY" 1; return ;;
+    +[0-9]*d|+[0-9]*w)
+      n=${v#+}; n=${n%?}
+      case "$n" in ''|*[!0-9]*) usage_die "$what: '$v' is not a date (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)" ;; esac
+      [ "${#n}" -le 5 ] || usage_die "$what: '$v' is too far away"
+      case "$v" in *w) n=$((10#$n * 7)) ;; *) n=$((10#$n)) ;; esac
+      calc add "$TODAY" "$n"; return ;;
+  esac
+  case "$v" in *[!0-9-]*|'') usage_die "$what: '$v' is not a date (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)" ;; esac
+  [ "$(calc valid "$v")" = 1 ] || usage_die "$what: '$v' is not a real date (YYYY-MM-DD)"
+  printf '%s\n' "$v"
+}
+
+valid_slug() { case "$1" in [a-z0-9]*) case "$1" in *[!a-z0-9-]*) return 1 ;; esac; return 0 ;; esac; return 1; }
+
+# slugify: lowercase, every run of non-[a-z0-9] becomes one '-', trimmed, max 40 chars.
+slugify() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40 | sed -e 's/-$//'
+}
+yq_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
+oneline() { printf '%s' "$1" | tr '\t\r\n' '   '; }
+trimmed() { printf '%s' "$1" | sed -e 's/^ *//' -e 's/ *$//'; }
+rand_hex() {
+  local h=""
+  [ -r /dev/urandom ] && h=$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+  [ "${#h}" -eq 6 ] || h=$(printf '%03x%03x' $((RANDOM % 4096)) $((RANDOM % 4096)))
+  printf '%s\n' "$h"
+}
+
+# ---------------------------------------------------------------- one reminder in variables
+R_ID="" R_STATUS="" R_DUE="" R_PROJECT="" R_AREAS="" R_RRULE="" R_DTSTART="" R_REPEAT=""
+R_RECID="" R_LASTDONE="" R_CREATED="" R_COMPLETED="" R_SUMMARY="" R_SOURCE="" R_XLINES="" R_BODY=""
+
+# load_record LINE: R_* from a V line.
+load_record() {
+  local tag origin path json
+  IFS=$US read -r tag R_ID origin path R_STATUS R_DUE R_PROJECT R_AREAS R_RRULE R_DTSTART R_REPEAT \
+    R_RECID R_LASTDONE R_CREATED R_COMPLETED R_SUMMARY R_SOURCE json <<EOF
+$1
+EOF
+}
+
+# load_file PATH: R_XLINES (the x- lines, verbatim) and R_BODY (everything after
+# the frontmatter) of a session-tree file.
+load_file() {
+  R_XLINES=$(awk '{ sub(/\r$/, "") } NR == 1 { next } /^---[ \t]*$/ { exit } /^x-/ { print }' "$1")
+  R_BODY=$(awk '{ sub(/\r$/, "") } fm == 2 { print; next } /^---[ \t]*$/ { fm++ }' "$1")
+}
+
+# add_history LINE: appends "- <today>: LINE" to the body's ## History section,
+# creating the section at the end when there is none.
+add_history() {
+  R_BODY=$(printf '%s\n' "$R_BODY" | L="- $TODAY: $(oneline "$1")" awk '
+    { l[++n] = $0 }
+    END {
+      while (n > 0 && l[n] ~ /^[ \t]*$/) n--
+      h = 0; for (i = 1; i <= n; i++) if (l[i] ~ /^## History[ \t]*$/) h = i
+      if (!h) { f = 1; while (f <= n && l[f] ~ /^[ \t]*$/) f++; print ""; for (i = f; i <= n; i++) print l[i]; if (f <= n) print ""; print "## History"; print ""; print ENVIRON["L"]; exit }
+      e = n + 1; for (i = h + 1; i <= n; i++) if (l[i] ~ /^##? /) { e = i; break }
+      last = e - 1; while (last > h && l[last] ~ /^[ \t]*$/) last--
+      for (i = 1; i <= last; i++) print l[i]
+      if (last == h) print ""
+      print ENVIRON["L"]
+      if (e <= n) { print ""; for (i = e; i <= n; i++) print l[i] }
+    }')
+}
+
+emit_reminder() {
+  local a="" x
+  printf -- '---\n'
+  printf 'schema: 1\n'
+  printf 'summary: %s\n' "$(yq_str "$R_SUMMARY")"
+  printf 'status: %s\n' "$R_STATUS"
+  [ -z "$R_DUE" ] || printf 'due: %s\n' "$R_DUE"
+  [ -z "$R_PROJECT" ] || printf 'project: %s\n' "$R_PROJECT"
+  if [ -n "$R_AREAS" ]; then
+    for x in $(printf '%s' "$R_AREAS" | tr ',' ' '); do a="$a${a:+, }$x"; done
+    printf 'areas: [%s]\n' "$a"
+  fi
+  [ -z "$R_SOURCE" ] || printf 'source: %s\n' "$(yq_str "$R_SOURCE")"
+  [ -z "$R_RRULE" ] || printf 'rrule: %s\n' "$R_RRULE"
+  [ -z "$R_DTSTART" ] || printf 'dtstart: %s\n' "$R_DTSTART"
+  [ -z "$R_REPEAT" ] || printf 'repeat-from: %s\n' "$R_REPEAT"
+  [ -z "$R_RECID" ] || printf 'recurrence-id: %s\n' "$R_RECID"
+  [ -z "$R_LASTDONE" ] || printf 'last-done: %s\n' "$R_LASTDONE"
+  printf 'created: %s\n' "$R_CREATED"
+  [ -z "$R_COMPLETED" ] || printf 'completed: %s\n' "$R_COMPLETED"
+  [ -z "$R_XLINES" ] || printf '%s\n' "$R_XLINES"
+  printf -- '---\n'
+  printf '%s\n' "$R_BODY"
+}
+
+# save: validate the R_* reminder and replace reminders/<id>.md atomically.
+save() {
+  local target="reminders/$R_ID.md" tmp errs
+  mkdir -p reminders || die "cannot create $ROOT/reminders"
+  [ ! -L reminders ] || die "$ROOT/reminders is a symbolic link; refusing to write through it"
+  tmp="reminders/.$R_ID.md.tmp.$$"
+  rm -f "$tmp"
+  ( set -C; emit_reminder >"$tmp" ) 2>/dev/null || { rm -f "$tmp"; die "cannot write $tmp"; }
+  [ -f "$tmp" ] && [ ! -L "$tmp" ] || { rm -f "$tmp"; die "$tmp is not a regular file"; }
+  errs=$(AS_PATH="$target" awk "$AWK_LIB$VALIDATE_PROG" "$tmp" | awk -F"$US" '$1 == "X" { printf "  %s: %s\n", $5, $6 }')
+  if [ -n "$errs" ]; then
+    rm -f "$tmp"
+    die "refused: the result would be invalid, nothing was written:
+$errs"
+  fi
+  mv -f "$tmp" "$target" || { rm -f "$tmp"; die "cannot replace $target"; }
+}
+
+# landed_check ID: W6. Refuse when the landed ref's version of the reminder
+# differs from the version this session tree's change started from.
+landed_check() {
+  local id=$1 p="reminders/$1.md" b l what st cd du
+  [ -n "$LANDED" ] && [ -n "$BASE" ] || return 0
+  b=$(git rev-parse -q --verify "$BASE:$p" 2>/dev/null) || b=""
+  l=$(git rev-parse -q --verify "$LANDED:$p" 2>/dev/null) || l=""
+  [ "$b" != "$l" ] || return 0
+  if [ -z "$l" ]; then what="deleted in the landed state"
+  elif [ -z "$b" ]; then what="added in the landed state after this worktree started"
+  else
+    st=$(git cat-file blob "$l" 2>/dev/null | awk '{ sub(/\r$/, "") } NR > 1 && /^---/ { exit } /^status:/ { sub(/^status:[ \t]*/, ""); print }')
+    cd=$(git cat-file blob "$l" 2>/dev/null | awk '{ sub(/\r$/, "") } NR > 1 && /^---/ { exit } /^completed:/ { sub(/^completed:[ \t]*/, ""); print }')
+    du=$(git cat-file blob "$l" 2>/dev/null | awk '{ sub(/\r$/, "") } NR > 1 && /^---/ { exit } /^due:/ { sub(/^due:[ \t]*/, ""); print }')
+    case "$st" in
+      completed) what="already completed on ${cd:-an earlier day} in the landed state" ;;
+      cancelled) what="already cancelled in the landed state" ;;
+      *) what="changed in the landed state${du:+ (due $du there)}" ;;
+    esac
+  fi
+  die "$id was $what ($LANDED_REF).
+  Update this worktree from $LANDED_REF first (for example: git merge $LANDED_REF), then run the command again."
+}
+
+# begin_write ID-OR-PREFIX: resolve, check, and load a reminder for a write.
+begin_write() {
+  local id line
+  load_view
+  id=$(resolve_id "$1") || exit 1
+  line=$(record_of "$id") || exit 1
+  landed_check "$id"
+  [ -f "reminders/$id.md" ] && [ ! -L "reminders/$id.md" ] || die "reminders/$id.md is not in this work tree"
+  load_record "$line"
+  load_file "reminders/$id.md"
+}
+
+# rule_freq / rule_interval: FREQ and INTERVAL (default 1) of R_RRULE.
+rule_freq() { local f=${R_RRULE#FREQ=}; printf '%s\n' "${f%%;*}"; }
+rule_interval() {
+  case "$R_RRULE" in *";INTERVAL="*) local i=${R_RRULE#*;INTERVAL=}; printf '%s\n' "${i%%;*}" ;; *) echo 1 ;; esac
+}
+
+# ---------------------------------------------------------------- rules from options
+# build_rule EVERY INTERVAL ON DAY RRULE: the canonical rule, or exit.
+build_rule() {
+  local every=$1 interval=$2 on=$3 day=$4 rrule=$5 r out
+  if [ -n "$rrule" ]; then
+    [ -z "$every$interval$on$day" ] || usage_die "--rrule can't be combined with --every, --interval, --on or --day"
+    r=$rrule
+  else
+    [ -n "$every" ] || { [ -z "$interval$on$day" ] || usage_die "--interval, --on and --day need --every"; return 0; }
+    case "$every" in
+      day)   r="FREQ=DAILY";   [ -z "$on$day" ] || usage_die "--every day takes no --on or --day" ;;
+      week)  r="FREQ=WEEKLY";  [ -z "$day" ] || usage_die "--every week takes --on MO,TU,…, not --day" ;;
+      month) r="FREQ=MONTHLY"; [ -z "$on" ] || [ -z "$day" ] || usage_die "--every month takes --day N or --on 1MO,-1FR, not both" ;;
+      year)  r="FREQ=YEARLY";  [ -z "$on$day" ] || usage_die "--every year takes no --on or --day (it repeats dtstart's month and day)" ;;
+      *) usage_die "--every must be day, week, month or year" ;;
+    esac
+    if [ -n "$interval" ]; then
+      case "$interval" in ''|*[!0-9]*|0*) usage_die "--interval must be a whole number 1-999" ;; esac
+      r="$r;INTERVAL=$interval"
+    fi
+    [ -z "$on" ] || r="$r;BYDAY=$on"
+    [ -z "$day" ] || r="$r;BYMONTHDAY=$day"
+  fi
+  out=$(calc canon "$(oneline "$r")")
+  case "$out" in ERR:*) usage_die "rrule: ${out#ERR:}" ;; esac
+  printf '%s\n' "$out"
+}
+
+# ---------------------------------------------------------------- commands
+cmd_add() {
+  local summary="" due="" project="" areas="" source="" every="" interval="" on="" day="" rrule="" repeat="" dtstart=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --due)         [ "$#" -ge 2 ] || usage_die "--due needs a value"; due=$2; shift 2 ;;
+      --project|-p)  [ "$#" -ge 2 ] || usage_die "--project needs a value"; project=$2; shift 2 ;;
+      --area|-a)     [ "$#" -ge 2 ] || usage_die "--area needs a value"; valid_slug "$2" || usage_die "areas: '$2' is not a slug ([a-z0-9][a-z0-9-]*)"; areas="$areas${areas:+,}$2"; shift 2 ;;
+      --source)      [ "$#" -ge 2 ] || usage_die "--source needs a value"; source=$2; shift 2 ;;
+      --every)       [ "$#" -ge 2 ] || usage_die "--every needs a value"; every=$2; shift 2 ;;
+      --interval)    [ "$#" -ge 2 ] || usage_die "--interval needs a value"; interval=$2; shift 2 ;;
+      --on)          [ "$#" -ge 2 ] || usage_die "--on needs a value"; on=$2; shift 2 ;;
+      --day)         [ "$#" -ge 2 ] || usage_die "--day needs a value"; day=$2; shift 2 ;;
+      --rrule)       [ "$#" -ge 2 ] || usage_die "--rrule needs a value"; rrule=$2; shift 2 ;;
+      --repeat-from) [ "$#" -ge 2 ] || usage_die "--repeat-from needs a value"; repeat=$2; shift 2 ;;
+      --dtstart)     [ "$#" -ge 2 ] || usage_die "--dtstart needs a value"; dtstart=$2; shift 2 ;;
+      --) shift; summary="$summary${summary:+ }$*"; break ;;
+      -*) usage_die "add: unknown option $1" ;;
+      *) summary="$summary${summary:+ }$1"; shift ;;
+    esac
+  done
+  summary=$(trimmed "$(oneline "$summary")")
+  [ -n "$summary" ] || usage_die "add: the reminder's text is required, e.g. cg remind add \"Renew the domain\" --due 2027-01-15 --project homelab"
+  [ -n "$due" ] || usage_die "add: --due is required (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)"
+  [ -n "$project$areas" ] || usage_die "add: give --project <slug> or --area <slug> (a reminder belongs to a project or an area)"
+  [ -z "$project" ] || valid_slug "$project" || usage_die "project: '$project' is not a slug ([a-z0-9][a-z0-9-]*)"
+  due=$(resolve_date --due "$due") || exit $?
+  R_RRULE=$(build_rule "$every" "$interval" "$on" "$day" "$rrule") || exit $?
+  if [ -z "$R_RRULE" ]; then
+    [ -z "$repeat$dtstart" ] || usage_die "--repeat-from and --dtstart need a recurrence (--every or --rrule)"
+  else
+    if [ -n "$dtstart" ]; then dtstart=$(resolve_date --dtstart "$dtstart") || exit $?; else dtstart=$due; fi
+    case "$repeat" in ''|schedule|completion) ;; *) usage_die "--repeat-from must be schedule or completion" ;; esac
+  fi
+  R_SUMMARY=$summary R_STATUS=needs-action R_DUE=$due R_PROJECT=$project R_AREAS=$areas
+  R_SOURCE=$(oneline "$source") R_DTSTART=$dtstart R_REPEAT=$repeat R_RECID="" R_LASTDONE=""
+  R_CREATED=$TODAY R_COMPLETED="" R_XLINES="" R_BODY=""
+  local slug; slug=$(slugify "$summary"); [ -n "$slug" ] || slug=reminder
+  R_ID="$TODAY-$slug-$(rand_hex)"
+  while [ -e "reminders/$R_ID.md" ]; do R_ID="$TODAY-$slug-$(rand_hex)"; done
+  add_history "added, due $due${R_RRULE:+, repeating $R_RRULE}"
+  save
+  printf 'added %s\n' "$R_ID"
+  printf '  %s\n' "reminders/$R_ID.md"
+}
+
+cmd_done() {
+  local want="" on=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --date) [ "$#" -ge 2 ] || usage_die "--date needs a value"; on=$2; shift 2 ;;
+      -*) usage_die "done: unknown option $1" ;;
+      *) [ -z "$want" ] || usage_die "done: give one reminder id"; want=$1; shift ;;
+    esac
+  done
+  [ -n "$want" ] || usage_die "done: give the reminder's id"
+  if [ -n "$on" ]; then on=$(resolve_date --date "$on") || exit $?; else on=$TODAY; fi
+  begin_write "$want"
+  case "$R_STATUS" in
+    completed) die "$R_ID is already completed (on $R_COMPLETED)" ;;
+    cancelled) die "$R_ID is cancelled" ;;
+  esac
+  local when=""; [ "$on" = "$TODAY" ] || when=" (on $on)"
+  if [ -n "$R_RRULE" ]; then
+    local cur=${R_RECID:-$R_DUE} after next
+    if [ "${R_REPEAT:-schedule}" = completion ]; then
+      next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$on")
+    else
+      after=$on; [ "$cur" \> "$after" ] && after=$cur
+      next=$(calc next "$R_RRULE" "$R_DTSTART" "$after" 1)
+      [ -n "$next" ] || die "$R_RRULE from $R_DTSTART has no occurrence after $after; cancel the reminder or change its rule (cg remind edit)"
+    fi
+    R_DUE=$next R_RECID="" R_LASTDONE=$on
+    add_history "done$when; next due $next"
+    save
+    printf 'done %s%s; next due %s\n' "$R_ID" "$when" "$next"
+  else
+    R_STATUS=completed R_COMPLETED=$on
+    add_history "done$when"
+    save
+    printf 'done %s%s\n' "$R_ID" "$when"
+  fi
+}
+
+cmd_snooze() {
+  local want="" to="" days=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --to)   [ "$#" -ge 2 ] || usage_die "--to needs a value"; to=$2; shift 2 ;;
+      --days) [ "$#" -ge 2 ] || usage_die "--days needs a value"; days=$2; shift 2 ;;
+      -*) usage_die "snooze: unknown option $1" ;;
+      *) [ -z "$want" ] || usage_die "snooze: give one reminder id"; want=$1; shift ;;
+    esac
+  done
+  [ -n "$want" ] || usage_die "snooze: give the reminder's id"
+  if [ -n "$to" ] && [ -n "$days" ] || [ -z "$to$days" ]; then usage_die "snooze: give --to <date> or --days N"; fi
+  local new
+  if [ -n "$to" ]; then new=$(resolve_date --to "$to") || exit $?
+  else
+    case "$days" in ''|*[!0-9]*|0*) usage_die "--days must be a whole number of at least 1" ;; esac
+    [ "${#days}" -le 5 ] || usage_die "--days: $days is too far away"
+    new=$(calc add "$TODAY" "$days")
+  fi
+  [ "$new" \> "$TODAY" ] || usage_die "snooze: the new date must be after today ($TODAY)"
+  begin_write "$want"
+  [ "$R_STATUS" = needs-action ] || die "$R_ID is $R_STATUS; only an open reminder can be snoozed"
+  local old=$R_DUE
+  if [ -n "$R_RRULE" ] && [ -z "$R_RECID" ]; then R_RECID=$old; fi
+  R_DUE=$new
+  add_history "snoozed from $old to $new"
+  save
+  printf 'snoozed %s to %s\n' "$R_ID" "$new"
+}
+
+cmd_cancel() {
+  local want="" reason=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --reason) [ "$#" -ge 2 ] || usage_die "--reason needs a value"; reason=$2; shift 2 ;;
+      -*) usage_die "cancel: unknown option $1" ;;
+      *) [ -z "$want" ] || usage_die "cancel: give one reminder id"; want=$1; shift ;;
+    esac
+  done
+  [ -n "$want" ] || usage_die "cancel: give the reminder's id"
+  begin_write "$want"
+  case "$R_STATUS" in
+    cancelled) printf 'already cancelled: %s\n' "$R_ID"; return 0 ;;
+    completed) die "$R_ID is already completed (on $R_COMPLETED); it can't be cancelled" ;;
+  esac
+  R_STATUS=cancelled
+  reason=$(trimmed "$(oneline "$reason")")
+  add_history "cancelled${R_RRULE:+ (the whole series)}${reason:+: $reason}"
+  save
+  printf 'cancelled %s\n' "$R_ID"
+}
+
+cmd_edit() {
+  local want="" changed="" v
+  local set_summary="" set_due="" set_project="" set_areas="" set_source="" every="" interval="" on="" day="" rrule=""
+  local set_repeat="" set_dtstart="" no_rrule="" has_s=0 has_d=0 has_p=0 has_a=0 has_src=0 has_rep=0 has_dts=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --summary)     [ "$#" -ge 2 ] || usage_die "--summary needs a value"; set_summary=$2; has_s=1; shift 2 ;;
+      --due)         [ "$#" -ge 2 ] || usage_die "--due needs a value"; set_due=$2; has_d=1; shift 2 ;;
+      --project|-p)  [ "$#" -ge 2 ] || usage_die "--project needs a value"; set_project=$2; has_p=1; shift 2 ;;
+      --area|-a)     [ "$#" -ge 2 ] || usage_die "--area needs a value"
+                     if [ -n "$2" ]; then valid_slug "$2" || usage_die "areas: '$2' is not a slug ([a-z0-9][a-z0-9-]*)"; set_areas="$set_areas${set_areas:+,}$2"; fi
+                     has_a=1; shift 2 ;;
+      --source)      [ "$#" -ge 2 ] || usage_die "--source needs a value"; set_source=$2; has_src=1; shift 2 ;;
+      --every)       [ "$#" -ge 2 ] || usage_die "--every needs a value"; every=$2; shift 2 ;;
+      --interval)    [ "$#" -ge 2 ] || usage_die "--interval needs a value"; interval=$2; shift 2 ;;
+      --on)          [ "$#" -ge 2 ] || usage_die "--on needs a value"; on=$2; shift 2 ;;
+      --day)         [ "$#" -ge 2 ] || usage_die "--day needs a value"; day=$2; shift 2 ;;
+      --rrule)       [ "$#" -ge 2 ] || usage_die "--rrule needs a value"; rrule=$2; shift 2 ;;
+      --repeat-from) [ "$#" -ge 2 ] || usage_die "--repeat-from needs a value"; set_repeat=$2; has_rep=1; shift 2 ;;
+      --dtstart)     [ "$#" -ge 2 ] || usage_die "--dtstart needs a value"; set_dtstart=$2; has_dts=1; shift 2 ;;
+      --no-rrule)    no_rrule=1; shift ;;
+      -*) usage_die "edit: unknown option $1" ;;
+      *) [ -z "$want" ] || usage_die "edit: give one reminder id"; want=$1; shift ;;
+    esac
+  done
+  [ -n "$want" ] || usage_die "edit: give the reminder's id"
+  local newrule=""
+  newrule=$(build_rule "$every" "$interval" "$on" "$day" "$rrule") || exit $?
+  [ -z "$no_rrule" ] || [ -z "$newrule$set_repeat$set_dtstart" ] || usage_die "--no-rrule can't be combined with a new rule, --repeat-from or --dtstart"
+  [ "$has_s$has_d$has_p$has_a$has_src$has_rep$has_dts" != 0000000 ] || [ -n "$newrule$no_rrule" ] ||
+    usage_die "edit: nothing to change (give --summary, --due, --project, --area, --source, a rule, --repeat-from, --dtstart or --no-rrule)"
+  if [ "$has_s" = 1 ]; then set_summary=$(trimmed "$(oneline "$set_summary")"); [ -n "$set_summary" ] || usage_die "--summary can't be empty"; fi
+  [ "$has_d" = 0 ] || { set_due=$(resolve_date --due "$set_due") || exit $?; }
+  [ "$has_dts" = 0 ] || { set_dtstart=$(resolve_date --dtstart "$set_dtstart") || exit $?; }
+  [ "$has_p" = 0 ] || [ -z "$set_project" ] || valid_slug "$set_project" || usage_die "project: '$set_project' is not a slug ([a-z0-9][a-z0-9-]*)"
+  case "$set_repeat" in ''|schedule|completion) ;; *) usage_die "--repeat-from must be schedule or completion" ;; esac
+  begin_write "$want"
+  [ "$has_s" = 0 ] || { R_SUMMARY=$set_summary; changed="$changed, summary"; }
+  [ "$has_d" = 0 ] || { R_DUE=$set_due; changed="$changed, due $set_due"; }
+  [ "$has_p" = 0 ] || { R_PROJECT=$set_project; changed="$changed, project"; }
+  [ "$has_a" = 0 ] || { R_AREAS=$set_areas; changed="$changed, areas"; }
+  [ "$has_src" = 0 ] || { R_SOURCE=$(oneline "$set_source"); changed="$changed, source"; }
+  if [ -n "$no_rrule" ]; then
+    R_RRULE="" R_DTSTART="" R_REPEAT="" R_RECID="" R_LASTDONE=""; changed="$changed, no recurrence"
+  fi
+  if [ -n "$newrule" ]; then
+    R_RRULE=$newrule; [ -n "$R_DTSTART" ] || R_DTSTART=$R_DUE; changed="$changed, rrule $newrule"
+  fi
+  if [ "$has_dts" = 1 ]; then
+    [ -n "$R_RRULE" ] || usage_die "--dtstart needs a recurrence (the reminder has none; give --every or --rrule)"
+    R_DTSTART=$set_dtstart; changed="$changed, dtstart"
+  fi
+  if [ "$has_rep" = 1 ]; then
+    [ -n "$R_RRULE" ] || usage_die "--repeat-from needs a recurrence (the reminder has none; give --every or --rrule)"
+    R_REPEAT=$set_repeat; changed="$changed, repeat-from $set_repeat"
+  fi
+  if [ -n "$R_RRULE" ] && [ -z "$R_DTSTART" ]; then
+    [ -n "$R_DUE" ] || die "a recurrence needs a due date or --dtstart"
+    R_DTSTART=$R_DUE
+  fi
+  add_history "edited: ${changed#, }"
+  save
+  printf 'edited %s\n' "$R_ID"
+}
+
+# filters and view lines for list
+LIST_PROG='
+BEGIN {
+  SEP = "\037"; FS = SEP
+  t = ENVIRON["TODAY"]; tn = sdn(t)
+  st = ENVIRON["F_STATUS"]; fp = ENVIRON["F_PROJECT"]; fa = ENVIRON["F_AREA"]; od = ENVIRON["F_OVERDUE"]
+  db = ENVIRON["F_BEFORE"]; da = ENVIRON["F_AFTER"]; kind = ENVIRON["F_KIND"]; by = ENVIRON["F_BY"]; fmt = ENVIRON["F_FORMAT"]
+  n = 0
+}
+$1 != "V" { next }
+{
+  status = $5; due = $6; project = $7; areas = $8; rrule = $9
+  if (st != "all" && status != st) next
+  if (fp != "" && project != fp) next
+  if (fa != "" && index("," areas ",", "," fa ",") == 0) next
+  over = (status == "needs-action" && due != "" && due < t) ? tn - sdn(due) : 0
+  if (od != "" && over <= 0) next
+  if (db != "" && (due == "" || due >= db)) next
+  if (da != "" && (due == "" || due <= da)) next
+  if (kind == "recurring" && rrule == "") next
+  if (kind == "one-off" && rrule != "") next
+  if (fmt == "json") { j = $18; out[++n] = "{" j ",\"overdue_days\":" over "}"; key[n] = (due == "" ? "9999-99-99" : due) SEP $2; next }
+  dk = (due == "" ? "9999-99-99" : due)
+  if (status == "needs-action") state = (over > 0 ? "overdue " over "d" : (due == t ? "due today" : ""))
+  else if (status == "completed") state = "completed " $15
+  else state = "cancelled"
+  where = project; if (areas != "") where = where (where != "" ? "; " : "") "areas " areas
+  line = sprintf("  %s  %-11s %s  (%s)%s  %s", (due == "" ? "----------" : due), state, $16, where, (rrule != "" ? "  [repeats]" : ""), $2)
+  if (by == "project") emit(project == "" ? "~(no project)" : project, project == "" ? "(no project)" : project, dk, $2, line)
+  else if (by == "area") {
+    if (areas == "") emit("~(no area)", "(no area)", dk, $2, line)
+    else { m = split(areas, ar, ","); for (i = 1; i <= m; i++) emit(ar[i], ar[i], dk, $2, line) }
+  } else if (by == "week") {
+    if (due == "") emit("~", "(no due date)", dk, $2, line)
+    else { z = sdn(due); mon = z - wday(z); th = mon + 3; civ(th); wy = CY; wk = int((th - dn(wy, 1, 1)) / 7) + 1
+      emit(civ(mon), sprintf("week of %s (%04d-W%02d)", civ(mon), wy, wk), dk, $2, line) }
+  } else emit("", "", dk, $2, line)
+}
+function emit(gk, gl, dk, id, line) { print gk SEP gl SEP dk SEP id SEP line }
+END {
+  if (fmt == "json") {
+    # simple insertion sort by key (lists are small)
+    for (i = 2; i <= n; i++) { k = key[i]; o = out[i]; for (j = i - 1; j >= 1 && key[j] > k; j--) { key[j + 1] = key[j]; out[j + 1] = out[j] }; key[j + 1] = k; out[j + 1] = o }
+    printf "["; for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ",\n " : "\n "), out[i]; print (n ? "\n]" : "]")
+  }
+}'
+
+cmd_list() {
+  local status=needs-action project="" area="" overdue="" before="" after="" kind="" by="" format=text
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --status)     [ "$#" -ge 2 ] || usage_die "--status needs a value"; status=$2; shift 2 ;;
+      --project|-p) [ "$#" -ge 2 ] || usage_die "--project needs a value"; project=$2; shift 2 ;;
+      --area|-a)    [ "$#" -ge 2 ] || usage_die "--area needs a value"; area=$2; shift 2 ;;
+      --overdue)    overdue=1; shift ;;
+      --due-before) [ "$#" -ge 2 ] || usage_die "--due-before needs a value"; before=$2; shift 2 ;;
+      --due-after)  [ "$#" -ge 2 ] || usage_die "--due-after needs a value"; after=$2; shift 2 ;;
+      --recurring)  [ "$kind" != one-off ] || usage_die "--recurring and --one-off exclude each other"; kind=recurring; shift ;;
+      --one-off)    [ "$kind" != recurring ] || usage_die "--recurring and --one-off exclude each other"; kind=one-off; shift ;;
+      --by)         [ "$#" -ge 2 ] || usage_die "--by needs a value"; by=$2; shift 2 ;;
+      --json)       format=json; shift ;;
+      *) usage_die "list: unknown argument $1" ;;
+    esac
+  done
+  case "$status" in needs-action|completed|cancelled|all) ;; *) usage_die "list: --status must be needs-action, completed, cancelled or all" ;; esac
+  case "$by" in ''|project|area|week) ;; *) usage_die "list: --by must be project, area or week" ;; esac
+  [ -z "$before" ] || { before=$(resolve_date --due-before "$before") || exit $?; }
+  [ -z "$after" ] || { after=$(resolve_date --due-after "$after") || exit $?; }
+  load_view
+  report_invalid
+  local rows
+  rows=$(printf '%s\n' "$VIEW" | TODAY="$TODAY" F_STATUS="$status" F_PROJECT="$project" F_AREA="$area" F_OVERDUE="$overdue" \
+    F_BEFORE="$before" F_AFTER="$after" F_KIND="$kind" F_BY="$by" F_FORMAT="$format" awk "$AWK_LIB$LIST_PROG")
+  if [ "$format" = json ]; then printf '%s\n' "$rows"; return 0; fi
+  if [ -z "$rows" ]; then echo "No reminders."; return 0; fi
+  printf '%s\n' "$rows" | sort -t "$US" -k1,1 -k3,3 -k4,4 | awk -F"$US" -v by="$by" '
+    by != "" && $1 != cur { printf "%s%s\n", (n++ ? "\n" : ""), $2; cur = $1 }
+    { print $5 }'
+}
+
+cmd_show() {
+  [ "$#" -eq 1 ] || usage_die "show: give one reminder id"
+  load_view
+  local id line origin errs
+  id=$(resolve_id "$1") || exit 1
+  origin=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$2 == ENVIRON["I"] { print $3; exit }')
+  printf 'reminders/%s.md%s\n\n' "$id" "$([ "$origin" = L ] && printf ' (landed state, %s)' "$LANDED_REF")"
+  errs=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s\n", $5, $6 }')
+  if [ "$origin" = L ]; then git cat-file blob "$LANDED:reminders/$id.md" 2>/dev/null
+  elif [ -f "reminders/$id.md" ] && [ ! -L "reminders/$id.md" ]; then cat "reminders/$id.md"
+  fi
+  if [ -n "$errs" ]; then
+    printf '\ncg remind: %s is invalid, so cg remind won'"'"'t act on it:\n%s\n' "$id" "$errs" >&2
+    exit 1
+  fi
+  line=$(record_of "$id") || exit 1
+  load_record "$line"
+  if [ -n "$R_RRULE" ] && [ "$R_STATUS" = needs-action ]; then
+    if [ "${R_REPEAT:-schedule}" = completion ]; then
+      printf '\nNext due if done today: %s\n' "$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY")"
+    else
+      printf '\nNext occurrences: %s\n' "$(calc next "$R_RRULE" "$R_DTSTART" "${R_RECID:-$R_DUE}" 3 | tr '\n' ' ' | sed 's/ $//; s/ /, /g')"
+    fi
+  fi
+}
+
+# todo lines with a due phrase in prose (L4)
+TODO_PROG='
+{ line = $0; sub(/\r$/, "", line) }
+line ~ /^[ \t]*[-*] \[ \] / {
+  l = tolower(line)
+  if (l ~ /(^|[^a-z])(after|review by|not before|around) +[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ || l ~ /\342\211\245 *[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)
+    printf "%s:%d: open todo line with a due date in prose; move it into a reminder (cg remind add)\n", FILENAME, FNR
+}'
+
+cmd_lint() {
+  local staged="" strict=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --staged) staged=1; shift ;;
+      --strict) strict=1; shift ;;
+      *) usage_die "lint: unknown argument $1" ;;
+    esac
+  done
+  local out nerr nfiles warns="" nwarn=0
+  if [ -n "$staged" ]; then
+    local names batch
+    names=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AM -- reminders/ 2>/dev/null | grep -E "$NAME_RE")
+    [ -n "$names" ] || return 0
+    batch=$(printf '%s\n' "$names" | while IFS= read -r f; do git -c core.quotePath=false ls-files -s -- "$f"; done |
+      awk -F'\t' '{ split($1, m, " "); if (m[1] == "120000") printf "LINK %s\n", $2; else printf "%s I %s\n", m[2], $2 }')
+    out=$( { printf '%s\n' "$batch" | awk '$1 == "LINK" { sub(/^LINK /, ""); print }' | while IFS= read -r f; do
+               [ -n "$f" ] && printf 'X%s%s%sI%s%s%s(file)%snot a regular file (a symbolic link is never read)\n' "$US" "$(id_of "$f")" "$US" "$US" "$f" "$US" "$US"
+             done
+             validate_set "$(printf '%s\n' "$batch" | grep -v '^LINK ')"; } )
+    nfiles=$(printf '%s\n' "$names" | grep -c .)
+  else
+    local files=() f
+    while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <<EOF
+$(session_files)
+EOF
+    out=$(validate_set "" ${files[@]+"${files[@]}"})
+    nfiles=${#files[@]}
+    if [ -d projects ]; then
+      local todos=()
+      for f in projects/*/todo.md; do [ -f "$f" ] && [ ! -L "$f" ] && todos+=("$f"); done
+      if [ "${#todos[@]}" -gt 0 ]; then
+        warns=$(awk "$TODO_PROG" "${todos[@]}")
+        [ -z "$warns" ] || nwarn=$(printf '%s\n' "$warns" | grep -c .)
+      fi
+    fi
+  fi
+  local dups
+  dups=$(printf '%s\n' "$out" | awk -F"$US" 'NF > 3 && !seen[$4]++ { id = tolower($2); if (id in s) printf "X%s%s%s%s%s%s%s(file name)%sduplicate id (also %s)\n", FS, $2, FS, $3, FS, $4, FS, FS, s[id]; else s[id] = $4 }')
+  [ -z "$dups" ] || out="$out
+$dups"
+  nerr=$(printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { n++ } END { print n + 0 }')
+  printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { printf "%s: %s: %s\n", $4, $5, $6 }'
+  if [ -n "$warns" ]; then
+    printf '%s\n' "$warns" | sed "s/: open todo/: warning: open todo/"
+  fi
+  if [ "$nerr" -gt 0 ]; then
+    if [ -n "$staged" ]; then
+      printf 'cg remind lint: %d error(s); %s invalid reminder file(s) staged\n' "$nerr" "$(printf '%s\n' "$out" | awk -F"$US" '$1 == "X" && !s[$4]++ { n++ } END { print n + 0 }')" >&2
+    else
+      printf 'cg remind lint: %d error(s) in %d of %d reminder file(s)\n' "$nerr" "$(printf '%s\n' "$out" | awk -F"$US" '$1 == "X" && !s[$4]++ { n++ } END { print n + 0 }')" "$nfiles" >&2
+    fi
+    return 1
+  fi
+  if [ -n "$strict" ] && [ "$nwarn" -gt 0 ]; then
+    printf 'cg remind lint: %d warning(s), errors under --strict\n' "$nwarn" >&2
+    return 1
+  fi
+  [ -n "$staged" ] || printf 'cg remind lint: %d reminder file(s), no errors%s\n' "$nfiles" "$([ "$nwarn" -eq 0 ] || printf ', %d warning(s)' "$nwarn")"
+  return 0
+}
+
+cmd_help() {
+  cat <<'EOF'
+cg remind — dated reminders in the workspace
+
+Reminders are files in reminders/<id>.md at the root of the workspace's work
+tree, committed with the rest of a session's work. Every write goes through
+cg remind, which validates it and writes nothing when the result is invalid.
+Reading commands show the landed state with this session's own changes on top.
+
+Usage:
+  cg remind add <summary> --due <date> (--project <slug> | --area <slug>...)
+                [--source <url or path>]
+                [--every day|week|month|year [--interval N] [--on MO,TU,…|1MO,-1FR]
+                 [--day N[,N…]] | --rrule <rule>]
+                [--repeat-from schedule|completion] [--dtstart <date>]
+  cg remind done <id> [--date <date>]
+  cg remind snooze <id> (--to <date> | --days N)
+  cg remind cancel <id> [--reason <text>]
+  cg remind edit <id> [--summary <s>] [--due <date>] [--project <slug>] [--area <slug>...]
+                [--source <s>] [--every … | --rrule <rule> | --no-rrule]
+                [--repeat-from schedule|completion] [--dtstart <date>]
+  cg remind list [--status needs-action|completed|cancelled|all] [--project <slug>]
+                [--area <slug>] [--overdue] [--due-before <date>] [--due-after <date>]
+                [--recurring | --one-off] [--by project|area|week] [--json]
+  cg remind show <id>
+  cg remind lint [--strict] | lint --staged
+  cg remind version
+
+Dates: YYYY-MM-DD, today, tomorrow, +Nd or +Nw. Ids can be shortened to any
+unique prefix. CG_REMIND_TODAY=YYYY-MM-DD sets the day cg remind takes as today.
+
+Exit codes: 0 ok, 1 error, 2 usage.
+EOF
+}
+
+main() {
+  local cmd=${1-help}; [ "$#" -gt 0 ] && shift
+  case "$cmd" in
+    help|-h|--help) cmd_help; return ;;
+    version|--version) printf 'cg-remind %s\n' "$VERSION"; return ;;
+    add|done|snooze|cancel|edit|list|ls|show|lint) ;;
+    *) usage_die "unknown command '$cmd'" ;;
+  esac
+  if [ "$cmd" = lint ] && [ "${1-}" = --staged ]; then
+    # From a git hook: the repository and index are the ones being committed.
+    ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git work tree"
+    cd "$ROOT" || die "cannot enter $ROOT"
+  else
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    case "$cmd" in list|ls|show|lint) init_root read ;; *) init_root write ;; esac
+  fi
+  TODAY=$(today) || exit 1
+  tmp_list
+  case "$cmd" in list|ls|show|add|done|snooze|cancel|edit) init_landed ;; esac
+  case "$cmd" in
+    add)     cmd_add "$@" ;;
+    done)    cmd_done "$@" ;;
+    snooze)  cmd_snooze "$@" ;;
+    cancel)  cmd_cancel "$@" ;;
+    edit)    cmd_edit "$@" ;;
+    list|ls) cmd_list "$@" ;;
+    show)    cmd_show "$@" ;;
+    lint)    cmd_lint "$@" ;;
+  esac
+}
+
+main "$@"

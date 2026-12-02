@@ -1,0 +1,70 @@
+# Reminders Workflow
+
+The workspace keeps its **dated reminders**, one-off and recurring, as structured files managed with `cg remind` (from the `reminders` extension). A date-bound follow-up lives only as a reminder, so it can be listed, filtered and sorted by date instead of being guessed from prose in a `todo.md`.
+
+## Where reminders live
+
+Each reminder is a markdown file, `reminders/<id>.md` at the root of the workspace's work tree. The id is `<created date>-<slug of the summary>-<6 random hex digits>`, so two sessions adding the same reminder on the same day still create different files and their lands don't conflict. Reminder files are workspace content like any other: **stage and commit them by name** with the session's work, or they never reach the landing branch.
+
+The frontmatter fields are named after iCalendar `VTODO` and checked against the extension's published schema (`schema/reminder.schema.json` in the extension):
+
+| Field | Meaning |
+|---|---|
+| `schema` | `1` |
+| `summary` | One line, 1–200 characters (always double-quoted) |
+| `due` | The day it is due, `YYYY-MM-DD`; required while open |
+| `status` | `needs-action` (open), `completed` or `cancelled` |
+| `project`, `areas` | The project slug and/or a list of area slugs; at least one is required |
+| `source` | Optional URL or workspace path it came from |
+| `created`, `completed` | Set by `cg remind` |
+| `rrule`, `dtstart`, `repeat-from` | A recurring reminder's rule, the series anchor, and whether the next date counts from the schedule (default) or from the day it was done |
+| `recurrence-id`, `last-done` | Set by `cg remind`: the original date of a snoozed occurrence, and the day the last occurrence was done |
+| `x-…` | Free for other tools; kept and ignored |
+
+Below the frontmatter: free notes, then a `## History` section that `cg remind` appends one line to on every write.
+
+## Rules
+
+- **Every write goes through `cg remind`.** It validates the result and writes nothing when it is invalid, naming the field and the rule. Don't edit the frontmatter by hand; the body (notes) is free text.
+- **`cg remind lint` before landing.** With cg's git hooks installed, a `pre-commit` hook runs `cg remind lint --staged` and refuses a commit that stages an invalid reminder. Reading commands skip invalid files and say so, so a broken file never shows up as a reminder, but it doesn't disappear silently either.
+- **Always set `--project` or `--area`**, using the folder slug.
+- **Entering a project, read its reminders too:** `cg remind list --project <slug>`.
+- Completed and cancelled reminders stay as files: they are the record. Don't delete them.
+
+## Commands
+
+```sh
+cg remind add "Renew the domain" --due 2027-01-15 --project homelab
+cg remind add "Check the backups" --due +1w --area homelab --every month --day -1
+cg remind add "Weekly review" --due tomorrow --project life --every week --on MO,FR
+cg remind add "Change the filter" --due 2027-03-01 --project home --every month --interval 3 --repeat-from completion
+cg remind list                         # open reminders, sorted by due date
+cg remind list --overdue
+cg remind list --project homelab --by week
+cg remind list --area energy --due-before +2w
+cg remind list --status all --json     # every field, plus id, path and overdue_days
+cg remind show <id>                    # the file, and a recurring reminder's next dates
+cg remind done <id> [--date <date>]
+cg remind snooze <id> --to 2027-01-20  # or --days 3
+cg remind cancel <id> --reason "no longer needed"
+cg remind edit <id> --due 2027-02-01 --summary "Renew the domain and the certificate"
+cg remind lint
+```
+
+Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`. Ids can be shortened to any unique prefix (they start with the created date, e.g. `2026-12-02-renew`). In `add`, everything after `--` is the summary.
+
+## Recurrence and snooze
+
+- A rule is `--every day|week|month|year`, with `--interval N`, `--on MO,TU,…` (weekly days, or monthly ordinal days such as `1MO` or `-1FR`) and `--day 1,15,-1` (monthly days, `-1` the last day), or `--rrule` with the same subset of iCalendar `RRULE` (`FREQ`, `INTERVAL`, one `BYDAY` or `BYMONTHDAY`). Anything else (`COUNT`, `UNTIL`, times, time zones) is refused. A date that doesn't exist (31 April) is skipped.
+- **Done** on a recurring reminder moves `due` to the next occurrence after both the done date and the current occurrence, so finishing early never repeats an occurrence and occurrences missed while it was overdue or snoozed are skipped, not stacked. With `repeat-from: completion`, the next date is the done date plus the interval (a month end is clamped). A recurring reminder never becomes `completed`; `cancel` ends the series.
+- **Snooze** moves `due` to a later day. On a recurring reminder it records the original date (`recurrence-id`) once, so the series doesn't shift.
+
+## How views are read
+
+Reading commands show the **landed state** (the landing branch, read through git, never checked out; `origin/<branch>` as last fetched, or the local branch for a workspace without a remote, from `.cg.json` `worktree`) with **this session's own changes on top**. A reminder ticked in this session no longer shows as due, and neither does one ticked in another session that has landed. `cg remind` never fetches.
+
+A write is refused when another session changed the same reminder and landed since this worktree started; update the worktree from the landing branch first. Two sessions changing the same reminder before either lands give a merge conflict in that one file when the second lands; resolve it by hand and check with `cg remind lint`.
+
+## Moving dated todo lines into reminders
+
+`cg remind lint` warns about open todo lines in `projects/*/todo.md` that carry a due date in prose ("on or after 2026-12-10", "review by …", "not before …", "around …", "≥ …"). Move each into a reminder with `cg remind add` and delete the todo line, or keep only an undated line that points at the reminder. Lint never edits todo files; `cg remind lint --strict` turns the warnings into errors.

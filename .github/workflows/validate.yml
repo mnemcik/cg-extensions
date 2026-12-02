@@ -197,6 +197,24 @@ jobs:
       - name: Run the cg shop test suite
         run: shopping/tests/run.sh
 
+  reminders-tests:
+    # macOS covers /bin/bash 3.2 and BSD tools; Ubuntu covers bash 5, GNU tools and mawk.
+    # jsonschema is for the schema agreement check; CG_REMIND_TEST_STRICT fails any skipped check.
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: pip install jsonschema
+      - name: Run the cg remind test suite
+        env:
+          CG_REMIND_TEST_STRICT: "1"
+        run: reminders/tests/run.sh
+
   live-runs-tests:
     # macOS covers /bin/bash 3.2 and BSD tools; Ubuntu covers bash 5 and GNU tools.
     strategy:
