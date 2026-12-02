@@ -76,7 +76,7 @@ cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 ## Requirements and limits
 
 - **cg 2.0 or later** (manifest v2 `commands`). The `pre-commit` hook needs cg's git hooks: git 2.31 or later, and no `core.hooksPath` (with it set, cg installs no hooks and warns).
-- bash 3.2 or later, git, and POSIX `awk`, `sed`, `sort`, `od`. Tested on macOS (bash 3.2, BSD awk) and Linux (bash 5, GNU tools), and with mawk and gawk.
+- bash 3.2 or later, git, and POSIX `awk`, `sed`, `sort`, `od`, `cksum`. Tested on macOS (bash 3.2, BSD awk) and Linux (bash 5, GNU tools), and with mawk and gawk.
 - **Windows is not supported yet:** cg can't start extension binaries there ([consigliere#239](https://github.com/mnemcik/consigliere/issues/239)); once it can, `cg remind` runs under Git Bash.
 - Dates only: the unit is a day; there are no times of day or time zones.
 

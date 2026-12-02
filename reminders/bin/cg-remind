@@ -74,7 +74,13 @@ function badutf8(s,   t) {
 # nchars: UTF-8 characters (bytes that are not continuation bytes).
 function nchars(s,   t, n) { t = s; n = gsub(/[\200-\277]/, "", t); return length(s) - n }
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-function jstr(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return "\"" s "\"" }
+# jstr: a JSON string; quotes and backslashes escaped by appending, not with
+# gsub replacement strings (whose backslash rules differ between awks).
+function jstr(s,   o, i) {
+  o = ""
+  while ((i = match(s, /[\\"]/)) > 0) { o = o substr(s, 1, i - 1) "\\" substr(s, i, 1); s = substr(s, i + 1) }
+  return "\"" o s "\""
+}
 
 # The rrule subset, in its written order: FREQ, then INTERVAL, then one BY part.
 function rr_ok(r,   N, D, M, O) {
@@ -139,9 +145,14 @@ function mcands(y, m, d0,   n, l, i, v, ml, first, last, w, ord, k, x) {
   } else if (d0 <= ml) MC[++MCN] = dn(y, m, d0)
 }
 # nextocc(r, ds, after): the first occurrence of rule r anchored at day number
-# ds that is after day number after (and not before ds); -1 when there is none
-# (within 400 years).
-function nextocc(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, mi0, it, best, y, m, x) {
+# ds that is after day number after (and not before ds); -999999999 when
+# there is none up to 9999-12-31 (day numbers are negative before 1970, so
+# "none" must lie below the day number of 0001-01-01).
+function nextocc(r, ds, after,   x) {
+  x = nextocc0(r, ds, after)
+  return (x != -999999999 && x > dn(9999, 12, 31)) ? -999999999 : x
+}
+function nextocc0(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, mi0, it, best, y, m, x) {
   rr_parse(r)
   start = after + 1; if (start < ds) start = ds
   if (RF == "DAILY") { k = start - ds; return ds + int((k + RI - 1) / RI) * RI }
@@ -151,7 +162,7 @@ function nextocc(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, m
     w0 = ds - wday(ds)
     for (d = start; d < start + 7 * RI + 7; d++)
       if (int((d - w0) / 7) % RI == 0 && (wday(d) in WS)) return d
-    return -1
+    return -999999999
   }
   civ(ds); y0 = CY; m0 = CM; d0 = CD
   if (RF == "MONTHLY") {
@@ -159,25 +170,25 @@ function nextocc(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, m
     k = (mi - mi0) % RI; if (k) mi += RI - k
     for (it = 0; it < 4800; it++) {
       y = int(mi / 12); m = mi % 12 + 1
-      if (y > 9999) return -1
-      mcands(y, m, d0); best = -1
-      for (i = 1; i <= MCN; i++) if (MC[i] >= start && (best < 0 || MC[i] < best)) best = MC[i]
-      if (best >= 0) return best
+      if (y > 9999) return -999999999
+      mcands(y, m, d0); best = -999999999
+      for (i = 1; i <= MCN; i++) if (MC[i] >= start && (best == -999999999 || MC[i] < best)) best = MC[i]
+      if (best != -999999999) return best
       mi += RI
     }
-    return -1
+    return -999999999
   }
   if (RF == "YEARLY") {
     civ(start); y = CY
     k = (y - y0) % RI; if (k) y += RI - k
     for (it = 0; it < 400; it++) {
-      if (y > 9999) return -1
+      if (y > 9999) return -999999999
       if (d0 <= mlen(y, m0)) { x = dn(y, m0, d0); if (x >= start) return x }
       y += RI
     }
-    return -1
+    return -999999999
   }
-  return -1
+  return -999999999
 }
 # addfreq(f, n, z): day number z plus n units of FREQ f, a month end clamped.
 function addfreq(f, n, z,   y, m, d, mi) {
@@ -204,7 +215,7 @@ calc() {
     if (op == "canon") { print canon(a1); exit }
     if (op == "next") {
       after = sdn(a3)
-      for (i = 0; i < a4 + 0; i++) { x = nextocc(a1, sdn(a2), after); if (x < 0) exit; print civ(x); after = x }
+      for (i = 0; i < a4 + 0; i++) { x = nextocc(a1, sdn(a2), after); if (x == -999999999) exit; print civ(x); after = x }
       exit
     }
   }'
@@ -496,10 +507,12 @@ id_of() { local b=${1##*/}; printf '%s' "${b%.md}"; }
 # for each reminders/*.md path git C-quoted even with core.quotePath=false (a
 # name with '"', '\', a tab or a control character). cg remind never reads
 # such a file, and it must not drop out of a view or lint silently either.
+# ENVIRON["CH"], when set, lists paths to leave out (the ones the session changed).
 quoted_x() {
   O="$1" awk -F'\t' '
+    BEGIN { n = split(ENVIRON["CH"], c, "\n"); for (i = 1; i <= n; i++) skip[c[i]] = 1 }
     { p = (NF > 1 ? $2 : $1) }
-    p ~ /^"reminders\/[^\/]*\.md"$/ {
+    p ~ /^"reminders\/[^.\/][^\/]*\.md"$/ && !(p in skip) {
       id = p; sub(/^"reminders\//, "", id); sub(/\.md"$/, "", id)
       printf "X\037%s\037%s\037%s\037(file name)\037must be <created date>-<slug>-<6 hex digits>.md\n", id, ENVIRON["O"], p
     }'
@@ -516,9 +529,11 @@ validate_set() {
     [ -n "$bad" ] && printf '%s\n' "$bad"
     while IFS= read -r f; do [ -n "$f" ] && readable+=("$f"); done <"$TMPLIST"
   fi
+  # A failed read (git or awk) fails the whole set, never a partial result.
   if [ -n "$batch" ]; then
-    printf '%s\n' "$batch" | git cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' |
-      awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"}
+    ( set -o pipefail
+      printf '%s\n' "$batch" | git cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' |
+        awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"} )
   elif [ "${#readable[@]}" -gt 0 ]; then
     awk "$AWK_LIB$VALIDATE_PROG" "${readable[@]}"
   fi
@@ -526,7 +541,7 @@ validate_set() {
 
 # tmp_list: a scratch file for check_files' list, in the git dir (never in the
 # work tree), removed on exit.
-TMPLIST="" TMPW=""
+TMPLIST="" TMPW="" ORIG_SUM=""
 tmp_list() {
   local gd
   gd=$(git rev-parse --absolute-git-dir 2>/dev/null) || die "cannot find the git directory"
@@ -540,28 +555,31 @@ tmp_list() {
 # file when it differs from its version at the merge base of HEAD and the
 # landed ref, else the landed ref's file.
 view_records() {
-  local changed="" batch="" files=() f listing tree
+  local changed="" batch="" files=() f listing="" tree st un
   if [ -n "$BASE" ]; then
-    listing=$({ git -c core.quotePath=false diff --name-only --no-renames "$BASE" -- reminders/ 2>/dev/null
-                git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null; } | sort -u)
+    st=$(git -c core.quotePath=false diff --name-status --no-renames "$BASE" -- reminders/ 2>/dev/null)
+    un=$(git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null)
+    # every path the session changed, deleted ones included: they hide the landed version (R3)
+    listing=$({ printf '%s\n' "$st" | cut -f2-; printf '%s\n' "$un"; } | grep . | sort -u)
     changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
-    printf '%s\n' "$listing" | quoted_x S
+    # quoted names the session tree still has
+    { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }'; printf '%s\n' "$un"; } | quoted_x S
   else
     changed=$(session_files)
   fi
   if [ -n "$LANDED" ]; then
     tree=$(git -c core.quotePath=false ls-tree "$LANDED" -- reminders/ 2>/dev/null)
-    printf '%s\n' "$tree" | quoted_x L
+    printf '%s\n' "$tree" | CH="$listing" quoted_x L
     batch=$(printf '%s\n' "$tree" |
       CH="$changed" awk -F'\t' '
         BEGIN { n = split(ENVIRON["CH"], c, "\n"); for (i = 1; i <= n; i++) skip[c[i]] = 1 }
         $2 ~ /^reminders\/[^.\/][^\/]*\.md$/ && !($2 in skip) {
           split($1, m, " ")
-          if (m[1] == "120000") printf "%s L %s\n", "0000000000000000000000000000000000000000", $2 > "/dev/stderr"
-          else if (m[2] == "blob") printf "%s L %s\n", m[3], $2
+          if (m[2] == "blob" && (m[1] == "100644" || m[1] == "100755")) printf "%s L %s\n", m[3], $2
+          else printf "%s L %s\n", "0000000000000000000000000000000000000000", $2 > "/dev/stderr"
         }' 2>"$TMPLIST.links")
     while IFS= read -r f; do
-      [ -n "$f" ] && printf 'X%s%s%sL%s%s%s(file)%snot a regular file (a symbolic link is never read)\n' "$US" "$(id_of "${f#* L }")" "$US" "$US" "${f#* L }" "$US" "$US"
+      [ -n "$f" ] && printf 'X%s%s%sL%s%s%s(file)%snot a regular file (a symbolic link or submodule is never read)\n' "$US" "$(id_of "${f#* L }")" "$US" "$US" "${f#* L }" "$US" "$US"
     done <"$TMPLIST.links"
     rm -f "$TMPLIST.links"
   fi
@@ -576,13 +594,13 @@ EOF
 
 # load_view: VIEW holds the view's V/X lines.
 VIEW=""
-load_view() { VIEW=$(view_records); }
+load_view() { VIEW=$(view_records) || die "cannot read the reminders (git or awk failed)"; }
 
 # report_invalid [ID]: the L3 line on stderr when the view holds invalid
 # files other than ID (show reports the one it shows in full instead).
 report_invalid() {
   local n
-  n=$(printf '%s\n' "$VIEW" | I="${1:-}" awk -F"$US" '$1 == "X" && $2 != ENVIRON["I"] && !seen[$2]++ { n++ } END { print n + 0 }')
+  n=$(printf '%s\n' "$VIEW" | I="${1:-}" awk -F"$US" '$1 == "X" && ("" $2) != ("" ENVIRON["I"]) && !seen[$2]++ { n++ } END { print n + 0 }')
   [ "$n" -gt 0 ] && printf '%s invalid reminder%s skipped; run cg remind lint\n' "$n" "$([ "$n" -eq 1 ] || echo s)" >&2
   return 0
 }
@@ -647,8 +665,22 @@ slugify() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40 | sed -e 's/-$//'
 }
 yq_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
-C1_RE=$(printf '\302[\200-\237]'); BIDI1_RE=$(printf '\342\200[\252-\256]'); BIDI2_RE=$(printf '\342\201[\246-\251]')
-noctl() { tr -d '\r' | tr '\001-\010\013-\037\177' '?' | sed "s/$C1_RE/?/g; s/$BIDI1_RE/?/g; s/$BIDI2_RE/?/g"; }
+# noctl: terminal-safe text. Drops CR; shows C0 controls (except tab and
+# newline), DEL, C1 controls, the bidi controls U+202A-U+202E and
+# U+2066-U+2069, and every byte that is not part of well-formed UTF-8 as '?'.
+NOCTL_PROG='
+{
+  s = $0; o = ""
+  while (match(s, /[\200-\377]/)) {
+    o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART)
+    if (match(s, /^([\302-\337][\200-\277]|\340[\240-\277][\200-\277]|[\341-\354\356\357][\200-\277][\200-\277]|\355[\200-\237][\200-\277]|\360[\220-\277][\200-\277][\200-\277]|[\361-\363][\200-\277][\200-\277][\200-\277]|\364[\200-\217][\200-\277][\200-\277])/)) {
+      q = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+      o = o ((q ~ /^\302[\200-\237]$/ || q ~ /^\342\200[\252-\256]$/ || q ~ /^\342\201[\246-\251]$/) ? "?" : q)
+    } else { o = o "?"; s = substr(s, 2) }
+  }
+  print o s
+}'
+noctl() { tr -d '\r' | tr '\001-\010\013-\037\177' '?' | awk "$NOCTL_PROG"; }
 oneline() { printf '%s' "$1" | tr '\t\r\n' '   '; }
 trimmed() { printf '%s' "$1" | sed -e 's/^ *//' -e 's/ *$//'; }
 rand_hex() {
@@ -723,7 +755,7 @@ emit_reminder() {
 
 # save: validate the R_* reminder and replace reminders/<id>.md atomically.
 save() {
-  local target="reminders/$R_ID.md" tmp errs
+  local target="reminders/$R_ID.md" tmp errs res
   mkdir -p reminders || die "cannot create $ROOT/reminders"
   [ ! -L reminders ] || die "$ROOT/reminders is a symbolic link; refusing to write through it"
   tmp="reminders/.$R_ID.md.tmp.$$"
@@ -731,7 +763,9 @@ save() {
   rm -f "$tmp"
   ( set -C; emit_reminder >"$tmp" ) 2>/dev/null || { rm -f "$tmp"; die "cannot write $tmp"; }
   [ -f "$tmp" ] && [ ! -L "$tmp" ] || { rm -f "$tmp"; die "$tmp is not a regular file"; }
-  errs=$(AS_PATH="$target" awk "$AWK_LIB$VALIDATE_PROG" "$tmp" | awk -F"$US" '$1 == "X" { printf "  %s: %s\n", $5, $6 }')
+  res=$(AS_PATH="$target" awk "$AWK_LIB$VALIDATE_PROG" "$tmp") || { rm -f "$tmp"; die "cannot validate $tmp; nothing was written"; }
+  errs=$(printf '%s\n' "$res" | awk -F"$US" '$1 == "X" { printf "  %s: %s\n", $5, $6 }')
+  if [ -z "$errs" ] && [ "$(printf '%s\n' "$res" | grep -c '^V')" -ne 1 ]; then rm -f "$tmp"; die "cannot validate $tmp; nothing was written"; fi
   if [ -n "$errs" ]; then
     rm -f "$tmp"
     die "refused: the result would be invalid, nothing was written:
@@ -739,6 +773,11 @@ $errs"
   fi
   # Re-checked right before the rename: never move into a link (a directory link would take the file elsewhere).
   if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then rm -f "$tmp"; die "$target is not a regular file; refusing to replace it"; fi
+  # Another cg remind may have written the file since this one read it: never overwrite that.
+  if [ -n "$ORIG_SUM" ]; then
+    [ "$(cksum <"$target" 2>/dev/null)" = "$ORIG_SUM" ] || { rm -f "$tmp"; die "$target changed while this command ran; nothing was written. Run the command again."; }
+  elif [ -e "$target" ]; then rm -f "$tmp"; die "$target already exists; nothing was written. Run the command again."
+  fi
   mv -f "$tmp" "$target" || { rm -f "$tmp"; die "cannot replace $target"; }
 }
 
@@ -774,6 +813,7 @@ begin_write() {
   line=$(record_of "$id") || exit 1
   landed_check "$id"
   [ -f "reminders/$id.md" ] && [ ! -L "reminders/$id.md" ] || die "reminders/$id.md is not in this work tree"
+  ORIG_SUM=$(cksum <"reminders/$id.md") || die "cannot read reminders/$id.md"
   load_record "$line"
   load_file "reminders/$id.md"
 }
@@ -1026,7 +1066,7 @@ $1 != "V" { next }
 {
   status = $5; due = $6; project = $7; areas = $8; rrule = $9
   if (st != "all" && status != st) next
-  if (fp != "" && project != fp) next
+  if (fp != "" && ("" project) != ("" fp)) next   # as text: "01" is not "1"
   if (fa != "" && index("," areas ",", "," fa ",") == 0) next
   over = (status == "needs-action" && due != "" && due < t) ? tn - sdn(due) : 0
   if (od != "" && over <= 0) next
@@ -1100,14 +1140,14 @@ cmd_show() {
   id=$(resolve_id "$1") || exit 1
   report_invalid "$id"
   origin=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$2 == ENVIRON["I"] { print $3; exit }')
-  printf 'reminders/%s.md%s\n\n' "$id" "$([ "$origin" = L ] && printf ' (landed state, %s)' "$LANDED_REF")"
+  printf 'reminders/%s.md%s\n\n' "$id" "$([ "$origin" = L ] && printf ' (landed state, %s)' "$LANDED_REF")" | noctl
   errs=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s\n", $5, $6 }')
   # Control bytes (terminal escapes) are shown as '?': the file is data.
   if [ "$origin" = L ]; then git cat-file blob "$LANDED:reminders/$id.md" 2>/dev/null | noctl
   elif [ -f "reminders/$id.md" ] && [ ! -L "reminders/$id.md" ]; then noctl <"reminders/$id.md"
   fi
   if [ -n "$errs" ]; then
-    printf '\ncg remind: %s is invalid, so cg remind won'"'"'t act on it:\n%s\n' "$id" "$errs" >&2
+    printf '\ncg remind: %s is invalid, so cg remind won'"'"'t act on it:\n%s\n' "$id" "$errs" | noctl >&2
     exit 1
   fi
   line=$(record_of "$id") || exit 1
@@ -1145,24 +1185,26 @@ cmd_lint() {
   local out nerr nfiles warns="" nwarn=0
   if [ -n "$staged" ]; then
     local listing names quoted batch
-    listing=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AMT -- reminders/ 2>/dev/null)
+    listing=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AMT -- reminders/ 2>/dev/null) ||
+      die "cannot read the staged changes (git diff --cached failed)"
     names=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
     quoted=$(printf '%s\n' "$listing" | quoted_x I)
     [ -n "$names" ] || [ -n "$quoted" ] || return 0
     batch=$(printf '%s\n' "$names" | while IFS= read -r f; do [ -n "$f" ] && git -c core.quotePath=false ls-files -s -- "$f"; done |
-      awk -F'\t' '{ split($1, m, " "); if (m[1] == "120000") printf "LINK %s\n", $2; else printf "%s I %s\n", m[2], $2 }')
+      awk -F'\t' '{ split($1, m, " "); if (m[1] != "100644" && m[1] != "100755") printf "LINK %s\n", $2; else printf "%s I %s\n", m[2], $2 }')
     out=$( { printf '%s\n' "$batch" | awk '$1 == "LINK" { sub(/^LINK /, ""); print }' | while IFS= read -r f; do
-               [ -n "$f" ] && printf 'X%s%s%sI%s%s%s(file)%snot a regular file (a symbolic link is never read)\n' "$US" "$(id_of "$f")" "$US" "$US" "$f" "$US" "$US"
+               [ -n "$f" ] && printf 'X%s%s%sI%s%s%s(file)%snot a regular file (a symbolic link or submodule is never read)\n' "$US" "$(id_of "$f")" "$US" "$US" "$f" "$US" "$US"
              done
              [ -z "$quoted" ] || printf '%s\n' "$quoted"
-             validate_set "$(printf '%s\n' "$batch" | grep -v '^LINK ')"; } )
+             validate_set "$(printf '%s\n' "$batch" | grep -v '^LINK ')"; } ) ||
+      die "cannot read the staged reminders (git or awk failed)"
     nfiles=$(( $(printf '%s\n' "$names" | grep -c .) + $(printf '%s\n' "$quoted" | grep -c .) ))
   else
     local files=() f
     while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <<EOF
 $(session_files)
 EOF
-    out=$(validate_set "" ${files[@]+"${files[@]}"})
+    out=$(validate_set "" ${files[@]+"${files[@]}"}) || die "cannot read the reminders (awk failed)"
     nfiles=${#files[@]}
     if [ -d projects ]; then
       local todos=()

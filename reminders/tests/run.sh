@@ -15,13 +15,14 @@ HOOK="$here/../git-hooks/lint.sh"
 SCHEMA="$here/../schema/reminder.schema.json"
 FIX="$here/fixtures"
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/cg-remind-test.XXXXXX")
-T=$(cd "$T" && pwd -P)
+T=$(mktemp -d "${TMPDIR:-/tmp}/cg-remind-test.XXXXXX") && [ -n "$T" ] || { echo "cannot create a temp directory" >&2; exit 1; }
+T=$(cd "$T" && pwd -P) && [ -n "$T" ] || { echo "cannot enter the temp directory" >&2; exit 1; }
 trap 'rm -rf "$T"' EXIT
 
 pass=0 fail=0
 ok()   { pass=$((pass + 1)); }
-bad()  { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*" >&2; }
+# bad: also recorded in a file, so a failure inside $(...) (a subshell) still counts.
+bad()  { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*" >&2; printf 'x' >>"$T/failures"; }
 skip() { if [ -n "${CG_REMIND_TEST_STRICT:-}" ]; then bad "required check skipped: $*"; else printf 'SKIP: %s\n' "$*"; fi; }
 
 # expect NAME WANT_EXIT CMD... — run CMD, capture stdout+stderr in $out.
@@ -510,6 +511,7 @@ expect "hook refuses an invalid reminder" 1 env PATH="$T/fakebin:$PATH" git comm
 contains "hook says why" "due: must be a real date"
 contains "hook says how to fix" "commit refused"
 expect "hook: cg missing, commit goes ahead" 0 env PATH="$T/nocg" git commit -q -m nocg
+contains "hook: cg missing, says so" "cg not found, so staged reminders were not checked"
 git reset -q --soft HEAD~1
 expect "hook: cg can't dispatch, commit goes ahead" 0 env PATH="$T/fakebin:$PATH" FAKE_CG_FAIL=1 git commit -q -m dispatch
 contains "hook warns" "could not run"
@@ -685,6 +687,88 @@ add_r "Snoozed weekly" --due 2026-12-07 --project p --every week --on MO
 expect "show snoozed recurring" 0 "$REMIND" show "$ID"
 contains "show snoozed: next after the snoozed date" "Next occurrences: 2026-12-21, 2026-12-28, 2027-01-04"
 
+# ================================================================ review round 2: values, limits, failures, races
+newrepo
+# JSON keeps literal backslashes on every awk
+add_r 'Back\slash \q and "quotes"' --due 2026-12-07 --project p
+if command -v python3 >/dev/null 2>&1; then
+  "$REMIND" list --json 2>/dev/null | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d[0]["summary"] == "Back\\slash \\q and \"quotes\"", d' && ok || bad "list --json: summary with backslashes did not round-trip"
+else
+  skip "JSON backslash check (needs python3)"
+fi
+rm -f "reminders/$ID.md"
+# project slugs compare as text
+add_r "Zero one" --due 2026-12-07 --project 01
+add_r "One" --due 2026-12-07 --project 1
+expect "list --project 01" 0 "$REMIND" list --project 01
+contains "list --project 01 has 01" "Zero one"
+lacks "list --project 01 lacks 1" "One  (1)"
+rm -f reminders/*.md
+# day numbers before 1970 are dates, not "no occurrence"
+same "R2 daily before 1970"       "$(rec FREQ=DAILY 1969-12-30 1969-12-30)" 1969-12-31
+same "R2 monthly before 1970"     "$(rec FREQ=MONTHLY 1969-10-15 1969-10-15)" 1969-11-15
+# occurrences stop at 9999-12-31
+add_r "Last days" --due 9999-12-30 --project p --every day
+expect "show near the end of the calendar" 0 "$REMIND" show "$ID"
+contains "show stops at 9999-12-31" "Next occurrences: 9999-12-31"
+lacks "show never prints year 10000" "10000-"
+rm -f "reminders/$ID.md"
+# an unreadable reminder file fails lint and list instead of reading as "no errors"
+if [ "$(id -u)" -ne 0 ]; then
+  add_r "Unreadable" --due 2026-12-07 --project p
+  chmod 000 "reminders/$ID.md"
+  expect "lint fails on an unreadable file" 1 "$REMIND" lint
+  contains "lint says it could not read" "cannot read the reminders"
+  expect "list fails on an unreadable file" 1 "$REMIND" list
+  chmod 644 "reminders/$ID.md"; rm -f "reminders/$ID.md"
+else
+  ok; ok; ok; ok   # root reads any file; nothing to check
+fi
+# a write never overwrites a change another command made after this one read the file
+add_r "Raced" --due 2026-12-07 --project p
+mkdir -p "$T/racebin"
+cat >"$T/racebin/cksum" <<EOF
+#!/bin/sh
+n=\$(cat "$T/race.n" 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n >"$T/race.n"
+[ "\$n" -eq 2 ] && printf 'concurrent change\n' >>"$T/ws/reminders/$ID.md"
+exec $(command -v cksum) "\$@"
+EOF
+chmod +x "$T/racebin/cksum"; rm -f "$T/race.n"
+expect "a concurrent change is not overwritten" 1 env PATH="$T/racebin:$PATH" "$REMIND" edit "$ID" --due 2026-12-20
+contains "says the file changed" "changed while this command ran; nothing was written"
+file_has "the concurrent change is kept" "reminders/$ID.md" "concurrent change"
+same "the old due date is kept" "$(due_of "$ID")" 2026-12-07
+rm -f "reminders/$ID.md" "reminders/.$ID.md.tmp."*
+same "no temp file left behind" "$(ls -A reminders | grep -c tmp)" 0
+# a staged submodule at a reminder path is not a regular file
+# (its commit exists only in the submodule, so this repository has no such object)
+git update-index --add --cacheinfo "160000,0123456789abcdef0123456789abcdef01234567,reminders/2026-12-02-sub-abcdef.md"
+expect "staged submodule refused" 1 "$REMIND" lint --staged
+contains "staged submodule named" "not a regular file"
+git rm -q --cached reminders/2026-12-02-sub-abcdef.md
+# a quoted dotfile is ignored like any other dotfile
+add_r "Dot" --due 2026-12-07 --project p
+cp "reminders/$ID.md" 'reminders/."dot.md'; git add reminders
+expect "quoted dotfile ignored" 0 "$REMIND" lint --staged
+git rm -q --cached -r reminders; rm -rf reminders
+# a quoted name the session deleted no longer shows (R3)
+newrepo
+add_r "Kept" --due 2026-12-07 --project p
+cp "reminders/$ID.md" 'reminders/2026-12-02-q"x-abcdef.md'; commit quoted
+git checkout -q -b s; git rm -q 'reminders/2026-12-02-q"x-abcdef.md'; git commit -q -m fix
+expect "deleted quoted name" 0 "$REMIND" list
+lacks "deleted quoted name not counted" "invalid reminder"
+# show filters its own header and messages
+RLO=$(printf '\342\200\256')
+printf -- '---\n' >"reminders/2026-12-02-zz-abcdef${RLO}txt.md"
+expect "show of an odd name" 1 "$REMIND" show 2026-12-02-zz
+case "$out" in *"$RLO"*) bad "show printed a bidi control from a file name" ;; *) ok ;; esac
+rm -f "reminders/2026-12-02-zz-abcdef${RLO}txt.md"
+# a lone byte 0x80-0x9F in the body (not UTF-8) is shown as ?
+printf 'raw \233 byte\n' >>"reminders/$ID.md"
+expect "show with a raw C1 byte" 0 "$REMIND" show "$ID"
+contains "raw C1 byte as ?" "raw ? byte"
+
 # ================================================================ where it reads and writes
 newrepo
 git worktree add -q -b session "$T/wt"
@@ -757,5 +841,7 @@ n=$("$REMIND" list --json | grep -c '"id"')
 same "R7 view over 300 (one ticked)" "$n" 299
 printf 'R7: list over 300 reminders (one changed in the session) took %ss\n' "$t"
 
+sub=$(( $( [ -f "$T/failures" ] && wc -c <"$T/failures" || echo 0 ) ))
+[ "$sub" -gt "$fail" ] && fail=$sub   # failures that happened in subshells
 printf '%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
