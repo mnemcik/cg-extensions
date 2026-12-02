@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/mnemcik/cg-extensions/main/reminders/schema/reminder.schema.json",
+  "title": "cg/reminders reminder frontmatter, schema 1",
+  "description": "The YAML frontmatter of reminders/<id>.md. It applies to the frontmatter read with every scalar as its source text (a bare token as written; a double-quoted string with its quotes removed and \\\" and \\\\ decoded), never type-resolved, and areas as an array of strings. Dates also carry format: date; a validator that asserts formats checks they are real calendar dates, as cg remind does. Field names follow iCalendar VTODO (RFC 5545 section 3.6.2).",
+  "type": "object",
+  "$defs": {
+    "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "format": "date" },
+    "slug": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+    "line": { "type": "string", "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]*$", "description": "One line: no control characters (C0, DEL, C1) and no Unicode bidi controls." },
+    "rrule": {
+      "type": "string",
+      "description": "The supported RRULE subset, parts in this order: FREQ, then INTERVAL (1-999), then one BY part. WEEKLY takes BYDAY weekdays; MONTHLY takes BYMONTHDAY (1..31, -1 for the last day) or ordinal BYDAY (1MO..5SU, -1MO..-5SU); DAILY and YEARLY take no BY part.",
+      "pattern": "^FREQ=(?:(?:DAILY|YEARLY)(?:;INTERVAL=[1-9][0-9]{0,2})?|WEEKLY(?:;INTERVAL=[1-9][0-9]{0,2})?(?:;BYDAY=(?:MO|TU|WE|TH|FR|SA|SU)(?:,(?:MO|TU|WE|TH|FR|SA|SU))*)?|MONTHLY(?:;INTERVAL=[1-9][0-9]{0,2})?(?:;BYMONTHDAY=(?:-1|[1-9]|[12][0-9]|3[01])(?:,(?:-1|[1-9]|[12][0-9]|3[01]))*|;BYDAY=-?[1-5](?:MO|TU|WE|TH|FR|SA|SU)(?:,-?[1-5](?:MO|TU|WE|TH|FR|SA|SU))*)?)$"
+    }
+  },
+  "properties": {
+    "schema": { "const": "1", "description": "Schema version; a later incompatible schema raises it." },
+    "summary": {
+      "type": "string",
+      "description": "One line, 1-200 characters after trimming spaces.",
+      "pattern": "^ *[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069 ](?:[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]{0,198}[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069 ])? *$"
+    },
+    "due": { "$ref": "#/$defs/date" },
+    "status": { "enum": ["needs-action", "completed", "cancelled"] },
+    "project": { "$ref": "#/$defs/slug", "description": "Only the pattern is checked, not that the project exists." },
+    "areas": { "type": "array", "items": { "$ref": "#/$defs/slug" } },
+    "source": { "allOf": [{ "$ref": "#/$defs/line" }, { "minLength": 1 }], "description": "A URL or a workspace-relative path the reminder came from." },
+    "created": { "$ref": "#/$defs/date" },
+    "completed": { "$ref": "#/$defs/date" },
+    "rrule": { "$ref": "#/$defs/rrule" },
+    "dtstart": { "$ref": "#/$defs/date", "description": "The series anchor." },
+    "repeat-from": { "enum": ["schedule", "completion"] },
+    "recurrence-id": { "$ref": "#/$defs/date", "description": "The original date of a snoozed occurrence." },
+    "last-done": { "$ref": "#/$defs/date" }
+  },
+  "patternProperties": {
+    "^x-[A-Za-z0-9_-]+$": { "$ref": "#/$defs/line" }
+  },
+  "additionalProperties": false,
+  "required": ["schema", "summary", "status", "created"],
+  "dependentRequired": {
+    "rrule": ["dtstart"],
+    "dtstart": ["rrule"],
+    "repeat-from": ["rrule"],
+    "recurrence-id": ["rrule"],
+    "last-done": ["rrule"]
+  },
+  "allOf": [
+    {
+      "anyOf": [
+        { "required": ["project"] },
+        { "required": ["areas"], "properties": { "areas": { "minItems": 1 } } }
+      ]
+    },
+    {
+      "if": { "required": ["status"], "properties": { "status": { "const": "needs-action" } } },
+      "then": { "required": ["due"] }
+    },
+    {
+      "if": { "required": ["status"], "properties": { "status": { "const": "completed" } } },
+      "then": { "required": ["completed"] },
+      "else": { "not": { "required": ["completed"] } }
+    },
+    {
+      "if": { "required": ["rrule"] },
+      "then": { "properties": { "status": { "not": { "const": "completed" } } } }
+    },
+    {
+      "if": { "required": ["repeat-from"], "properties": { "repeat-from": { "const": "completion" } } },
+      "then": { "properties": { "rrule": { "not": { "pattern": "BY" } } } }
+    }
+  ]
+}

@@ -1,0 +1,897 @@
+#!/usr/bin/env bash
+# Test suite for bin/cg-remind and git-hooks/lint.sh. Runs in throwaway git
+# repos; never touches the caller's workspace.
+#
+#   tests/run.sh
+#
+# The schema agreement check (L6) needs python3 with jsonschema; without it
+# that check is skipped and says so. CG_REMIND_TEST_STRICT=1 (set in CI)
+# turns every skip into a failure.
+
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+REMIND="$here/../bin/cg-remind"
+HOOK="$here/../git-hooks/lint.sh"
+SCHEMA="$here/../schema/reminder.schema.json"
+FIX="$here/fixtures"
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/cg-remind-test.XXXXXX") && [ -n "$T" ] || { echo "cannot create a temp directory" >&2; exit 1; }
+T=$(cd "$T" && pwd -P) && [ -n "$T" ] || { echo "cannot enter the temp directory" >&2; exit 1; }
+trap 'rm -rf "$T"' EXIT
+
+pass=0 fail=0
+ok()   { pass=$((pass + 1)); }
+# bad: also recorded in a file, so a failure inside $(...) (a subshell) still counts.
+bad()  { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*" >&2; printf 'x' >>"$T/failures"; }
+skip() { if [ -n "${CG_REMIND_TEST_STRICT:-}" ]; then bad "required check skipped: $*"; else printf 'SKIP: %s\n' "$*"; fi; }
+
+# expect NAME WANT_EXIT CMD... — run CMD, capture stdout+stderr in $out.
+expect() {
+  local name=$1 want=$2; shift 2
+  out=$("$@" 2>&1); local got=$?
+  if [ "$got" -eq "$want" ]; then ok; else bad "$name: exit $got, want $want; output: $out"; fi
+}
+contains() { case "$out" in *"$2"*) ok ;; *) bad "$1: output lacks '$2'; output: $out" ;; esac; }
+lacks()    { case "$out" in *"$2"*) bad "$1: output has '$2'; output: $out" ;; *) ok ;; esac; }
+file_has() { if grep -qxF -- "$3" "$2"; then ok; else bad "$1: $2 lacks line '$3'"; fi; }
+file_lacks() { if grep -q -- "$3" "$2"; then bad "$1: $2 has '$3'"; else ok; fi; }
+same()     { if [ "$2" = "$3" ]; then ok; else bad "$1: got '$2', want '$3'"; fi; }
+
+export CG_REMIND_TODAY=2026-12-02   # a Wednesday
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset CG_SESSION_WORKTREE CG_EXTENSION_WORKSPACE CG_WORKSPACE CG_REMIND_SESSION GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
+newrepo() {
+  rm -rf "$T/ws"; mkdir -p "$T/ws"; cd "$T/ws" || exit 1
+  git init -q -b main; git commit -q --allow-empty -m init
+}
+commit() { git add -A reminders 2>/dev/null; git commit -q -m "${1:-reminders}"; }
+# add_r ARGS...: cg remind add; the new id in $ID.
+add_r() {
+  out=$("$REMIND" add "$@" 2>&1); local rc=$?
+  ID=$(printf '%s\n' "$out" | sed -n 's/^added //p')
+  [ "$rc" -eq 0 ] && [ -n "$ID" ] || bad "add $*: exit $rc: $out"
+}
+field() { sed -n "/^---/,/^---/s/^$2: //p" "reminders/$1.md" | head -1; }
+due_of() { field "$1" due; }
+
+# ================================================================ S1, S2, W1 add
+newrepo
+add_r "Renew the domain" --due 2026-12-07 --project website
+case "$ID" in 2026-12-02-renew-the-domain-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ok ;; *) bad "S1 id should be created-slug-6hex: $ID" ;; esac
+[ -f "reminders/$ID.md" ] && ok || bad "S1: reminders/$ID.md not created"
+f="reminders/$ID.md"
+same "S2 first line" "$(head -1 "$f")" "---"
+file_has "S2 schema" "$f" 'schema: 1'
+file_has "S2 summary quoted" "$f" 'summary: "Renew the domain"'
+file_has "S2 status" "$f" 'status: needs-action'
+file_has "S2 due" "$f" 'due: 2026-12-07'
+file_has "S2 project" "$f" 'project: website'
+file_has "S2 created" "$f" 'created: 2026-12-02'
+file_has "S2 history heading" "$f" '## History'
+file_has "S2 history line" "$f" '- 2026-12-02: added, due 2026-12-07'
+RENEW=$ID
+
+add_r "Renew the domain" --due 2026-12-07 --project website
+[ "$ID" != "$RENEW" ] && ok || bad "S1: the same reminder twice must get two ids"
+rm -f "reminders/$ID.md"
+add_r "$(printf 'x%.0s' $(seq 60))" --due today --area garden
+same "S1 slug at most 40 chars" "$(printf '%s' "$ID" | sed 's/^2026-12-02-//; s/-[0-9a-f]*$//' | awk '{ print length }')" 40
+rm -f "reminders/$ID.md"
+add_r '!!!' --due today --area garden
+case "$ID" in 2026-12-02-reminder-*) ok ;; *) bad "S1 empty slug falls back to 'reminder': $ID" ;; esac
+rm -f "reminders/$ID.md"
+
+add_r "Quotes \"and\" back\\slash, café" --due tomorrow --area garden --area car --source "https://example.com/a?b=1"
+f="reminders/$ID.md"
+file_has "W1 escapes" "$f" 'summary: "Quotes \"and\" back\\slash, café"'
+file_has "W1 tomorrow" "$f" 'due: 2026-12-03'
+file_has "W1 areas" "$f" 'areas: [garden, car]'
+file_has "W1 source" "$f" 'source: "https://example.com/a?b=1"'
+rm -f "$f"
+add_r "Plus days" --due +5d --project p; same "W1 +Nd" "$(due_of "$ID")" 2026-12-07; rm -f "reminders/$ID.md"
+add_r "Plus weeks" --due +2w --project p; same "W1 +Nw" "$(due_of "$ID")" 2026-12-16; rm -f "reminders/$ID.md"
+add_r "Lines" "and	tabs" --due today --project p
+file_has "W1 one line" "reminders/$ID.md" 'summary: "Lines and tabs"'; rm -f "reminders/$ID.md"
+add_r --due today --project p -- "-starts with a dash"
+file_has "W1 -- summary" "reminders/$ID.md" 'summary: "-starts with a dash"'; rm -f "reminders/$ID.md"
+
+expect "W1 needs summary" 2 "$REMIND" add --due today --project p
+expect "W1 needs due" 2 "$REMIND" add thing --project p
+expect "W1 needs project or area" 2 "$REMIND" add thing --due today
+expect "W1 bad project slug" 2 "$REMIND" add thing --due today --project "Garden Shed"
+contains "W1 slug error names field" "project: 'Garden Shed' is not a slug"
+expect "W1 bad area slug" 2 "$REMIND" add thing --due today --area Garden
+expect "W1 bad date" 2 "$REMIND" add thing --due 07.12.2026 --project p
+expect "W1 unreal date" 2 "$REMIND" add thing --due 2026-02-30 --project p
+expect "W1 newline date" 2 "$REMIND" add thing --due "2026-12-07
+x: 1" --project p
+expect "W1 unknown option" 2 "$REMIND" add thing --due today --project p --colour red
+expect "W1 repeat-from without rule" 2 "$REMIND" add thing --due today --project p --repeat-from completion
+expect "W1 --on without --every" 2 "$REMIND" add thing --due today --project p --on MO
+expect "W1 every and rrule" 2 "$REMIND" add thing --due today --project p --every day --rrule FREQ=DAILY
+expect "W1 unsupported rule part" 2 "$REMIND" add thing --due today --project p --rrule "FREQ=DAILY;COUNT=3"
+contains "W1 names the part" "COUNT is not supported"
+expect "W1 outside subset" 2 "$REMIND" add thing --due today --project p --rrule "FREQ=DAILY;BYDAY=MO"
+expect "W1 bad --every" 2 "$REMIND" add thing --due today --project p --every fortnight
+expect "W1 interval 0" 2 "$REMIND" add thing --due today --project p --every day --interval 0
+[ "$(ls reminders | wc -l | tr -d ' ')" -eq 1 ] && ok || bad "W1: a refused add must write nothing; got $(ls reminders)"
+expect "W1 summary too long" 1 "$REMIND" add "$(printf 'y%.0s' $(seq 201))" --due today --project p
+contains "W1 refused names the rule" "summary: must be 1-200 characters"
+[ "$(ls -A reminders | wc -l | tr -d ' ')" -eq 1 ] && ok || bad "W1: a refused write leaves no file (temp included); got $(ls -A reminders)"
+
+add_r "Every other week" --due 2026-12-04 --project p --every week --interval 2 --on fr,mo
+file_has "W1 --every week" "reminders/$ID.md" 'rrule: FREQ=WEEKLY;INTERVAL=2;BYDAY=FR,MO'
+file_has "W1 dtstart defaults to due" "reminders/$ID.md" 'dtstart: 2026-12-04'; rm -f "reminders/$ID.md"
+add_r "Monthly" --due 2026-12-31 --project p --every month --day 15,-1 --dtstart 2026-12-15 --repeat-from schedule
+file_has "W1 --every month --day" "reminders/$ID.md" 'rrule: FREQ=MONTHLY;BYMONTHDAY=15,-1'
+file_has "W1 --dtstart" "reminders/$ID.md" 'dtstart: 2026-12-15'
+file_has "W1 --repeat-from" "reminders/$ID.md" 'repeat-from: schedule'; rm -f "reminders/$ID.md"
+add_r "Rule any order" --due today --project p --rrule "byday=-1fr;freq=monthly;interval=1"
+file_has "W1 --rrule canonical" "reminders/$ID.md" 'rrule: FREQ=MONTHLY;BYDAY=-1FR'; rm -f "reminders/$ID.md"
+
+# ================================================================ W2 done, S6
+add_r "One-off" --due 2026-12-05 --project p
+expect "W2 done one-off" 0 "$REMIND" done "$ID"
+f="reminders/$ID.md"
+file_has "W2 completed status" "$f" 'status: completed'
+file_has "W2 completed date" "$f" 'completed: 2026-12-02'
+file_has "W2 history" "$f" '- 2026-12-02: done'
+expect "W2 done twice refused" 1 "$REMIND" done "$ID"
+contains "W2 already completed" "already completed (on 2026-12-02)"
+add_r "Done on a date" --due 2026-12-01 --project p
+expect "W2 done --date" 0 "$REMIND" done "$ID" --date 2026-11-30
+file_has "W2 --date" "reminders/$ID.md" 'completed: 2026-11-30'
+file_has "W2 --date history" "reminders/$ID.md" '- 2026-12-02: done (on 2026-11-30)'
+add_r "Recurring" --due 2026-12-02 --project p --every day
+expect "W2/S6 recurring done" 0 "$REMIND" done "$ID"
+file_has "S6 stays needs-action" "reminders/$ID.md" 'status: needs-action'
+file_has "S6 due moved" "reminders/$ID.md" 'due: 2026-12-03'
+file_has "W2 last-done" "reminders/$ID.md" 'last-done: 2026-12-02'
+file_lacks "S6 no completed field" "reminders/$ID.md" '^completed:'
+
+# ================================================================ R1, R2 recurrence
+# rec RULE DUE DONE_ON [EXTRA ADD ARGS]: add a recurring reminder due DUE, done
+# on DONE_ON; prints the new due.
+rec() {
+  local rule=$1 due=$2 on=$3; shift 3
+  add_r "rec" --due "$due" --project p --rrule "$rule" "$@"
+  "$REMIND" done "$ID" --date "$on" >/dev/null 2>&1 || bad "done $rule $due on $on failed"
+  due_of "$ID"; rm -f "reminders/$ID.md"
+}
+same "R2 daily on time"            "$(rec FREQ=DAILY 2026-12-02 2026-12-02)" 2026-12-03
+same "R2 daily late"               "$(rec FREQ=DAILY 2026-12-01 2026-12-05)" 2026-12-06
+same "R2 daily early"              "$(rec FREQ=DAILY 2026-12-10 2026-12-05 --dtstart 2026-12-01)" 2026-12-11
+same "R2 daily interval 3"         "$(rec 'FREQ=DAILY;INTERVAL=3' 2026-12-01 2026-12-01)" 2026-12-04
+same "R2 daily interval 3, late"   "$(rec 'FREQ=DAILY;INTERVAL=3' 2026-12-01 2026-12-05)" 2026-12-07
+same "R2 weekly default day"       "$(rec FREQ=WEEKLY 2026-12-02 2026-12-02)" 2026-12-09
+same "R2 weekly BYDAY list"        "$(rec 'FREQ=WEEKLY;BYDAY=MO,TH' 2026-12-07 2026-12-07)" 2026-12-10
+same "R2 weekly BYDAY wraps"       "$(rec 'FREQ=WEEKLY;BYDAY=MO,TH' 2026-12-10 2026-12-10 --dtstart 2026-12-07)" 2026-12-14
+same "R2 weekly interval 2"        "$(rec 'FREQ=WEEKLY;INTERVAL=2;BYDAY=FR' 2026-12-04 2026-12-04)" 2026-12-18
+same "R2 weekly interval 2 MO,FR"  "$(rec 'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR' 2026-12-04 2026-12-04 --dtstart 2026-11-30)" 2026-12-14
+same "R2 monthly default day"      "$(rec FREQ=MONTHLY 2026-12-15 2026-12-15)" 2027-01-15
+same "R2 monthly 31 skips short"   "$(rec 'FREQ=MONTHLY;BYMONTHDAY=31' 2027-01-31 2027-01-31)" 2027-03-31
+same "R2 monthly 31 skips April"   "$(rec 'FREQ=MONTHLY;BYMONTHDAY=31' 2027-03-31 2027-03-31 --dtstart 2027-01-31)" 2027-05-31
+same "R2 monthly dtstart 31"       "$(rec FREQ=MONTHLY 2027-01-31 2027-01-31)" 2027-03-31
+same "R2 monthly -1 February"      "$(rec 'FREQ=MONTHLY;BYMONTHDAY=-1' 2027-01-31 2027-01-31)" 2027-02-28
+same "R2 monthly -1 leap"          "$(rec 'FREQ=MONTHLY;BYMONTHDAY=-1' 2028-01-31 2028-01-31)" 2028-02-29
+same "R2 monthly -1 then 31-day"   "$(rec 'FREQ=MONTHLY;BYMONTHDAY=-1' 2027-02-28 2027-02-28 --dtstart 2027-01-31)" 2027-03-31
+same "R2 monthly 15,-1"            "$(rec 'FREQ=MONTHLY;BYMONTHDAY=15,-1' 2026-12-15 2026-12-15)" 2026-12-31
+same "R2 monthly interval 2"       "$(rec 'FREQ=MONTHLY;INTERVAL=2' 2026-12-10 2026-12-10)" 2027-02-10
+same "R2 ordinal last Friday"      "$(rec 'FREQ=MONTHLY;BYDAY=-1FR' 2026-12-25 2026-12-25)" 2027-01-29
+same "R2 ordinal first Monday"     "$(rec 'FREQ=MONTHLY;BYDAY=1MO' 2026-12-07 2026-12-07)" 2027-01-04
+same "R2 ordinal fifth skips"      "$(rec 'FREQ=MONTHLY;BYDAY=5TU' 2026-12-29 2026-12-29)" 2027-03-30
+same "R2 yearly"                   "$(rec FREQ=YEARLY 2026-12-24 2026-12-24)" 2027-12-24
+same "R2 yearly from 29 February"  "$(rec FREQ=YEARLY 2024-02-29 2024-02-29)" 2028-02-29
+same "R2 yearly 29 Feb, century"   "$(rec FREQ=YEARLY 2096-02-29 2096-02-29)" 2104-02-29
+same "R2 yearly interval 400"      "$(rec 'FREQ=YEARLY;INTERVAL=400' 2026-03-01 2026-03-01)" 2426-03-01
+same "R2 monthly 31, many skips"   "$(rec 'FREQ=MONTHLY;INTERVAL=989' 2027-01-31 2027-01-31)" 2521-07-31
+same "R2 monthly interval 999"     "$(rec 'FREQ=MONTHLY;INTERVAL=999' 2026-03-31 2026-03-31)" 2275-12-31
+same "R2 yearly interval 2"        "$(rec 'FREQ=YEARLY;INTERVAL=2' 2026-06-01 2026-06-01)" 2028-06-01
+same "R2 done early (weekly)"      "$(rec 'FREQ=WEEKLY;BYDAY=MO' 2026-12-14 2026-12-03 --dtstart 2026-12-07)" 2026-12-21
+same "R2 done late skips missed"   "$(rec 'FREQ=WEEKLY;BYDAY=MO' 2026-12-07 2026-12-22)" 2026-12-28
+same "R2 completion daily"         "$(rec 'FREQ=DAILY;INTERVAL=10' 2026-12-01 2026-12-05 --repeat-from completion)" 2026-12-15
+same "R2 completion month end"     "$(rec FREQ=MONTHLY 2027-01-31 2027-01-31 --repeat-from completion)" 2027-02-28
+same "R2 completion month, early"  "$(rec 'FREQ=MONTHLY;INTERVAL=3' 2027-03-01 2027-01-15 --repeat-from completion --dtstart 2026-12-01)" 2027-04-15
+same "R2 completion yearly 29 Feb" "$(rec FREQ=YEARLY 2028-02-29 2028-02-29 --repeat-from completion)" 2029-02-28
+expect "R2 completion takes no BY part" 1 "$REMIND" add x --due today --project p --rrule 'FREQ=WEEKLY;BYDAY=MO' --repeat-from completion
+contains "R2 completion refusal" "completion takes a rule without a BY part"
+
+# R1 after a snooze past the next occurrence: missed occurrences are skipped.
+add_r "Snoozed weekly" --due 2026-12-07 --project p --every week
+"$REMIND" snooze "$ID" --to 2026-12-16 >/dev/null || bad "snooze weekly"
+file_has "W3 recurrence-id set" "reminders/$ID.md" 'recurrence-id: 2026-12-07'
+"$REMIND" snooze "$ID" --to 2026-12-17 >/dev/null || bad "snooze weekly again"
+file_has "W3 recurrence-id kept" "reminders/$ID.md" 'recurrence-id: 2026-12-07'
+file_has "W3 due moved" "reminders/$ID.md" 'due: 2026-12-17'
+expect "R1 done after snooze" 0 "$REMIND" done "$ID" --date 2026-12-16
+file_has "R1 skips missed occurrence" "reminders/$ID.md" 'due: 2026-12-21'
+file_lacks "R1 clears recurrence-id" "reminders/$ID.md" '^recurrence-id:'
+file_has "R1 keeps dtstart" "reminders/$ID.md" 'dtstart: 2026-12-07'
+add_r "Finish early after snooze" --due 2026-12-07 --project p --every week
+"$REMIND" snooze "$ID" --to 2026-12-09 >/dev/null
+expect "R1 done before snoozed date" 0 "$REMIND" done "$ID" --date 2026-12-03
+file_has "R1 never repeats the occurrence" "reminders/$ID.md" 'due: 2026-12-14'
+add_r "No more" --due 2027-02-10 --project p --rrule 'FREQ=MONTHLY;INTERVAL=12;BYMONTHDAY=31'
+expect "R1 no further occurrence" 1 "$REMIND" done "$ID"
+contains "R1 names the fix" "has no occurrence after"
+rm -f "reminders/$ID.md"
+
+# ================================================================ W3 snooze, W4 cancel, W5 edit
+add_r "Snooze me" --due 2026-12-01 --project p
+expect "W3 snooze days" 0 "$REMIND" snooze "$ID" --days 3
+file_has "W3 days from today" "reminders/$ID.md" 'due: 2026-12-05'
+file_has "W3 history" "reminders/$ID.md" '- 2026-12-02: snoozed from 2026-12-01 to 2026-12-05'
+file_lacks "W3 one-off has no recurrence-id" "reminders/$ID.md" 'recurrence-id'
+expect "W3 to today refused" 2 "$REMIND" snooze "$ID" --to today
+expect "W3 to the past refused" 2 "$REMIND" snooze "$ID" --to 2026-11-01
+expect "W3 needs --to or --days" 2 "$REMIND" snooze "$ID"
+expect "W3 not both" 2 "$REMIND" snooze "$ID" --to tomorrow --days 2
+expect "W3 days 0" 2 "$REMIND" snooze "$ID" --days 0
+expect "W3 to +1w" 0 "$REMIND" snooze "$ID" --to +1w
+file_has "W3 to +1w" "reminders/$ID.md" 'due: 2026-12-09'
+
+add_r "Cancel me" --due 2026-12-08 --project p
+expect "W4 cancel" 0 "$REMIND" cancel "$ID" --reason "not needed
+any more"
+file_has "W4 status" "reminders/$ID.md" 'status: cancelled'
+file_has "W4 reason in history" "reminders/$ID.md" '- 2026-12-02: cancelled: not needed any more'
+expect "W4 cancel twice" 0 "$REMIND" cancel "$ID"
+contains "W4 already cancelled" "already cancelled"
+expect "W3 snooze cancelled refused" 1 "$REMIND" snooze "$ID" --days 2
+expect "W2 done cancelled refused" 1 "$REMIND" done "$ID"
+add_r "Cancel series" --due 2026-12-08 --project p --every week
+expect "W4 cancel series" 0 "$REMIND" cancel "$ID"
+file_has "W4 series history" "reminders/$ID.md" '- 2026-12-02: cancelled (the whole series)'
+file_has "W4 series keeps rule" "reminders/$ID.md" 'rrule: FREQ=WEEKLY'
+
+add_r "Edit me" --due 2026-12-08 --project p
+EDIT=$ID
+expect "W5 edit summary/due/areas/source" 0 "$REMIND" edit "$ID" --summary "Edited" --due 2026-12-20 --area a1 --area a2 --source docs/x.md
+f="reminders/$ID.md"
+file_has "W5 summary" "$f" 'summary: "Edited"'
+file_has "W5 due" "$f" 'due: 2026-12-20'
+file_has "W5 areas" "$f" 'areas: [a1, a2]'
+file_has "W5 source" "$f" 'source: "docs/x.md"'
+file_has "W5 keeps status" "$f" 'status: needs-action'
+file_has "W5 keeps created" "$f" 'created: 2026-12-02'
+file_has "W5 history" "$f" '- 2026-12-02: edited: summary, due 2026-12-20, areas, source'
+expect "W5 add a rule" 0 "$REMIND" edit "$ID" --every month --repeat-from completion
+file_has "W5 rule" "$f" 'rrule: FREQ=MONTHLY'
+file_has "W5 dtstart from due" "$f" 'dtstart: 2026-12-20'
+file_has "W5 repeat-from" "$f" 'repeat-from: completion'
+expect "W5 no-rrule" 0 "$REMIND" edit "$ID" --no-rrule
+file_lacks "W5 no-rrule drops rule" "$f" '^rrule:'
+file_lacks "W5 no-rrule drops dtstart" "$f" '^dtstart:'
+file_lacks "W5 no-rrule drops repeat-from" "$f" '^repeat-from:'
+expect "W5 clear project, areas left" 0 "$REMIND" edit "$ID" --project ""
+expect "W5 clearing every owner refused" 1 "$REMIND" edit "$ID" --area ""
+contains "W5 refusal names rule" "needs a project or at least one area"
+expect "W5 nothing to change" 2 "$REMIND" edit "$ID"
+expect "W5 status is not editable" 2 "$REMIND" edit "$ID" --status completed
+expect "W5 dtstart without rule" 2 "$REMIND" edit "$ID" --dtstart 2026-12-01
+awk '/^created:/ { print; print "x-tool: \"kept\""; next } { print }' "$f" >"$T/x" && cp "$T/x" "$f"
+"$REMIND" edit "$ID" --summary "Edited again" >/dev/null || bad "W5 edit with x- field"
+file_has "W5 x- field preserved" "$f" 'x-tool: "kept"'
+
+# ================================================================ W8 ids
+expect "W8 unknown id" 1 "$REMIND" done 2026-12-02-nope
+contains "W8 no match" "no reminder matches"
+expect "W8 prefix" 0 "$REMIND" snooze "${EDIT%-*}" --days 1
+expect "W8 ambiguous prefix" 1 "$REMIND" done 2026-12-02-
+contains "W8 ambiguous" "matches"
+expect "W8 path-like id refused" 1 "$REMIND" done ../x
+expect "W8 dot id refused" 1 "$REMIND" done .hidden
+printf -- '---\nschema: 1\nsummary: "Broken"\nstatus: open\nproject: p\ncreated: 2026-12-02\n---\n' >reminders/2026-12-02-broken-abcdef.md
+cp reminders/2026-12-02-broken-abcdef.md "$T/broken.copy"
+expect "W8 invalid reminder refused" 1 "$REMIND" done 2026-12-02-broken-abcdef
+contains "W8 names the error" "status: must be needs-action, completed or cancelled"
+cmp -s reminders/2026-12-02-broken-abcdef.md "$T/broken.copy" && ok || bad "W8: an invalid reminder must not be written"
+
+# ================================================================ R4 list, L3, S5
+expect "R4 list" 0 "$REMIND" list
+contains "S5/L3 invalid skipped" "1 invalid reminder skipped; run cg remind lint"
+lacks "S5 invalid not listed" "Broken"
+lacks "R4 default hides completed" "One-off"
+lacks "R4 default hides cancelled" "Cancel me"
+lacks "R4 completed overdue not shown" "Done on a date"
+expect "R4 status all" 0 "$REMIND" list --status all
+contains "R4 all completed" "One-off"
+contains "R4 all cancelled" "Cancel me"
+expect "R4 status completed" 0 "$REMIND" list --status completed
+lacks "R4 completed only" "Renew the domain"
+expect "R4 project filter" 0 "$REMIND" list --project website
+contains "R4 project match" "Renew the domain"
+lacks "R4 project excludes" "Recurring"
+expect "R4 area filter" 0 "$REMIND" list --area a1
+contains "R4 area match" "Edited again"
+lacks "R4 area excludes" "Renew the domain"
+expect "R4 recurring" 0 "$REMIND" list --recurring
+lacks "R4 recurring excludes one-off" "Renew the domain"
+expect "R4 one-off" 0 "$REMIND" list --one-off
+lacks "R4 one-off excludes recurring" "Snoozed weekly"
+expect "R4 due-before" 0 "$REMIND" list --due-before 2026-12-07
+lacks "R4 due-before is strict" "Renew the domain"
+expect "R4 due-after" 0 "$REMIND" list --due-after 2026-12-06
+contains "R4 due-after" "Renew the domain"
+lacks "R4 due-after excludes" "Recurring"
+expect "R4 due-before relative" 0 "$REMIND" list --due-before tomorrow
+lacks "R4 relative date" "Renew the domain"
+expect "R4 recurring and one-off" 2 "$REMIND" list --recurring --one-off
+expect "R4 bad --by" 2 "$REMIND" list --by colour
+expect "R4 bad status" 2 "$REMIND" list --status open
+# a small fresh repo for exact ordering, overdue and grouping
+newrepo
+add_r "C later" --due 2026-12-20 --project beta
+add_r "A overdue" --due 2026-11-28 --project alpha --area garden
+add_r "B today" --due 2026-12-02 --area garden --area car
+add_r "D week" --due 2026-12-07 --project alpha
+expect "R4 sorted by due" 0 "$REMIND" list
+same "R4 order" "$(printf '%s\n' "$out" | awk '{ print $1 }' | tr '\n' ' ')" "2026-11-28 2026-12-02 2026-12-07 2026-12-20 "
+contains "R4 overdue days" "overdue 4d"
+contains "R4 due today" "due today"
+expect "R4 overdue" 0 "$REMIND" list --overdue
+same "R4 overdue only" "$(printf '%s\n' "$out" | grep -c .)" 1
+expect "R4 by project" 0 "$REMIND" list --by project
+same "R4 project groups" "$(printf '%s\n' "$out" | grep -v '^ ' | grep . | tr '\n' '|')" "alpha|beta|(no project)|"
+expect "R4 by area" 0 "$REMIND" list --by area
+same "R4 area groups" "$(printf '%s\n' "$out" | grep -v '^ ' | grep . | tr '\n' '|')" "car|garden|(no area)|"
+contains "R4 a reminder in each of its areas" "B today"
+same "R4 B under both areas" "$(printf '%s\n' "$out" | grep -c 'B today')" 2
+expect "R4 by week" 0 "$REMIND" list --by week
+same "R4 week groups" "$(printf '%s\n' "$out" | grep -v '^ ' | grep . | tr '\n' '|')" "week of 2026-11-23 (2026-W48)|week of 2026-11-30 (2026-W49)|week of 2026-12-07 (2026-W50)|week of 2026-12-14 (2026-W51)|"
+expect "R4 json" 0 "$REMIND" list --json
+contains "R4 json id" '"id":"'
+contains "R4 json path" '"path":"reminders/'
+contains "R4 json overdue" '"overdue_days":4'
+contains "R4 json areas array" '"areas":["garden","car"]'
+if command -v python3 >/dev/null 2>&1; then
+  n=$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d), d[0]["summary"], d[0]["overdue_days"])' 2>&1)
+  same "R4 json parses" "$n" "4 A overdue 4"
+else
+  skip "R4 json parse check (no python3)"
+fi
+expect "R4 empty json" 0 "$REMIND" list --status cancelled --json
+same "R4 empty json is []" "$out" "[]"
+expect "R4 nothing" 0 "$REMIND" list --status cancelled
+same "R4 no reminders" "$out" "No reminders."
+
+# ================================================================ R6 show
+add_r "Show weekly" --due 2026-12-07 --project p --every week --on MO
+expect "R6 show" 0 "$REMIND" show "$ID"
+contains "R6 path" "reminders/$ID.md"
+contains "R6 content" 'summary: "Show weekly"'
+contains "R6 next three" "Next occurrences: 2026-12-14, 2026-12-21, 2026-12-28"
+add_r "Show completion" --due 2026-12-07 --project p --every month --repeat-from completion
+expect "R6 show completion" 0 "$REMIND" show "$ID"
+contains "R6 next if done today" "Next due if done today: 2027-01-02"
+printf '\nnote \033]0;title\007 here\n' >>"reminders/$ID.md"
+expect "R6 show strips control bytes" 0 "$REMIND" show "$ID"
+case "$out" in *"$(printf '\033')"*|*"$(printf '\007')"*) bad "R6: show printed control bytes" ;; *) ok ;; esac
+contains "R6 control bytes as ?" "note ?]0;title? here"
+printf -- '---\nschema: 1\n---\n' >reminders/2026-12-02-bad-show-abcdef.md
+expect "R6/L3 show reports other invalid files" 0 "$REMIND" show "$ID"
+contains "R6/L3 line" "invalid reminder skipped; run cg remind lint"
+expect "R6 show invalid" 1 "$REMIND" show 2026-12-02-bad-show-abcdef
+contains "R6 invalid errors" "summary: required"
+lacks "R6 show invalid not counted as skipped" "invalid reminder skipped"
+
+# ================================================================ L1, L4 lint
+newrepo
+expect "L1 lint, no reminders" 0 "$REMIND" lint
+contains "L1 counts" "0 reminder file(s), no errors"
+add_r "Fine" --due 2026-12-07 --project p
+expect "L1 lint clean" 0 "$REMIND" lint
+printf -- '---\nschema: 1\nsummary: "Wrong name"\nstatus: needs-action\ndue: 2026-12-07\nproject: p\ncreated: 2026-12-02\n---\n' >reminders/wrong-name.md
+printf -- '---\nschema: 1\nsummary: "Date mismatch"\nstatus: needs-action\ndue: 2026-12-07\nproject: p\ncreated: 2026-12-02\n---\n' >reminders/2026-12-01-date-mismatch-abcdef.md
+expect "L1 file name errors" 1 "$REMIND" lint
+contains "L1 bad name" "reminders/wrong-name.md: (file name): must be <created date>-<slug>-<6 hex digits>.md"
+contains "L1 id date" "the id must start with the created date (2026-12-02)"
+contains "L1 summary line" "2 error(s) in 2 of 3 reminder file(s)"
+rm -f reminders/wrong-name.md reminders/2026-12-01-date-mismatch-abcdef.md
+: >reminders/2026-12-02-empty-abcdef.md
+expect "L1 empty file" 1 "$REMIND" lint
+contains "L1 empty" "the file is empty"
+rm -f reminders/2026-12-02-empty-abcdef.md
+printf -- '---\n' >"reminders/2026-12-02-esc$(printf '\033')x-abcdef.md"
+expect "L1 odd file name" 1 "$REMIND" lint
+case "$out" in *"$(printf '\033')"*) bad "L1: lint printed a control byte from a file name" ;; *) ok ;; esac
+rm -f reminders/2026-12-02-esc*
+printf 'not a reminder\n' >reminders/README.txt
+expect "L1 ignores non-.md files" 0 "$REMIND" lint
+rm -f reminders/README.txt
+mkdir -p projects/alpha projects/beta
+cat >projects/alpha/todo.md <<'EOF'
+# Todo
+- [ ] Delete the copy on or after 2026-12-10
+- [ ] Review by 2026-12-15 the numbers
+- [ ] Ping again ≥ 2026-12-20
+- [x] Done after 2026-11-01
+- [ ] Not before 2027-01-05: renew
+- [ ] Plain line without a date
+- [ ] Thereafter 2026-12-01 is not a phrase
+EOF
+printf -- '- [ ] around 2026-12-24 check\n' >projects/beta/todo.md
+expect "L4 warnings keep exit 0" 0 "$REMIND" lint
+contains "L4 on or after" "projects/alpha/todo.md:2: warning: open todo line"
+contains "L4 review by" "projects/alpha/todo.md:3:"
+contains "L4 ≥" "projects/alpha/todo.md:4:"
+lacks "L4 ticked lines" "projects/alpha/todo.md:5:"
+contains "L4 not before" "projects/alpha/todo.md:6:"
+lacks "L4 no date" "projects/alpha/todo.md:7:"
+lacks "L4 word boundary" "projects/alpha/todo.md:8:"
+contains "L4 around" "projects/beta/todo.md:1:"
+contains "L4 count" "5 warning(s)"
+expect "L4 strict" 1 "$REMIND" lint --strict
+same "L4 never edits" "$(grep -c '' projects/alpha/todo.md)" 8
+mkdir "projects/a$(printf '\033')b"
+printf -- '- [ ] review by 2026-12-15\n' >"projects/a$(printf '\033')b/todo.md"
+expect "L4 odd project folder" 0 "$REMIND" lint
+case "$out" in *"$(printf '\033')"*) bad "L4: lint printed a control byte from a folder name" ;; *) ok ;; esac
+contains "L4 folder name as ?" "projects/a?b/todo.md:1:"
+rm -rf projects
+
+# symbolic links are never read
+ln -s /etc/hosts reminders/2026-12-02-link-abcdef.md
+expect "L1 symlink is an error" 1 "$REMIND" lint
+contains "L1 symlink" "not a regular file"
+expect "S5 symlink skipped by list" 0 "$REMIND" list
+lacks "S5 symlink content not shown" "localhost"
+expect "W8 symlink not written" 1 "$REMIND" done 2026-12-02-link-abcdef
+[ -L reminders/2026-12-02-link-abcdef.md ] && ok || bad "a symlinked reminder must be left alone"
+rm -f reminders/2026-12-02-link-abcdef.md
+commit
+newrepo
+mkdir -p "$T/elsewhere"; ln -s "$T/elsewhere" reminders
+expect "reminders/ symlink refused" 1 "$REMIND" add x --due today --project p
+contains "reminders/ symlink message" "not a directory"
+[ -z "$(ls -A "$T/elsewhere")" ] && ok || bad "nothing may be written through a reminders/ symlink"
+rm -f reminders
+
+# ================================================================ L2 lint --staged and the pre-commit hook
+newrepo
+add_r "Staged" --due 2026-12-07 --project p
+STAGED=$ID
+git add reminders
+expect "L2 valid staged" 0 "$REMIND" lint --staged
+same "L2 silent when clean" "$out" ""
+sed 's/^status: .*/status: open/' "reminders/$STAGED.md" >"$T/s" && cp "$T/s" "reminders/$STAGED.md"
+expect "L2 reads the index, not the work tree" 0 "$REMIND" lint --staged
+git add reminders
+expect "L2 invalid staged" 1 "$REMIND" lint --staged
+contains "L2 error" "status: must be needs-action, completed or cancelled"
+contains "L2 marker" "1 invalid reminder file(s) staged"
+"$REMIND" lint >/dev/null 2>&1 && bad "L1 should fail too" || ok
+git checkout -q -- reminders 2>/dev/null; git rm -q --cached -r reminders >/dev/null 2>&1
+add_r "Fixed" --due 2026-12-07 --project p
+rm -f "reminders/$STAGED.md"; git add -A reminders
+: >reminders/2026-12-02-empty-staged-abcdef.md; git add reminders
+expect "L2 empty staged file" 1 "$REMIND" lint --staged
+contains "L2 empty" "the file is empty"
+git rm -q --cached reminders/2026-12-02-empty-staged-abcdef.md; rm -f reminders/2026-12-02-empty-staged-abcdef.md
+expect "L2 deleted files are fine" 0 "$REMIND" lint --staged
+git commit -q -m ok
+expect "L2 nothing staged" 0 "$REMIND" lint --staged
+same "L2 type-change setup: committed" "$(git ls-files -- "reminders/$ID.md")" "reminders/$ID.md"
+ln -s /etc/hosts "reminders/$ID.md.tmp" && rm -f "reminders/$ID.md" && mv "reminders/$ID.md.tmp" "reminders/$ID.md" && git add -A reminders
+expect "L2 a reminder changed into a symlink" 1 "$REMIND" lint --staged
+contains "L2 type change" "not a regular file"
+rm -f "reminders/$ID.md"; git reset -q -- reminders; git checkout -q -- reminders
+same "L2 type-change cleanup" "$(git status --porcelain)" ""
+# Two ids that differ only in case can't share a case-insensitive work tree, but
+# git's index (and a case-sensitive disk) can hold both: L1's duplicate-id rule.
+B=$(git hash-object -w "reminders/$ID.md")
+git update-index --add --cacheinfo "100644,$B,reminders/2026-12-02-dup-abcdef.md"
+git update-index --add --cacheinfo "100644,$B,reminders/2026-12-02-dup-ABCDEF.md"
+expect "L1/L2 duplicate id" 1 "$REMIND" lint --staged
+contains "L1 duplicate id" "(file name): duplicate id (also reminders/2026-12-02-dup-"
+git rm -q --cached reminders/2026-12-02-dup-abcdef.md reminders/2026-12-02-dup-ABCDEF.md
+same "L1 duplicate-id cleanup" "$(git status --porcelain)" ""
+
+# the hook, through a fake cg that runs this cg-remind
+mkdir -p "$T/fakebin" "$T/nocg"
+cat >"$T/fakebin/cg" <<EOF
+#!/usr/bin/env bash
+[ "\${1-}" = --no-auto-update ] && shift
+[ "\${1-}" = remind ] && shift || { echo "Error: unknown command" >&2; exit 1; }
+[ -n "\${FAKE_CG_FAIL-}" ] && { echo 'Error: unknown command "remind" for "cg"' >&2; exit 1; }
+exec "$REMIND" "\$@"
+EOF
+chmod +x "$T/fakebin/cg"
+for t in git sed awk grep cat sort tr od cut mkdir rm mv cp ls date env bash sh printf; do
+  p=$(command -v "$t" 2>/dev/null) && [ -x "$p" ] && ln -sf "$p" "$T/nocg/$t"
+done
+cp "$HOOK" .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit
+add_r "Hooked" --due 2026-12-07 --project p
+HOOKED=$ID
+sed 's/^due: .*/due: 2026-13-01/' "reminders/$HOOKED.md" >"$T/h" && cp "$T/h" "reminders/$HOOKED.md"
+git add reminders
+expect "hook refuses an invalid reminder" 1 env PATH="$T/fakebin:$PATH" git commit -q -m bad
+contains "hook says why" "due: must be a real date"
+contains "hook says how to fix" "commit refused"
+expect "hook: cg missing, commit goes ahead" 0 env PATH="$T/nocg" git commit -q -m nocg
+contains "hook: cg missing, says so" "cg not found, so staged reminders were not checked"
+git reset -q --soft HEAD~1
+expect "hook: cg can't dispatch, commit goes ahead" 0 env PATH="$T/fakebin:$PATH" FAKE_CG_FAIL=1 git commit -q -m dispatch
+contains "hook warns" "could not run"
+git reset -q --soft HEAD~1
+"$REMIND" edit "$HOOKED" --due 2026-12-08 >/dev/null 2>&1 || {
+  # the file is invalid, so edit refuses (W8); repair it by hand
+  sed 's/^due: .*/due: 2026-12-08/' "reminders/$HOOKED.md" >"$T/h" && cp "$T/h" "reminders/$HOOKED.md"; }
+git add reminders
+expect "hook allows a valid reminder" 0 env PATH="$T/fakebin:$PATH" git commit -q -m good
+printf 'other\n' >other.txt; git add other.txt
+expect "hook: no reminders staged" 0 env PATH="$T/fakebin:$PATH" git commit -q -m other
+# a worktree commit runs the same hook (the hooks dir is shared)
+git worktree add -q -b wt "$T/wt-hook"
+( cd "$T/wt-hook" && printf -- '---\nschema: 1\n---\n' >reminders/2026-12-02-wt-bad-abcdef.md && git add reminders &&
+  PATH="$T/fakebin:$PATH" git commit -q -m wtbad >/dev/null 2>&1 ) && bad "hook in a worktree should refuse" || ok
+git worktree remove --force "$T/wt-hook"; git branch -q -D wt
+
+# ================================================================ S3, R3, W6, W7: worktrees and the landed state
+newrepo
+add_r "A shared" --due 2026-12-05 --project p; A=$ID
+add_r "B shared" --due 2026-12-06 --project p; B=$ID
+add_r "W shared" --due 2026-12-07 --project p; W=$ID
+commit "base"
+git worktree add -q -b s1 "$T/w1"; git worktree add -q -b s2 "$T/w2"; git worktree add -q -b s3 "$T/w3"
+( cd "$T/w1" && "$REMIND" add "C from s1" --due 2026-12-08 --project p >/dev/null && "$REMIND" done "$A" >/dev/null &&
+  "$REMIND" done "$W" >/dev/null && git add -A reminders && git commit -q -m s1 ) || bad "S3: s1 work failed"
+( cd "$T/w2" && "$REMIND" add "D from s2" --due 2026-12-09 --project p >/dev/null && "$REMIND" snooze "$B" --days 4 >/dev/null &&
+  git add -A reminders && git commit -q -m s2 ) || bad "S3: s2 work failed"
+# R3: in s1, A ticked in this session (committed) is not due; B is.
+out=$(cd "$T/w1" && "$REMIND" list 2>&1)
+lacks "R3 ticked in this session" "A shared"
+contains "R3 own new reminder" "C from s1"
+# an uncommitted change counts too
+( cd "$T/w3" && "$REMIND" done "$B" >/dev/null ) || bad "R3: s3 done"
+out=$(cd "$T/w3" && "$REMIND" list 2>&1)
+lacks "R3 uncommitted tick" "B shared"
+( cd "$T/w3" && git checkout -q -- reminders )
+git merge -q --no-edit s1 >/dev/null 2>&1 && ok || bad "S3: landing s1 failed"
+git merge -q --no-edit s2 >/dev/null 2>&1 && ok || bad "S3: landing s2 conflicted"
+[ "$(ls reminders | wc -l | tr -d ' ')" -eq 5 ] && ok || bad "S3: want 5 reminders on main; got $(ls reminders)"
+out=$(cd "$T/w3" && "$REMIND" list 2>&1)
+lacks "R3 ticked in another, landed session" "A shared"
+contains "R3 landed reminder from another session" "C from s1"
+contains "R3 landed snooze" "2026-12-06"
+# W6: s3 started before s1 landed; s1 completed A there.
+out=$(cd "$T/w3" && "$REMIND" done "$A" 2>&1); rc=$?
+same "W6 refused exit" "$rc" 1
+contains "W6 says what changed" "already completed on 2026-12-02 in the landed state"
+contains "W6 says how to fix" "Update this worktree from main first"
+out=$(cd "$T/w3" && "$REMIND" snooze "$B" --days 9 2>&1); rc=$?
+same "W6 snooze of a landed change refused" "$rc" 1
+contains "W6 changed" "changed in the landed state (due 2026-12-06 there)"
+C=$(ls reminders | grep c-from-s1 | sed 's/\.md$//')
+out=$(cd "$T/w3" && "$REMIND" done "$C" 2>&1); rc=$?
+same "W6 landed after start refused" "$rc" 1
+contains "W6 added after" "added in the landed state after this worktree started"
+( cd "$T/w3" && git merge -q --no-edit main >/dev/null 2>&1 ) || bad "W6: updating s3 failed"
+out=$(cd "$T/w3" && "$REMIND" done "$C" 2>&1); rc=$?
+same "W6 after updating" "$rc" 0
+( cd "$T/w3" && git checkout -q -- reminders )
+# W7: two sessions change the same reminder before either lands.
+git worktree add -q -b s4 "$T/w4"; git worktree add -q -b s5 "$T/w5"
+( cd "$T/w4" && "$REMIND" done "$B" >/dev/null && git add -A reminders && git commit -q -m s4 ) || bad "W7 s4"
+( cd "$T/w5" && "$REMIND" snooze "$B" --days 20 >/dev/null && git add -A reminders && git commit -q -m s5 ) || bad "W7 s5"
+git merge -q --no-edit s4 >/dev/null 2>&1 || bad "W7: first land failed"
+if git merge -q --no-edit s5 >/dev/null 2>&1; then bad "W7: the second land should conflict"; else ok; fi
+same "W7 conflict in that one file" "$(git diff --name-only --diff-filter=U)" "reminders/$B.md"
+expect "W7 lint checks the resolution" 1 "$REMIND" lint
+git merge --abort
+for w in w1 w2 w3 w4 w5; do git worktree remove --force "$T/$w"; done
+
+# ================================================================ the landed ref
+# remote-tracking ref as last fetched; cg remind never fetches
+rm -rf "$T/origin.git" "$T/c1" "$T/c2"
+git init -q --bare -b main "$T/origin.git"
+git clone -q "$T/origin.git" "$T/c1" 2>/dev/null; git clone -q "$T/origin.git" "$T/c2" 2>/dev/null
+( cd "$T/c1" && git commit -q --allow-empty -m init && git push -q origin main 2>/dev/null )
+( cd "$T/c2" && git pull -q 2>/dev/null; "$REMIND" add "From c2" --due 2026-12-04 --project p >/dev/null && git add -A reminders && git commit -q -m c2 && git push -q origin main 2>/dev/null )
+( cd "$T/c1" && git checkout -q -b session )
+out=$(cd "$T/c1" && "$REMIND" list 2>&1)
+lacks "landed ref: not fetched yet" "From c2"
+( cd "$T/c1" && git fetch -q origin )
+out=$(cd "$T/c1" && "$REMIND" list 2>&1)
+contains "landed ref: origin/main once fetched, local main untouched" "From c2"
+[ -z "$(cd "$T/c1" && git ls-tree main -- reminders/)" ] && ok || bad "landed ref: local main must not have moved"
+# .cg.json landingStrategy local and landingBranch
+( cd "$T/c1" && git checkout -q -b trunk origin/main && printf '%s\n' '{"type":"consigliere","worktree":{"landingStrategy":"local","landingBranch":"trunk"}}' >.cg.json &&
+  git add .cg.json && git commit -q -m cfg && git checkout -q -b s6 &&
+  "$REMIND" add "Local trunk" --due 2026-12-04 --project p >/dev/null && git add -A reminders && git commit -q -m s6 &&
+  git checkout -q trunk && git merge -q --ff-only s6 && git checkout -q -b s7 HEAD~1 )
+out=$(cd "$T/c1" && "$REMIND" list 2>&1)
+contains "landed ref: local trunk from .cg.json" "Local trunk"
+( cd "$T/c1" && printf '%s\n' '{"worktree":{"landingStrategy":"local","landingBranch":"m;echo${IFS}hi"}}' >.cg.json )
+out=$(cd "$T/c1" && "$REMIND" list 2>&1); rc=$?
+same "landed ref: shell characters in the branch refused" "$rc" 1
+lacks "landed ref: the raw value is not echoed" "echo"
+( cd "$T/c1" && printf '%s\n' '{"worktree":{"landingBranch":"no..pe"}}' >.cg.json )
+out=$(cd "$T/c1" && "$REMIND" list 2>&1); rc=$?
+same "landed ref: bad branch name" "$rc" 1
+contains "landed ref: names the field" "landingBranch"
+
+# an empty file in the landed state is invalid, not an empty reminder (S5)
+newrepo
+: >reminders.keep; mkdir reminders; : >reminders/2026-03-01-empty-aaaaaa.md; git add -A; git commit -q -m empty
+git checkout -q -b s
+expect "S5 empty landed file" 0 "$REMIND" list --status all --json
+contains "S5 empty landed reported" "1 invalid reminder skipped"
+lacks "S5 empty landed not listed" '"id"'
+
+# ================================================================ terminal output, file names, encodings
+ESC=$(printf '\033')
+# an ambiguous prefix with no landed ref (no commit yet): the ids come from file names
+rm -rf "$T/nc"; mkdir -p "$T/nc/reminders"; cd "$T/nc" && git init -q -b main
+printf -- '---\n' >"reminders/2026-12-02-amb${ESC}x-abcdef.md"
+printf -- '---\n' >"reminders/2026-12-02-amb${ESC}y-abcdef.md"
+expect "ambiguous prefix refused" 1 "$REMIND" show 2026-12-02-amb
+contains "ambiguous prefix names the matches" "matches 2 reminders"
+case "$out" in *"$ESC"*) bad "ambiguous prefix printed a control byte from a file name" ;; *) ok ;; esac
+# W6 with a hand-edited landed value: the message never prints control bytes
+newrepo
+add_r "Landed edit" --due 2026-12-07 --project p; LE=$ID
+commit base
+git worktree add -q -b s "$T/wle"
+( cd "$T/wle" && "$REMIND" snooze "$LE" --days 1 >/dev/null ) || bad "W6 edit: snooze in s"
+sed "s/^due: .*/due: 2026-12-0${ESC}[31m9/" "reminders/$LE.md" >"$T/le" && cp "$T/le" "reminders/$LE.md" && commit landed-edit
+out=$(cd "$T/wle" && "$REMIND" done "$LE" 2>&1); rc=$?
+same "W6 hand-edited landed value refused" "$rc" 1
+contains "W6 hand-edited landed value shown as ?" "changed in the landed state (due 2026-12-0?[31m9 there)"
+case "$out" in *"$ESC"*) bad "W6 printed a control byte from the landed file" ;; *) ok ;; esac
+git worktree remove --force "$T/wle"
+# invalid UTF-8 is refused, so list --json stays valid JSON
+newrepo
+add_r "Fine" --due 2026-12-07 --project p
+printf -- '---\nschema: 1\nsummary: "caf\351"\nstatus: needs-action\ndue: 2026-12-07\nproject: p\ncreated: 2026-12-02\n---\n' >reminders/2026-12-02-latin1-abcdef.md
+expect "invalid UTF-8 refused" 1 "$REMIND" lint
+contains "invalid UTF-8 named" "summary: must be valid UTF-8"
+json=$("$REMIND" list --json 2>/dev/null)
+if command -v python3 >/dev/null 2>&1; then
+  printf '%s' "$json" | python3 -c 'import json, sys; d = json.loads(sys.stdin.buffer.read().decode("utf-8")); assert len(d) == 1, d' && ok || bad "list --json is not valid UTF-8 JSON with one reminder: $json"
+else
+  skip "list --json UTF-8 check (needs python3)"
+fi
+rm -f reminders/2026-12-02-latin1-abcdef.md
+# C1 and bidi controls: refused in values, shown as ? from the body
+expect "bidi control in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\256b')" --due today --project p
+contains "bidi control named" "summary: must be one line without control characters"
+expect "direction mark in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\217b')" --due today --project p
+contains "direction mark named" "summary: must be one line without control characters"
+expect "arabic letter mark in a summary refused" 1 "$REMIND" add "$(printf 'a\330\234b')" --due today --project p
+contains "arabic letter mark named" "summary: must be one line without control characters"
+printf 'body \302\205 and \342\200\256 and \342\201\246 end\n' >>"reminders/$ID.md"
+printf 'marks \342\200\216 and \342\200\217 and \330\234 end\n' >>"reminders/$ID.md"
+expect "show maps C1 and bidi controls" 0 "$REMIND" show "$ID"
+contains "C1 and bidi as ?" "body ? and ? and ? end"
+contains "direction marks as ?" "marks ? and ? and ? end"
+# names git quotes (a '"' here) are reported, never skipped silently
+newrepo
+add_r "Quoted" --due 2026-12-07 --project p
+cp "reminders/$ID.md" 'reminders/2026-12-02-q"x-abcdef.md'
+git add reminders
+expect "staged quoted name refused" 1 "$REMIND" lint --staged
+contains "staged quoted name reported" 'reminders/2026-12-02-q\"x-abcdef.md": (file name): must be'
+contains "staged quoted name counted" "1 invalid reminder file(s) staged"
+git commit -q -m quoted; git checkout -q -b s
+expect "landed quoted name" 0 "$REMIND" list
+contains "landed quoted name counted" "1 invalid reminder skipped"
+contains "landed valid reminder listed" "Quoted"
+# lint --staged with --strict first still checks the index being committed
+newrepo
+add_r "Index" --due 2026-12-07 --project p
+git add reminders; cp .git/index "$T/alt-index"
+sed 's/^status: .*/status: open/' "reminders/$ID.md" >"$T/s" && cp "$T/s" "reminders/$ID.md" && git add reminders
+expect "staged with --strict first: the index being committed" 0 env GIT_INDEX_FILE="$T/alt-index" "$REMIND" lint --strict --staged
+expect "staged with --strict first: the default index" 1 "$REMIND" lint --strict --staged
+# show on a snoozed recurring reminder lists occurrences after the snoozed date
+newrepo
+add_r "Snoozed weekly" --due 2026-12-07 --project p --every week --on MO
+"$REMIND" snooze "$ID" --to 2026-12-16 >/dev/null || bad "snooze for show"
+expect "show snoozed recurring" 0 "$REMIND" show "$ID"
+contains "show snoozed: next after the snoozed date" "Next occurrences: 2026-12-21, 2026-12-28, 2027-01-04"
+
+# ================================================================ review round 2: values, limits, failures, races
+newrepo
+# JSON keeps literal backslashes on every awk
+add_r 'Back\slash \q and "quotes"' --due 2026-12-07 --project p
+if command -v python3 >/dev/null 2>&1; then
+  "$REMIND" list --json 2>/dev/null | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d[0]["summary"] == "Back\\slash \\q and \"quotes\"", d' && ok || bad "list --json: summary with backslashes did not round-trip"
+else
+  skip "JSON backslash check (needs python3)"
+fi
+rm -f "reminders/$ID.md"
+# project slugs compare as text
+add_r "Zero one" --due 2026-12-07 --project 01
+add_r "One" --due 2026-12-07 --project 1
+expect "list --project 01" 0 "$REMIND" list --project 01
+contains "list --project 01 has 01" "Zero one"
+lacks "list --project 01 lacks 1" "One  (1)"
+rm -f reminders/*.md
+# day numbers before 1970 are dates, not "no occurrence"
+same "R2 daily before 1970"       "$(rec FREQ=DAILY 1969-12-30 1969-12-30)" 1969-12-31
+same "R2 monthly before 1970"     "$(rec FREQ=MONTHLY 1969-10-15 1969-10-15)" 1969-11-15
+# occurrences stop at 9999-12-31
+add_r "Last days" --due 9999-12-30 --project p --every day
+expect "show near the end of the calendar" 0 "$REMIND" show "$ID"
+contains "show stops at 9999-12-31" "Next occurrences: 9999-12-31"
+lacks "show never prints year 10000" "10000-"
+rm -f "reminders/$ID.md"
+# an unreadable reminder file fails lint and list instead of reading as "no errors"
+if [ "$(id -u)" -ne 0 ]; then
+  add_r "Unreadable" --due 2026-12-07 --project p
+  chmod 000 "reminders/$ID.md"
+  expect "lint fails on an unreadable file" 1 "$REMIND" lint
+  contains "lint says it could not read" "cannot read the reminders"
+  expect "list fails on an unreadable file" 1 "$REMIND" list
+  chmod 644 "reminders/$ID.md"; rm -f "reminders/$ID.md"
+else
+  ok; ok; ok; ok   # root reads any file; nothing to check
+fi
+# a write never overwrites a change another command made after this one read the file
+add_r "Raced" --due 2026-12-07 --project p
+mkdir -p "$T/racebin"
+cat >"$T/racebin/cksum" <<EOF
+#!/bin/sh
+n=\$(cat "$T/race.n" 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n >"$T/race.n"
+[ "\$n" -eq 2 ] && printf 'concurrent change\n' >>"$T/ws/reminders/$ID.md"
+exec $(command -v cksum) "\$@"
+EOF
+chmod +x "$T/racebin/cksum"; rm -f "$T/race.n"
+expect "a concurrent change is not overwritten" 1 env PATH="$T/racebin:$PATH" "$REMIND" edit "$ID" --due 2026-12-20
+contains "says the file changed" "changed while this command ran; nothing was written"
+file_has "the concurrent change is kept" "reminders/$ID.md" "concurrent change"
+same "the old due date is kept" "$(due_of "$ID")" 2026-12-07
+rm -f "reminders/$ID.md" "reminders/.$ID.md.tmp."*
+same "no temp file left behind" "$(ls -A reminders | grep -c tmp)" 0
+# a staged submodule at a reminder path is not a regular file
+# (its commit exists only in the submodule, so this repository has no such object)
+git update-index --add --cacheinfo "160000,0123456789abcdef0123456789abcdef01234567,reminders/2026-12-02-sub-abcdef.md"
+expect "staged submodule refused" 1 "$REMIND" lint --staged
+contains "staged submodule named" "not a regular file"
+git rm -q --cached reminders/2026-12-02-sub-abcdef.md
+# a quoted dotfile is ignored like any other dotfile
+add_r "Dot" --due 2026-12-07 --project p
+cp "reminders/$ID.md" 'reminders/."dot.md'; git add reminders
+expect "quoted dotfile ignored" 0 "$REMIND" lint --staged
+git rm -q --cached -r reminders; rm -rf reminders
+# a quoted name the session deleted no longer shows (R3)
+newrepo
+add_r "Kept" --due 2026-12-07 --project p
+cp "reminders/$ID.md" 'reminders/2026-12-02-q"x-abcdef.md'; commit quoted
+git checkout -q -b s; git rm -q 'reminders/2026-12-02-q"x-abcdef.md'; git commit -q -m fix
+expect "deleted quoted name" 0 "$REMIND" list
+lacks "deleted quoted name not counted" "invalid reminder"
+# show filters its own header and messages
+RLO=$(printf '\342\200\256')
+printf -- '---\n' >"reminders/2026-12-02-zz-abcdef${RLO}txt.md"
+expect "show of an odd name" 1 "$REMIND" show 2026-12-02-zz
+case "$out" in *"$RLO"*) bad "show printed a bidi control from a file name" ;; *) ok ;; esac
+rm -f "reminders/2026-12-02-zz-abcdef${RLO}txt.md"
+# a lone byte 0x80-0x9F in the body (not UTF-8) is shown as ?
+printf 'raw \233 byte\n' >>"reminders/$ID.md"
+expect "show with a raw C1 byte" 0 "$REMIND" show "$ID"
+contains "raw C1 byte as ?" "raw ? byte"
+
+# completion-mode done near the end of the calendar says why
+add_r "Late completion" --due 9999-12-20 --project p --every month --repeat-from completion
+expect "completion past 9999 refused" 1 "$REMIND" done "$ID" --date 9999-12-25
+contains "completion past 9999 says why" "has no occurrence up to 9999-12-31"
+expect "show completion past 9999" 0 env CG_REMIND_TODAY=9999-12-25 "$REMIND" show "$ID"
+contains "show completion past 9999" "Next due if done today: none"
+rm -f "reminders/$ID.md"
+# a very long line is shown in linear time (bytes above 127 as ?)
+add_r "Long line" --due 2026-12-07 --project p
+awk 'BEGIN { s = ""; for (i = 0; i < 20000; i++) s = s "\303\251"; print s }' >>"reminders/$ID.md"
+expect "show a very long line" 0 "$REMIND" show "$ID"
+contains "long line shown as ?" "????????"
+rm -f "reminders/$ID.md"
+
+# a staged blob that is missing from the object store is reported, not skipped
+newrepo
+add_r "Missing blob" --due 2026-12-07 --project p
+git update-index --add --cacheinfo "100644,0123456789abcdef0123456789abcdef01234567,reminders/2026-12-02-gone-abcdef.md"
+expect "missing staged blob refused" 1 "$REMIND" lint --staged
+contains "missing staged blob named" "reminders/2026-12-02-gone-abcdef.md: (file): cannot read the git object"
+lacks "missing staged blob: one error" "the file is empty"
+git rm -q --cached reminders/2026-12-02-gone-abcdef.md
+# a write re-reads the record after taking its checksum
+add_r "Reread" --due 2026-12-07 --project p
+"$REMIND" edit "$ID" --due 2026-12-09 >/dev/null || bad "edit for reread"
+same "edit used the current record" "$(due_of "$ID")" 2026-12-09
+
+# ================================================================ where it reads and writes
+newrepo
+git worktree add -q -b session "$T/wt"
+mkdir -p "$T/ext"; ( cd "$T/ext" && git init -q -b main )
+ws=$(pwd -P)
+out=$(cd "$T/ext" && CG_SESSION_WORKTREE="$T/wt" CG_EXTENSION_WORKSPACE="$ws" "$REMIND" add "To worktree" --due today --project p 2>&1)
+[ $? -eq 0 ] && ok || bad "session worktree: add failed: $out"
+ls "$T/wt"/reminders/*-to-worktree-*.md >/dev/null 2>&1 && ok || bad "session worktree: reminder not in the worktree"
+[ ! -e "$T/ext/reminders" ] && ok || bad "session worktree: written to the current directory"
+[ ! -e "$ws/reminders" ] && ok || bad "session worktree: written to the main checkout"
+out=$(cd "$T/ext" && CG_EXTENSION_WORKSPACE="$ws" "$REMIND" add "Nowhere" --due today --project p 2>&1); rc=$?
+same "outside, no worktree: write refused" "$rc" 1
+contains "outside: names the fixes" "cg worktree create"
+out=$(cd "$T/ext" && CG_EXTENSION_WORKSPACE="$ws" "$REMIND" list 2>&1); rc=$?
+same "outside, no worktree: read works" "$rc" 0
+out=$(cd "$ws" && CG_EXTENSION_WORKSPACE="$ws" "$REMIND" add "Inside" --due today --project p 2>&1)
+[ -n "$(ls "$ws"/reminders/*-inside-*.md 2>/dev/null)" ] && ok || bad "inside the workspace: written there"
+out=$(cd "$T" && "$REMIND" list 2>&1); rc=$?
+same "no git work tree" "$rc" 1
+git worktree remove --force "$T/wt"
+
+# ================================================================ S4: nothing else in the work tree
+newrepo
+add_r "S4" --due 2026-12-07 --project p
+"$REMIND" snooze "$ID" --days 2 >/dev/null; "$REMIND" list >/dev/null; "$REMIND" lint >/dev/null; "$REMIND" done "$ID" >/dev/null
+same "S4 only reminder files" "$(git status --porcelain --ignored --untracked-files=all | sed 's/^...//' | grep -v '^reminders/[^/]*\.md$')" ""
+same "S4 no temp files" "$(ls -A reminders | grep -v '\.md$')" ""
+same "S4 no scratch in the git dir" "$(ls -A .git | grep cg-remind)" ""
+
+# ================================================================ L6 schema agreement
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import jsonschema' 2>/dev/null; then
+  res=$(python3 "$here/schema_check.py" "$SCHEMA" "$FIX"/valid/*.md "$FIX"/invalid/*.md 2>&1) || bad "L6: schema check failed to run: $res"
+  newrepo
+  for f in "$FIX"/valid/*.md "$FIX"/invalid/*.md "$FIX"/subset/*.md; do
+    kind=$(basename "$(dirname "$f")"); name=$(basename "$f")
+    rm -rf reminders; mkdir reminders; cp "$f" reminders/
+    "$REMIND" lint >/dev/null 2>&1; rc=$?
+    case "$kind" in
+      valid)  [ "$rc" -eq 0 ] && ok || bad "L6: lint rejects valid fixture $name" ;;
+      *)      [ "$rc" -eq 1 ] && ok || bad "L6: lint accepts $kind fixture $name (exit $rc)" ;;
+    esac
+    [ "$kind" = subset ] && continue
+    verdict=$(printf '%s\n' "$res" | grep -F "/$name " | awk '{ print $2 }')
+    case "$kind:$verdict" in
+      valid:valid|invalid:invalid:) ok ;;   # schema_check prints "<file> invalid: <why>"
+      *) bad "L6: the schema says '$verdict' for $kind fixture $name" ;;
+    esac
+  done
+  [ "$(ls "$FIX"/valid | wc -l)" -ge 10 ] && [ "$(ls "$FIX"/invalid | wc -l)" -ge 20 ] && ok || bad "L6: fixtures missing"
+else
+  skip "L6 schema agreement (needs python3 with jsonschema)"
+fi
+
+# ================================================================ a large landed store
+# Over 128 KiB of batch input and skip lists (Linux caps one environment string there): the
+# landed view still reads every file.
+newrepo
+mkdir reminders
+awk 'BEGIN { for (i = 0; i < 2500; i++) { f = sprintf("reminders/2026-12-02-large-store-reminder-number-%d-%06x.md", i, i)
+  printf "---\nschema: 1\nsummary: \"Large %d\"\nstatus: needs-action\ndue: 2026-12-07\nproject: p\ncreated: 2026-12-02\n---\n", i >f; close(f) } }'
+commit large; git checkout -q -b session
+same "a landed store of 2500 reminders" "$("$REMIND" list --json 2>&1 | grep -c '"id"')" 2500
+# A session that deletes all but one: its skip lists (over 128 KiB) reach awk
+# through files too, so the landed reminder it kept still shows.
+git rm -q $(git ls-files reminders | grep -v -- '-number-0-000000\.md$')
+out=$("$REMIND" list --json 2>&1); rc=$?
+same "a session deleting 2499 reminders: exit" "$rc" 0
+same "a session deleting 2499 reminders: the kept one shows" "$(printf '%s\n' "$out" | grep -c '"id"')" 1
+case "$out" in *"not a regular file"*) bad "a session deleting 2499 reminders: bogus link line" ;; *) ok ;; esac
+
+# ================================================================ R7 timing (reported, not gated)
+newrepo
+mkdir reminders
+i=0
+while [ "$i" -lt 300 ]; do
+  d=$(printf '2026-%02d-%02d' $((i % 12 + 1)) $((i % 28 + 1)))
+  printf -- '---\nschema: 1\nsummary: "Reminder %d"\nstatus: needs-action\ndue: %s\nproject: p%d\ncreated: 2026-12-02\n---\n\n## History\n\n- 2026-12-02: added\n' \
+    "$i" "$d" $((i % 7)) >"reminders/2026-12-02-reminder-$i-$(printf '%06x' "$i").md"
+  i=$((i + 1))
+done
+commit "300"
+git checkout -q -b session
+"$REMIND" done 2026-12-02-reminder-1-000001 >/dev/null || bad "R7 done"
+TIMEFORMAT=%R
+t=$( { time "$REMIND" list --due-before tomorrow >/dev/null 2>&1; } 2>&1 )
+n=$("$REMIND" list --json | grep -c '"id"')
+same "R7 view over 300 (one ticked)" "$n" 299
+printf 'R7: list over 300 reminders (one changed in the session) took %ss\n' "$t"
+
+sub=$(( $( [ -f "$T/failures" ] && wc -c <"$T/failures" || echo 0 ) ))
+[ "$sub" -gt "$fail" ] && fail=$sub   # failures that happened in subshells
+printf '%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]

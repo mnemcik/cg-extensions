@@ -1,0 +1,89 @@
+# reminders
+
+A Consigliere extension for dated reminders, one-off and recurring. Each reminder is one structured file in the workspace, every write is checked against a published schema, and `cg remind` lists, filters, sorts and groups them.
+
+## Problem
+
+A workspace has no notion of a due date. Date-bound follow-ups end up as prose in a project's `todo.md` ("delete the copy on or after 2026-12-10"), where nothing can list what is due this week or overdue without guessing, and a recurring duty has nowhere to live at all. Follow-ups get forgotten.
+
+## Mechanism
+
+Each reminder is one markdown file, `reminders/<id>.md` at the root of the workspace's work tree ([where](#where-reminders-go)), with its fields in YAML frontmatter named after iCalendar `VTODO` (`summary`, `due`, `status`, `rrule`, `dtstart`, …; the full list is in the [schema](schema/reminder.schema.json) and the [workflow note](notes/reminders-workflow.md)). The id is `<created date>-<slug of the summary>-<6 random hex digits>`, for example `2026-12-02-renew-the-domain-3fa91c`; any unique prefix works on the command line.
+
+- **Schema-enforced.** Every write goes through `cg remind`, which validates the result and writes nothing when it is invalid, naming the field and the rule. A `pre-commit` hook runs `cg remind lint --staged`, so a hand edit with a broken field doesn't reach a commit where cg's git hooks run; reading commands skip any invalid file that gets in anyway, and say so.
+- **One file per reminder, in git.** A new reminder is a new file with a random part in its name, and a change edits only that reminder's file, so parallel sessions in separate worktrees land without conflicts (the test suite checks this). Reminders travel with the workspace and show in its history.
+- **Views are computed, not stored.** `cg remind list` reads the **landed state** (the landing branch from `.cg.json` `worktree`, read through git with one batch read, never checked out) with **this session's own changes on top**, so a reminder ticked in this session, or in another session that has landed, no longer shows as due. It never fetches.
+- **Recurring reminders** carry an `rrule` (a subset of iCalendar `RRULE`: daily, weekly on given days, monthly on given days or ordinal weekdays, yearly, with an interval). Done moves the due date to the next occurrence, counted from the schedule or from the day it was done.
+- **Platform-neutral:** one bash script with POSIX tools and integer date arithmetic; no scheduler, no network, no OS-specific paths.
+
+The extension contributes:
+
+| Contribution | What | When it runs |
+|---|---|---|
+| `commands` | `cg remind`, `cg remind add`, `done`, `snooze`, `cancel`, `edit`, `list`, `show`, `lint` (`bin/cg-remind`, a bash script) | When typed |
+| `git-hooks` | `pre-commit`: `git-hooks/lint.sh` runs `cg remind lint --staged` and refuses a commit that stages an invalid reminder; when `cg` is missing or `cg remind` can't run, the commit goes ahead with a warning | Every commit in the workspace (and its worktrees), once cg has approved the script |
+| `claude-md-sections` | A short rule: a date-bound follow-up is a reminder, never a dated line in `todo.md`; writes go through `cg remind`; lint before landing | Loaded with `CLAUDE.md` |
+| `notes` | `notes/reminders-workflow.md`: fields, commands, recurrence and snooze rules, how views are read, moving dated todo lines | When an agent loads it |
+
+## Usage
+
+```sh
+cg remind add "Renew the domain" --due 2027-01-15 --project website
+cg remind add "Check the backups" --due +1w --area website --every month --day -1
+cg remind list                     # open reminders, sorted by due date
+cg remind list --overdue --by project
+cg remind list --area car --due-before +2w --json
+cg remind show <id>
+cg remind done <id>
+cg remind snooze <id> --days 3
+cg remind cancel <id> --reason "no longer needed"
+cg remind edit <id> --due 2027-02-01
+cg remind lint
+cg remind help
+```
+
+`cg remind` writes the files but does not commit them; commit them with the session's work. `CG_REMIND_TODAY=YYYY-MM-DD` sets the day it takes as today.
+
+### Where reminders go
+
+`cg remind` uses the `reminders/` folder at the top level of the git work tree of the first of these that applies, the order of cg's [Writers: where to write](https://github.com/mnemcik/consigliere/blob/main/docs/extensions.md#writers-where-to-write):
+
+1. The session's worktree (`CG_SESSION_WORKTREE`), which cg sets when it serves `cg remind` from the session's workspace for a directory outside it.
+2. The workspace that served the command (`CG_EXTENSION_WORKSPACE`), when the current directory is inside it.
+3. Outside that workspace with no session worktree: reading commands read the workspace, and writes are refused, naming `cg worktree create <slug>` and `cg session set-context --worktree <path>`.
+4. Otherwise (`bin/cg-remind` run directly): the current git work tree.
+
+`cg remind lint --staged` always checks the index of the repository it runs in (the one being committed). A `reminders/` that is a symbolic link is refused, and a reminder file that is a symbolic link or special file is never read.
+
+### The schema
+
+[`schema/reminder.schema.json`](schema/reminder.schema.json) (JSON Schema 2020-12) is the published description of a reminder's frontmatter; `cg remind` implements the same rules itself, and the test suite checks that both accept and reject the same fixtures. The schema applies to the frontmatter read with **every scalar as its source text**: a bare token as written, a double-quoted string with its quotes removed and `\"` and `\\` decoded, and `areas` as an array of strings. A tool reading the files with a YAML library must load scalars as their source text (for example PyYAML's `BaseLoader`), not resolve types and convert back, which loses the original text (`007`, `1.10`, `on`).
+
+The files use a flat subset of YAML: one `key: value` line per field; `summary` and `source` always double-quoted; `areas` a flow list (`[garden, car]`); no comments, block lists, multi-line values, single quotes or anchors. Every file in the subset is valid YAML; anything outside it is a lint error.
+
+## Install
+
+```sh
+cg extension install cg/reminders
+```
+
+Until the extension is listed in the registry, install it from this repository:
+
+```sh
+cg extension install https://github.com/mnemcik/cg-extensions --path reminders
+```
+
+## Requirements and limits
+
+- **cg 2.0 or later** (manifest v2 `commands`). The `pre-commit` hook needs cg's git hooks: git 2.31 or later, and no `core.hooksPath` (with it set, cg installs no hooks and warns).
+- bash 3.2 or later, git, and POSIX `awk`, `sed`, `sort`, `od`, `cksum`. Tested on macOS (bash 3.2, BSD awk) and Linux (bash 5, GNU tools), and with mawk and gawk.
+- **Windows is not supported yet:** cg can't start extension binaries there ([consigliere#239](https://github.com/mnemcik/consigliere/issues/239)); once it can, `cg remind` runs under Git Bash.
+- Dates only: the unit is a day; there are no times of day or time zones.
+
+## Tests
+
+```sh
+reminders/tests/run.sh
+```
+
+The schema agreement check needs `python3` with `jsonschema`; without it, that check is skipped and says so.
