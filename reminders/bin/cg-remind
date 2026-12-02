@@ -63,8 +63,8 @@ function wday(z) { return ((z + 3) % 7 + 7) % 7 }
 function wdidx(s) { return (index("MOTUWETHFRSASU", s) - 1) / 2 }
 function isslug(s) { return s ~ /^[a-z0-9][a-z0-9-]*$/ }
 # hasctl: C0 controls, DEL, C1 controls (UTF-8) and the Unicode bidi controls
-# U+202A-U+202E and U+2066-U+2069.
-function hasctl(s) { return s ~ /[\001-\037\177]/ || s ~ /\302[\200-\237]/ || s ~ /\342\200[\252-\256]/ || s ~ /\342\201[\246-\251]/ }
+# U+061C, U+200E, U+200F, U+202A-U+202E and U+2066-U+2069.
+function hasctl(s) { return s ~ /[\001-\037\177]/ || s ~ /\302[\200-\237]/ || s ~ /\342\200[\216\217\252-\256]/ || s ~ /\342\201[\246-\251]/ || s ~ /\330\234/ }
 # badutf8: s holds a byte that is not part of a well-formed UTF-8 sequence.
 function badutf8(s,   t) {
   t = s
@@ -517,15 +517,24 @@ check_files() {
 }
 id_of() { local b=${1##*/}; printf '%s' "${b%.md}"; }
 
-# quoted_x ORIGIN: reads a git listing on stdin (one path per line, or
+# SKIP_BEGIN: an awk BEGIN block reading ENVIRON["CH_FILE"] (when set) into skip[].
+SKIP_BEGIN='BEGIN { f = ENVIRON["CH_FILE"]; if (f != "") { while ((r = (getline l <f)) > 0) skip[l] = 1; if (r < 0) exit 2; close(f) } }'
+
+# write_tmp FILE CONTENT: a scratch file in the git dir, never an existing one.
+write_tmp() {
+  rm -f "$1"
+  ( set -C; printf '%s\n' "$2" >"$1" ) 2>/dev/null || die "cannot create $1"
+}
+
+# quoted_x ORIGIN [SKIP_FILE]: reads a git listing on stdin (one path per line, or
 # ls-tree / ls-files -s lines with the path after a tab) and prints an X line
 # for each reminders/*.md path git C-quoted even with core.quotePath=false (a
 # name with '"', '\', a tab or a control character). cg remind never reads
 # such a file, and it must not drop out of a view or lint silently either.
-# ENVIRON["CH"], when set, lists paths to leave out (the ones the session changed).
+# SKIP_FILE, when given, lists paths to leave out (the ones the session
+# changed); a file, because Linux caps one environment string at 128 KiB.
 quoted_x() {
-  O="$1" awk -F'\t' '
-    BEGIN { n = split(ENVIRON["CH"], c, "\n"); for (i = 1; i <= n; i++) skip[c[i]] = 1 }
+  CH_FILE="${2-}" O="$1" awk -F'\t' "$SKIP_BEGIN"'
     { p = (NF > 1 ? $2 : $1) }
     p ~ /^"reminders\/[^.\/][^\/]*\.md"$/ && !(p in skip) {
       id = p; sub(/^"reminders\//, "", id); sub(/\.md"$/, "", id)
@@ -546,8 +555,7 @@ validate_set() {
   fi
   # A failed read (git or awk) fails the whole set, never a partial result.
   if [ -n "$batch" ]; then
-    rm -f "$TMPLIST.batch"
-    ( set -C; printf '%s\n' "$batch" >"$TMPLIST.batch" ) 2>/dev/null || die "cannot create $TMPLIST.batch"
+    write_tmp "$TMPLIST.batch" "$batch"
     ( set -o pipefail
       printf '%s\n' "$batch" | git cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' |
         BATCH_FILE="$TMPLIST.batch" awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"} )
@@ -565,7 +573,7 @@ tmp_list() {
   TMPLIST="$gd/cg-remind.$$.list"
   rm -f "$TMPLIST"
   ( set -C; : >"$TMPLIST" ) 2>/dev/null || die "cannot create $TMPLIST"
-  trap 'rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" ${TMPW:+"$TMPW"}' EXIT
+  trap 'rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" "$TMPLIST.listing" "$TMPLIST.changed" ${TMPW:+"$TMPW"}' EXIT
 }
 
 # view_records: V/X lines for the view (R3): for each id, the session tree's
@@ -580,25 +588,27 @@ view_records() {
     listing=$({ printf '%s\n' "$st" | cut -f2-; printf '%s\n' "$un"; } | grep . | sort -u)
     changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
     # quoted names the session tree still has
-    { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }'; printf '%s\n' "$un"; } | quoted_x S
+    { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }'; printf '%s\n' "$un"; } | quoted_x S || return 1
   else
     changed=$(session_files)
   fi
   if [ -n "$LANDED" ]; then
     tree=$(git -c core.quotePath=false ls-tree "$LANDED" -- reminders/ 2>/dev/null) || return 1
-    printf '%s\n' "$tree" | CH="$listing" quoted_x L
+    # the skip lists go through files: Linux caps one environment string at 128 KiB
+    write_tmp "$TMPLIST.listing" "$listing"
+    write_tmp "$TMPLIST.changed" "$changed"
+    printf '%s\n' "$tree" | quoted_x L "$TMPLIST.listing" || return 1
     batch=$(printf '%s\n' "$tree" |
-      CH="$changed" awk -F'\t' '
-        BEGIN { n = split(ENVIRON["CH"], c, "\n"); for (i = 1; i <= n; i++) skip[c[i]] = 1 }
+      CH_FILE="$TMPLIST.changed" awk -F'\t' "$SKIP_BEGIN"'
         $2 ~ /^reminders\/[^.\/][^\/]*\.md$/ && !($2 in skip) {
           split($1, m, " ")
           if (m[2] == "blob" && (m[1] == "100644" || m[1] == "100755")) printf "%s L %s\n", m[3], $2
           else printf "%s L %s\n", "0000000000000000000000000000000000000000", $2 > "/dev/stderr"
-        }' 2>"$TMPLIST.links")
+        }' 2>"$TMPLIST.links") || return 1
     while IFS= read -r f; do
       [ -n "$f" ] && printf 'X%s%s%sL%s%s%s(file)%snot a regular file (a symbolic link or submodule is never read)\n' "$US" "$(id_of "${f#* L }")" "$US" "$US" "${f#* L }" "$US" "$US"
     done <"$TMPLIST.links"
-    rm -f "$TMPLIST.links"
+    rm -f "$TMPLIST.links" "$TMPLIST.listing" "$TMPLIST.changed"
   fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -683,8 +693,8 @@ slugify() {
 }
 yq_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
 # noctl: terminal-safe text. Drops CR; shows C0 controls (except tab and
-# newline), DEL, C1 controls, the bidi controls U+202A-U+202E and
-# U+2066-U+2069, and every byte that is not part of well-formed UTF-8 as '?'.
+# newline), DEL, C1 controls, the bidi controls U+061C, U+200E, U+200F,
+# U+202A-U+202E and U+2066-U+2069, and every byte that is not part of well-formed UTF-8 as '?'.
 NOCTL_PROG='
 # A line over 8192 bytes shows every byte above 127 as ?: one linear pass,
 # where the exact walk below would be quadratic.
@@ -695,7 +705,7 @@ length($0) > 8192 { s = $0; gsub(/[\200-\377]/, "?", s); print s; next }
     o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART)
     if (match(s, /^([\302-\337][\200-\277]|\340[\240-\277][\200-\277]|[\341-\354\356\357][\200-\277][\200-\277]|\355[\200-\237][\200-\277]|\360[\220-\277][\200-\277][\200-\277]|[\361-\363][\200-\277][\200-\277][\200-\277]|\364[\200-\217][\200-\277][\200-\277])/)) {
       q = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
-      o = o ((q ~ /^\302[\200-\237]$/ || q ~ /^\342\200[\252-\256]$/ || q ~ /^\342\201[\246-\251]$/) ? "?" : q)
+      o = o ((q ~ /^\302[\200-\237]$/ || q ~ /^\342\200[\216\217\252-\256]$/ || q ~ /^\342\201[\246-\251]$/ || q == "\330\234") ? "?" : q)
     } else { o = o "?"; s = substr(s, 2) }
   }
   print o s
@@ -1212,7 +1222,7 @@ cmd_lint() {
     listing=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AMT -- reminders/ 2>/dev/null) ||
       die "cannot read the staged changes (git diff --cached failed)"
     names=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
-    quoted=$(printf '%s\n' "$listing" | quoted_x I)
+    quoted=$(printf '%s\n' "$listing" | quoted_x I) || die "cannot read the staged changes (awk failed)"
     [ -n "$names" ] || [ -n "$quoted" ] || return 0
     batch=$(printf '%s\n' "$names" | while IFS= read -r f; do [ -n "$f" ] && git -c core.quotePath=false ls-files -s -- "$f"; done |
       awk -F'\t' '{ split($1, m, " "); if (m[1] != "100644" && m[1] != "100755") printf "LINK %s\n", $2; else printf "%s I %s\n", m[2], $2 }')

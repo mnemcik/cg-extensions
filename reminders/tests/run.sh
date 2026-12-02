@@ -100,9 +100,9 @@ file_has "W1 -- summary" "reminders/$ID.md" 'summary: "-starts with a dash"'; rm
 expect "W1 needs summary" 2 "$REMIND" add --due today --project p
 expect "W1 needs due" 2 "$REMIND" add thing --project p
 expect "W1 needs project or area" 2 "$REMIND" add thing --due today
-expect "W1 bad project slug" 2 "$REMIND" add thing --due today --project "Home Lab"
-contains "W1 slug error names field" "project: 'Home Lab' is not a slug"
-expect "W1 bad area slug" 2 "$REMIND" add thing --due today --area Home
+expect "W1 bad project slug" 2 "$REMIND" add thing --due today --project "Garden Shed"
+contains "W1 slug error names field" "project: 'Garden Shed' is not a slug"
+expect "W1 bad area slug" 2 "$REMIND" add thing --due today --area Garden
 expect "W1 bad date" 2 "$REMIND" add thing --due 07.12.2026 --project p
 expect "W1 unreal date" 2 "$REMIND" add thing --due 2026-02-30 --project p
 expect "W1 newline date" 2 "$REMIND" add thing --due "2026-12-07
@@ -658,9 +658,14 @@ rm -f reminders/2026-12-02-latin1-abcdef.md
 # C1 and bidi controls: refused in values, shown as ? from the body
 expect "bidi control in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\256b')" --due today --project p
 contains "bidi control named" "summary: must be one line without control characters"
+expect "direction mark in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\217b')" --due today --project p
+contains "direction mark named" "summary: must be one line without control characters"
+expect "arabic letter mark in a summary refused" 1 "$REMIND" add "$(printf 'a\330\234b')" --due today --project p
 printf 'body \302\205 and \342\200\256 and \342\201\246 end\n' >>"reminders/$ID.md"
+printf 'marks \342\200\216 and \342\200\217 and \330\234 end\n' >>"reminders/$ID.md"
 expect "show maps C1 and bidi controls" 0 "$REMIND" show "$ID"
 contains "C1 and bidi as ?" "body ? and ? and ? end"
+contains "direction marks as ?" "marks ? and ? and ? end"
 # names git quotes (a '"' here) are reported, never skipped silently
 newrepo
 add_r "Quoted" --due 2026-12-07 --project p
@@ -850,14 +855,21 @@ else
 fi
 
 # ================================================================ a large landed store
-# Over 128 KiB of batch input (Linux caps one environment string there): the
+# Over 128 KiB of batch input and skip lists (Linux caps one environment string there): the
 # landed view still reads every file.
 newrepo
 mkdir reminders
-awk 'BEGIN { for (i = 0; i < 1500; i++) { f = sprintf("reminders/2026-12-02-large-store-reminder-number-%d-%06x.md", i, i)
+awk 'BEGIN { for (i = 0; i < 2500; i++) { f = sprintf("reminders/2026-12-02-large-store-reminder-number-%d-%06x.md", i, i)
   printf "---\nschema: 1\nsummary: \"Large %d\"\nstatus: needs-action\ndue: 2026-12-07\nproject: p\ncreated: 2026-12-02\n---\n", i >f; close(f) } }'
 commit large; git checkout -q -b session
-same "a landed store of 1500 reminders" "$("$REMIND" list --json 2>&1 | grep -c '"id"')" 1500
+same "a landed store of 2500 reminders" "$("$REMIND" list --json 2>&1 | grep -c '"id"')" 2500
+# A session that deletes all but one: its skip lists (over 128 KiB) reach awk
+# through files too, so the landed reminder it kept still shows.
+git rm -q $(git ls-files reminders | grep -v -- '-number-0-000000\.md$')
+out=$("$REMIND" list --json 2>&1); rc=$?
+same "a session deleting 2499 reminders: exit" "$rc" 0
+same "a session deleting 2499 reminders: the kept one shows" "$(printf '%s\n' "$out" | grep -c '"id"')" 1
+case "$out" in *"not a regular file"*) bad "a session deleting 2499 reminders: bogus link line" ;; *) ok ;; esac
 
 # ================================================================ R7 timing (reported, not gated)
 newrepo
