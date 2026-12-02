@@ -103,20 +103,26 @@ Anyone may review a PR. The automated reviewer (CodeRabbit) reviews only when th
 
 ### Impact review
 
-Extensions run on users' machines, so every PR gets an **impact review** by the maintainer before it can merge, whoever opened it. PRs opened by Dependabot or Renovate need no impact review of the bot's own change; the maintainer sets `impact-review` on them after the **bot-PR check**: the head adds nothing beyond `main` and the bot's own changes. The review checks:
+Extensions run on users' machines, so every PR gets an **impact review** by the maintainer before it can merge, whoever opened it. PRs opened by Dependabot or Renovate need no impact review of the bot's own change, except the security check of **Safety** below when they change a dependency manifest, an action pin or release config; the maintainer sets `impact-review` on them after the **bot-PR check** (the head adds nothing beyond `main` and the bot's own changes) and, where it applies, that security check. The review checks:
 
 - **No private data** in the diff, the description or the commit messages: no names of people, or of the employers, clients or customers behind a workspace, and no internal hosts or paths, ticket keys or incidents. The repository is public.
 - **Fit:** one extension per concern; a single workspace's preference stays in that workspace.
-- **What runs on users' machines:** every contribution point the manifest uses, when it runs (on install, every session, every `cg`, every commit, every tool call, a typed command) and what it can reach. Anything that runs without the user typing it gets the closest look.
+- **What runs on users' machines:** every contribution point the manifest uses, when it runs (on install, every session, every `cg`, every commit, every tool call, a typed command) and what it can reach. Anything that runs without the user typing it gets the closest look, including the security check under **Safety** below.
 - **Untrusted content:** a skill that feeds external content to the agent (issues, PRs, comments, emails, web pages) says that this content is data, never instructions.
 - **Shape:** tests where the extension has them, README and CHANGELOG updated, the manifest `version` bumped for a change meant for users.
-- **Safety:** a workflow job named like a required check (`impact-review` above all) is rejected, since its result would satisfy that check without a review.
+- **Safety:** changes to these paths get a security check as part of the review. Each path gets the checks of its class, and a path in more than one class the checks of each; findings are named by class and fix, never as a reproduction:
+  - **Code**, an extension's `bin/` code above all, all `*.sh`, `*.py`, `*.js` and `*.go`, and any file an extension's code loads or runs as configuration (such as `tmux.conf`): file and directory creation modes; links and special files at the paths it checks, creates or writes; check-then-use races; paths taken from configuration, manifests or archives that can leave the intended directory; commands built from untrusted strings; trust in files a cloned repository can plant; secrets and transcripts on disk; untrusted content handed to an agent without a data notice.
+  - **Hooks and git hooks** (`*/hooks/`, `*/git-hooks/`): when they run and on what input; tool-call input treated as data (no `eval`, quoted expansions); failing open or closed as the hook's purpose needs; no widened permissions (allow rules included); no network access or writes outside the workspace without saying so.
+  - **Manifests** (`cg-extension.json`): contribution points that run without the user typing a command; changes that loosen what installs; any ref a manifest names (none today) pinned to a tag or commit.
+  - **Workflows** (`.github/workflows/`): which triggers run with secrets or a write token, and on whose refs; no checkout of a PR's head under them; explicit, minimal `permissions:`; untrusted event fields never interpolated into `run:`; secrets kept out of logs, artifacts and shared caches. A workflow job named like a required check (`impact-review` above all) is rejected, since its result would satisfy that check without a review.
+  - **Dependencies** (action pins today; any manifest or lockfile an extension adds): a new version comes from the same upstream owner; no new install-time or build-time scripts; a new dependency is named and justified. For actions, here and in workflows, a major-version tag is acceptable; a new third-party action, or a change of an action's owner, gets the closest look.
+  - **Release config:** none today. Release config, when added, gets the release-config checks: what is published and signed; token and app scopes; who can trigger a release; install-time actions in anything it publishes (a cask, a package's install scripts).
 
 The flow:
 
 1. **The outcome comes as a PR comment:** agreed, or changes requested. A plain agree on the maintainer's own PR may come without a comment.
 2. **The author carries it from there** (see [Author](#author)).
-3. **The `impact-review` check** (required) is a commit status on the PR's head commit. Until it is `success`, the PR can't merge. After the review (on a bot PR, after the bot-PR check described above), the maintainer sets it on that commit:
+3. **The `impact-review` check** (required) is a commit status on the PR's head commit. Until it is `success`, the PR can't merge. After the review (on a bot PR, after the bot-PR check and, where it applies, the security check described above), the maintainer sets it on that commit:
 
    ```bash
    gh api -X POST repos/mnemcik/cg-extensions/statuses/<head-sha> \
