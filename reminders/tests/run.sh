@@ -769,6 +769,33 @@ printf 'raw \233 byte\n' >>"reminders/$ID.md"
 expect "show with a raw C1 byte" 0 "$REMIND" show "$ID"
 contains "raw C1 byte as ?" "raw ? byte"
 
+# completion-mode done near the end of the calendar says why
+add_r "Late completion" --due 9999-12-20 --project p --every month --repeat-from completion
+expect "completion past 9999 refused" 1 "$REMIND" done "$ID" --date 9999-12-25
+contains "completion past 9999 says why" "has no occurrence up to 9999-12-31"
+expect "show completion past 9999" 0 env CG_REMIND_TODAY=9999-12-25 "$REMIND" show "$ID"
+contains "show completion past 9999" "Next due if done today: none"
+rm -f "reminders/$ID.md"
+# a very long line is shown in linear time (bytes above 127 as ?)
+add_r "Long line" --due 2026-12-07 --project p
+awk 'BEGIN { s = ""; for (i = 0; i < 20000; i++) s = s "\303\251"; print s }' >>"reminders/$ID.md"
+expect "show a very long line" 0 "$REMIND" show "$ID"
+contains "long line shown as ?" "????????"
+rm -f "reminders/$ID.md"
+
+# a staged blob that is missing from the object store is reported, not skipped
+newrepo
+add_r "Missing blob" --due 2026-12-07 --project p
+git update-index --add --cacheinfo "100644,0123456789abcdef0123456789abcdef01234567,reminders/2026-12-02-gone-abcdef.md"
+expect "missing staged blob refused" 1 "$REMIND" lint --staged
+contains "missing staged blob named" "reminders/2026-12-02-gone-abcdef.md: (file): cannot read the git object"
+lacks "missing staged blob: one error" "the file is empty"
+git rm -q --cached reminders/2026-12-02-gone-abcdef.md
+# a write re-reads the record after taking its checksum
+add_r "Reread" --due 2026-12-07 --project p
+"$REMIND" edit "$ID" --due 2026-12-09 >/dev/null || bad "edit for reread"
+same "edit used the current record" "$(due_of "$ID")" 2026-12-09
+
 # ================================================================ where it reads and writes
 newrepo
 git worktree add -q -b session "$T/wt"

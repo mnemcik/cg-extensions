@@ -211,7 +211,7 @@ calc() {
     op = ENVIRON["OP"]; a1 = ENVIRON["A1"]; a2 = ENVIRON["A2"]; a3 = ENVIRON["A3"]; a4 = ENVIRON["A4"]
     if (op == "valid") { print (isdate(a1) ? 1 : 0); exit }
     if (op == "add") { print civ(sdn(a1) + a2); exit }
-    if (op == "addfreq") { print civ(addfreq(a1, a2 + 0, sdn(a3))); exit }
+    if (op == "addfreq") { x = addfreq(a1, a2 + 0, sdn(a3)); if (x <= dn(9999, 12, 31)) print civ(x); exit }
     if (op == "canon") { print canon(a1); exit }
     if (op == "next") {
       after = sdn(a3)
@@ -231,7 +231,12 @@ calc() {
 # <path>". ENVIRON["AS_PATH"], when set, names the path to report for the one
 # file given (a temp file about to replace it).
 VALIDATE_PROG='
-BEGIN { SEP = "\037"; SQ = sprintf("%c", 39); KNOWN = " schema summary due status project areas source created completed rrule dtstart repeat-from recurrence-id last-done " }
+BEGIN {
+  SEP = "\037"; SQ = sprintf("%c", 39); KNOWN = " schema summary due status project areas source created completed rrule dtstart repeat-from recurrence-id last-done "
+  # The batch input ("<sha> <origin> <path>" lines), to name a file whose object is missing.
+  nb = split(ENVIRON["BATCH_IN"], bl, "\n")
+  for (i = 1; i <= nb; i++) { j = index(bl[i], " "); if (j) BQ[substr(bl[i], 1, j - 1), ++BN[substr(bl[i], 1, j - 1)]] = substr(bl[i], j + 1) }
+}
 function err(field, rule) { E[++NE] = field SEP rule }
 function begin(p, o) { finish(); open = 1; path = p; origin = o; ln = 0; st = 0; NE = 0; split("", F); split("", Q); split("", KO); NK = 0 }
 function feed(line,   key, val, rest, c, i, out, q, n, el, j, s) {
@@ -355,7 +360,13 @@ FILENAME == "/dev/stdin" {
   if (bm == "skip") { rem -= length($0) + 1; if (rem <= 0) bm = (rem == 0) ? "sep" : ""; next }
   if (bm == "sep") { bm = ""; next }
   n = split($0, h, " ")
-  if (h[2] == "missing" || n < 5) next
+  if (h[2] == "missing") {
+    k = ++BM[h[1]]
+    if ((h[1], k) in BQ) { p = BQ[h[1], k]; o = substr(p, 1, index(p, " ") - 1); sub(/^[^ ]* /, "", p); begin(p, o); st = 2; err("(file)", "cannot read the git object"); finish() }
+    else { begin("(unknown)", "?"); st = 2; err("(file)", "cannot read the git object " h[1]); finish() }
+    next
+  }
+  if (n < 5) next
   p = $0; for (i = 1; i <= 4; i++) sub(/^[^ ]* /, "", p)
   begin(p, h[4]); rem = h[3] + 0
   if (h[2] != "blob") { err("(file)", "not a regular file"); finish(); bm = (rem > 0) ? "skip" : "sep"; next }
@@ -533,7 +544,7 @@ validate_set() {
   if [ -n "$batch" ]; then
     ( set -o pipefail
       printf '%s\n' "$batch" | git cat-file --batch='%(objectname) %(objecttype) %(objectsize) %(rest)' |
-        awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"} )
+        BATCH_IN="$batch" awk "$AWK_LIB$VALIDATE_PROG" /dev/stdin ${readable[@]+"${readable[@]}"} )
   elif [ "${#readable[@]}" -gt 0 ]; then
     awk "$AWK_LIB$VALIDATE_PROG" "${readable[@]}"
   fi
@@ -557,8 +568,8 @@ tmp_list() {
 view_records() {
   local changed="" batch="" files=() f listing="" tree st un
   if [ -n "$BASE" ]; then
-    st=$(git -c core.quotePath=false diff --name-status --no-renames "$BASE" -- reminders/ 2>/dev/null)
-    un=$(git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null)
+    st=$(git -c core.quotePath=false diff --name-status --no-renames "$BASE" -- reminders/ 2>/dev/null) || return 1
+    un=$(git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null) || return 1
     # every path the session changed, deleted ones included: they hide the landed version (R3)
     listing=$({ printf '%s\n' "$st" | cut -f2-; printf '%s\n' "$un"; } | grep . | sort -u)
     changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
@@ -568,7 +579,7 @@ view_records() {
     changed=$(session_files)
   fi
   if [ -n "$LANDED" ]; then
-    tree=$(git -c core.quotePath=false ls-tree "$LANDED" -- reminders/ 2>/dev/null)
+    tree=$(git -c core.quotePath=false ls-tree "$LANDED" -- reminders/ 2>/dev/null) || return 1
     printf '%s\n' "$tree" | CH="$listing" quoted_x L
     batch=$(printf '%s\n' "$tree" |
       CH="$changed" awk -F'\t' '
@@ -669,6 +680,9 @@ yq_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
 # newline), DEL, C1 controls, the bidi controls U+202A-U+202E and
 # U+2066-U+2069, and every byte that is not part of well-formed UTF-8 as '?'.
 NOCTL_PROG='
+# A line over 8192 bytes shows every byte above 127 as ?: one linear pass,
+# where the exact walk below would be quadratic.
+length($0) > 8192 { s = $0; gsub(/[\200-\377]/, "?", s); print s; next }
 {
   s = $0; o = ""
   while (match(s, /[\200-\377]/)) {
@@ -810,10 +824,13 @@ begin_write() {
   local id line
   load_view
   id=$(resolve_id "$1") || exit 1
-  line=$(record_of "$id") || exit 1
   landed_check "$id"
   [ -f "reminders/$id.md" ] && [ ! -L "reminders/$id.md" ] || die "reminders/$id.md is not in this work tree"
+  # The checksum first, then the record read again: the record is never older
+  # than the checksum save compares against.
   ORIG_SUM=$(cksum <"reminders/$id.md") || die "cannot read reminders/$id.md"
+  load_view
+  line=$(record_of "$id") || exit 1
   load_record "$line"
   load_file "reminders/$id.md"
 }
@@ -919,6 +936,7 @@ cmd_done() {
     local cur=${R_RECID:-$R_DUE} after next
     if [ "${R_REPEAT:-schedule}" = completion ]; then
       next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$on")
+      [ -n "$next" ] || die "$R_RRULE counted from $on has no occurrence up to 9999-12-31; cancel the reminder or change its rule (cg remind edit)"
     else
       after=$on; [ "$cur" \> "$after" ] && after=$cur
       next=$(calc next "$R_RRULE" "$R_DTSTART" "$after" 1)
@@ -1154,7 +1172,7 @@ cmd_show() {
   load_record "$line"
   if [ -n "$R_RRULE" ] && [ "$R_STATUS" = needs-action ]; then
     if [ "${R_REPEAT:-schedule}" = completion ]; then
-      printf '\nNext due if done today: %s\n' "$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY")"
+      printf '\nNext due if done today: %s\n' "$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY" | grep . || echo none)"
     else
       local from=$R_DUE
       # A snoozed occurrence: the next ones come after the later of the two dates.
