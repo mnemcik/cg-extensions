@@ -661,6 +661,7 @@ contains "bidi control named" "summary: must be one line without control charact
 expect "direction mark in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\217b')" --due today --project p
 contains "direction mark named" "summary: must be one line without control characters"
 expect "arabic letter mark in a summary refused" 1 "$REMIND" add "$(printf 'a\330\234b')" --due today --project p
+contains "arabic letter mark named" "summary: must be one line without control characters"
 printf 'body \302\205 and \342\200\256 and \342\201\246 end\n' >>"reminders/$ID.md"
 printf 'marks \342\200\216 and \342\200\217 and \330\234 end\n' >>"reminders/$ID.md"
 expect "show maps C1 and bidi controls" 0 "$REMIND" show "$ID"
