@@ -1628,7 +1628,9 @@ group_stop() {
 send_stop() {
   # bash would report the killed jobs on stderr: noise for a run that is ending
   exec 2>/dev/null
-  local last=${!:-}
+  local last
+  # bash 3.2 treats an unset $! as an error under set -u, even with ${!:-}
+  set +u; last=$!; set -u
   if [ -z "$SEND_PG" ]; then SEND_PG=$last
   elif [ -z "$SEND_WD" ] && [ "$last" != "$SEND_PG" ]; then SEND_WD=$last
   fi

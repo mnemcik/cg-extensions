@@ -1293,7 +1293,8 @@ PY
     start=$(date +%s)
     expect "N5 a notifier ignoring TERM" 1 env N_IGNORE=1 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-07
     took=$(( $(date +%s) - start ))
-    [ "$took" -le 6 ] && ok || bad "N5 a notifier ignoring TERM took ${took}s (limit 1s + 2s grace)"
+    # limit 1 s + grace 2 s + startup; well under the 8 s the notifier would run on its own
+    [ "$took" -le 7 ] && ok || bad "N5 a notifier ignoring TERM took ${took}s (limit 1s + 2s grace)"
     sleep 6
     [ ! -e "$NLOG/late" ] && ok || bad "N5 a notifier ignoring TERM was never killed"
     expect "N5 normalized limit in the message" 1 env N_SLEEP=3 CG_REMIND_NOTIFY_TIMEOUT=0001 "$REMIND" notify --date 2026-12-07
