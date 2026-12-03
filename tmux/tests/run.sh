@@ -226,8 +226,9 @@ A
   env -u TMUX WARP_FOCUS_URL=tab2 CG_TMUX_SOCKET="$sock3" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux-detached" "$LAUNCH" launch -- "$T/agent-seat" b >/dev/null 2>&1
   seat_of b "unset|tab2"
   # each session by the agent it started, not by name order (names hold the time of day)
-  sess_of() { tmux -L "$sock3" list-panes -a -F '#{session_name}|#{pane_start_command}' | sed -n "s/^\([^|]*\)|.*agent-seat\"* $1\"*\$/\1/p" | head -1; }
-  sa=$(sess_of a) sb=$(sess_of b)
+  # (tmux quotes an argument with ' or ", depending on what it contains)
+  sess_of() { tmux -L "$1" list-panes -a -F '#{session_name}|#{pane_start_command}' | sed -n "s/^\([^|]*\)|.*agent-seat[\"']* $2[\"']*\$/\1/p" | head -1; }
+  sa=$(sess_of "$sock3" a) sb=$(sess_of "$sock3" b)
   [ -n "$sa" ] && [ -n "$sb" ] && [ "$sa" != "$sb" ] && ok || bad "real tmux: sessions of agents a and b not found ('$sa', '$sb')"
   # windows the sessions open later (as a `tmux new-window` from inside would) keep each session's value
   tmux -L "$sock3" new-window -t "=$sa:" "$T/agent-seat a2"
@@ -265,8 +266,13 @@ A
   # a session created after that takes the Warp variables from its client
   rm -f "$T/seat.c"
   env -u TMUX WARP_FOCUS_URL=tab4 CG_TMUX_SOCKET="$sock4" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux-detached" "$LAUNCH" launch -- "$T/agent-seat" c >/dev/null 2>&1
-  tmux -L "$sock4" new-window -t "=$(tmux -L "$sock4" list-panes -a -F '#{session_name}|#{pane_start_command}' | sed -n 's/^\([^|]*\)|.*agent-seat"* c"*$/\1/p' | head -1):" "$T/agent-seat c2"
-  seat_of c2 "unset|tab4"
+  sc=$(sess_of "$sock4" c)
+  if [ -n "$sc" ]; then
+    tmux -L "$sock4" new-window -t "=$sc:" "$T/agent-seat c2"
+    seat_of c2 "unset|tab4"
+  else
+    bad "real tmux, after source-file: session of agent c not found"
+  fi
   tmux -L "$sock4" kill-server 2>/dev/null
 fi
 
