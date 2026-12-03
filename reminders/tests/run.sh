@@ -1315,8 +1315,13 @@ PY
     [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-13" ] && ok || bad "N5 a stopped notifier was recorded"
     sleep 1
     # the notifier runs in cg's process group: that whole group must be gone
-    if [ -s "$NLOG/stoppg" ] && ! kill -0 -- -"$(cat "$NLOG/stoppg")" 2>/dev/null && [ ! -e "$NLOG/late" ]; then ok
-    else bad "N5 a stopped notifier was left behind"; kill -KILL -- -"$(cat "$NLOG/stoppg" 2>/dev/null)" 2>/dev/null; fi
+    spg=$(cat "$NLOG/stoppg" 2>/dev/null); mypg=$(ps -o pgid= -p $$ | tr -d ' ')
+    if [ -n "$spg" ] && [ "$spg" != "$mypg" ] && ! kill -0 -- -"$spg" 2>/dev/null && [ ! -e "$NLOG/late" ]; then ok
+    else
+      bad "N5 a stopped notifier was left behind (group ${spg:-?}, the tests' own ${mypg:-?})"
+      # never the tests' own group
+      [ -z "$spg" ] || [ "$spg" = "$mypg" ] || kill -KILL -- -"$spg" 2>/dev/null
+    fi
     # a session worktree: notify still reads only the landed state
     git worktree add -q -b s1 "$T/nws-s1"
     ( cd "$T/nws-s1" && "$REMIND" done "$A" >/dev/null && out=$("$REMIND" notify --date 2026-12-08 2>&1) &&
@@ -1340,9 +1345,14 @@ PY
     expect "N6 state folder mode" 0 "$REMIND" notify --date 2026-12-14
     case "$(ls -ld "$sd")" in drwx------*) ok ;; *) bad "N6 state folder not set to mode 700: $(ls -ld "$sd")" ;; esac
     # one of the user's own that lost its search bit is repaired, not refused
-    chmod 600 "$sd"
-    expect "N6 state folder without search bit" 0 "$REMIND" notify --date 2026-12-14
-    case "$(ls -ld "$sd")" in drwx------*) ok ;; *) chmod 700 "$sd"; bad "N6 state folder not repaired: $(ls -ld "$sd")" ;; esac
+    # (root can always enter, so this checks nothing there)
+    if [ "$(id -u)" != 0 ]; then
+      chmod 600 "$sd"
+      expect "N6 state folder without search bit" 0 "$REMIND" notify --date 2026-12-15
+      contains "N6 state folder without search bit: sent" "sent the reminders for 2026-12-15"
+      case "$(ls -ld "$sd")" in drwx------*) ok ;; *) chmod 700 "$sd"; bad "N6 state folder not repaired: $(ls -ld "$sd")" ;; esac
+      [ -e "$sd/notified-2026-12-15" ] && ok || bad "N6 repaired state folder: no mark written"
+    fi
     # no landed state at all
     rm -rf "$T/nws2"; mkdir "$T/nws2"; cp .cg.json "$T/nws2/"; cp -R .cg "$T/nws2/" 2>/dev/null
     ( cd "$T/nws2" && git init -q -b main && out=$("$REMIND" notify 2>&1); rc=$?

@@ -9,7 +9,7 @@
 # the landed state (read through git, never checked out) with this session's
 # own changes on top.
 #
-# Portable bash 3.2+ with POSIX awk/sed/sort, git and od only (macOS and
+# Portable bash 3.2+ with POSIX awk/sed/sort/find, git and od only (macOS and
 # Linux). Dates are integer day numbers computed in awk; no date(1) flags.
 
 set -u
@@ -1560,9 +1560,10 @@ END {
 new_tmp() { rm -f "$1"; ( set -C; : >"$1" ) 2>/dev/null || die "cannot create $1"; }
 
 # notify_state_dir: the local state folder (<git common dir>/cg-reminders),
-# created mode 700 when missing; refused when it is a link, not a directory or
-# not the user's own; an existing one is set to mode 700 (where the filesystem
-# can't, it is refused only when group or others can write to it).
+# created mode 700 when missing. Refused when it is a link, not a directory, not
+# the user's own, can't be entered, or group or others can still write to it
+# after chmod 700 (some mounts ignore modes). A folder of the user's own that
+# lost its search bit gets the user's bits back (by path) before it is entered.
 notify_state_dir() {
   local gd sd
   gd=$(git rev-parse --git-common-dir 2>/dev/null) || die "cannot find the git directory"
@@ -1571,25 +1572,26 @@ notify_state_dir() {
   if [ -L "$sd" ] || { [ -e "$sd" ] && [ ! -d "$sd" ]; }; then die "$sd is not a directory; refusing to use it"; fi
   [ -d "$sd" ] || ( umask 077; mkdir "$sd" ) 2>/dev/null || [ -d "$sd" ] || die "cannot create $sd"
   [ ! -L "$sd" ] || die "$sd is not a directory; refusing to use it"
-  # an existing folder is used only when it is the user's own, and is kept
-  # private; its owner and mode are checked and set through one entry (the
-  # folder entered), not by path. A folder of the user's own that lost its
-  # search bit gets the user's bits back first, so it can be entered.
-  if [ -d "$sd" ] && [ ! -L "$sd" ] && [ -O "$sd" ] && [ ! -x "$sd" ]; then chmod u+rwx "$sd" 2>/dev/null; fi
+  # the owner and mode are checked and set through the folder entered, not by path
   local rc=0
+  if ! ( CDPATH='' cd -P -- "$sd" ) 2>/dev/null; then
+    [ -O "$sd" ] || die "$sd is not owned by you; refusing to use it (remove it, or change its owner to you)"
+    # the user's own folder without its search bit: only owner bits are added
+    if [ -d "$sd" ] && [ ! -L "$sd" ]; then chmod u+rwx "$sd" 2>/dev/null; fi
+  fi
   ( CDPATH='' cd -P -- "$sd" 2>/dev/null || exit 6
     [ "$(pwd -P)" = "$sd" ] || exit 3
     [ -O . ] || exit 4
     chmod 700 . 2>/dev/null
-    # some mounts ignore modes (chmod may even succeed): whatever chmod did,
-    # refuse a folder group or others can write to, or whose mode can't be read
-    w=$(find . -maxdepth 0 \( -perm -g+w -o -perm -o+w \) 2>/dev/null) || exit 5
+    # whatever chmod did, refuse a folder group or others can still write to
+    w=$(find . -prune \( -perm -g+w -o -perm -o+w \) -print 2>/dev/null) || exit 7
     [ -z "$w" ] || exit 5 ) || rc=$?
   case "$rc" in
     0) ;;
     3) die "$sd is not a directory; refusing to use it" ;;
     6) die "cannot enter $sd; refusing to use it" ;;
     4) die "$sd is not owned by you; refusing to use it (remove it, or change its owner to you)" ;;
+    7) die "cannot read the mode of $sd (find failed); refusing to use it" ;;
     *) die "cannot make $sd private (mode 700), and group or others can write to it; refusing to use it" ;;
   esac
   printf '%s\n' "$sd"
