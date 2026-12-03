@@ -660,13 +660,18 @@ expect "bidi control in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\
 contains "bidi control named" "summary: must be one line without control characters"
 expect "direction mark in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\217b')" --due today --project p
 contains "direction mark named" "summary: must be one line without control characters"
+expect "line separator in a summary refused" 1 "$REMIND" add "$(printf 'a\342\200\250b')" --due today --project p
+contains "line separator named" "summary: must be one line without control characters"
+expect "paragraph separator in a source refused" 1 "$REMIND" add thing --due today --project p --source "$(printf 'a\342\200\251b')"
 expect "arabic letter mark in a summary refused" 1 "$REMIND" add "$(printf 'a\330\234b')" --due today --project p
 contains "arabic letter mark named" "summary: must be one line without control characters"
 printf 'body \302\205 and \342\200\256 and \342\201\246 end\n' >>"reminders/$ID.md"
 printf 'marks \342\200\216 and \342\200\217 and \330\234 end\n' >>"reminders/$ID.md"
+printf 'seps \342\200\250 and \342\200\251 end\n' >>"reminders/$ID.md"
 expect "show maps C1 and bidi controls" 0 "$REMIND" show "$ID"
 contains "C1 and bidi as ?" "body ? and ? and ? end"
 contains "direction marks as ?" "marks ? and ? and ? end"
+contains "line and paragraph separators as ?" "seps ? and ? end"
 # names git quotes (a '"' here) are reported, never skipped silently
 newrepo
 add_r "Quoted" --due 2026-12-07 --project p
@@ -888,14 +893,14 @@ add_r "Later thing" --due 2026-12-20 --project p
 expect "A2 only future: session-start" 0 "$REMIND" session-start
 same "A2 only future prints nothing" "$out" ""
 add_r "Old overdue" --due 2026-11-25 --project web; OLD=$ID
-add_r "New overdue" --due 2026-12-01 --area infra --area home; NEWER=$ID
+add_r "New overdue" --due 2026-12-01 --area garden --area car; NEWER=$ID
 add_r "Due today" --due today --project p --every week; TODAYR=$ID
 expect "R5 today" 0 "$REMIND" today
 same "R5 today: overdue first, oldest first" "$(printf '%s\n' "$out" | grep -c 'overdue\|due today')" 3
 same "R5 order" "$(printf '%s\n' "$out" | awk '/overdue|due today/ { print $NF }' | tr '\n' ' ')" "$OLD $NEWER $TODAYR "
 contains "R5 days overdue" "2026-11-25  overdue 7d"
 contains "R5 project" "(web)"
-contains "R5 areas" "(areas infra,home)"
+contains "R5 areas" "(areas garden,car)"
 contains "R5 hint" "cg remind start <id>"
 lacks "R5 leaves out the future" "Later thing"
 expect "R5 today --json" 0 "$REMIND" today --json
@@ -935,7 +940,7 @@ printf -- '---\nschema: 1\nsummary: "Broken"\nstatus: needs-action\ndue: 2026-11
 expect "A3 invalid skipped" 0 "$REMIND" session-start
 json_ok "A3 invalid: still the agenda"
 lacks "A3 invalid not listed" "2026-12-02-broken-abcdef"
-contains "A3 invalid noted" "1 invalid reminder file(s) skipped; run cg remind lint"
+contains "A3 invalid noted" "1 invalid reminder skipped; run cg remind lint"
 rm -f reminders/2026-12-02-broken-abcdef.md
 # more than 10 due: 10 lines and a pointer to the rest
 newrepo
@@ -966,7 +971,19 @@ fi
     same "A6 first line over the budget: only +N more" "$(json_field msg)" "Reminders for 2026-12-02: 1 due (1 overdue)
   +1 more: cg remind today
 cg remind start <id> opens a session for one"
-  fi )
+  fi
+  # a list line over 8192 bytes (mawk caps sprintf there) still lists
+  out=$("$REMIND" today 2>&1)
+  same "R5 a line over 8192 bytes" "$(printf '%s\n' "$out" | grep -c 'Huge')" 1
+  out=$("$REMIND" list 2>&1)
+  same "R4 list: a line over 8192 bytes" "$(printf '%s\n' "$out" | grep -c 'Huge')" 1
+  # a failed sort fails the command, never "nothing due"
+  mkdir -p "$T/badsort"; printf '#!/bin/sh\nexit 1\n' >"$T/badsort/sort"; chmod +x "$T/badsort/sort"
+  out=$(PATH="$T/badsort:$PATH" "$REMIND" today 2>&1); rc=$?
+  [ "$rc" -ne 0 ] && ok || bad "R5 a failed sort must fail: rc $rc, $out"
+  case "$out" in *"Nothing due today."*) bad "R5 a failed sort read as nothing due" ;; *) ok ;; esac
+  out=$(PATH="$T/badsort:$PATH" "$REMIND" session-start 2>&1); rc=$?
+  [ "$rc" -ne 0 ] && ok || bad "A3 a failed sort must fail: rc $rc, $out" )
 expect "R5 today lists all 18" 0 "$REMIND" today
 same "R5 all 18" "$(printf '%s\n' "$out" | grep -c overdue)" 18
 
@@ -1018,6 +1035,8 @@ expect "start needs an id" 2 "$REMIND" start
 rm -f "$T/startlog"
 expect "P3 not a terminal" 0 env PATH="$T/startbin:$PATH" "$REMIND" start "$P"
 same "P3 prints the command" "$out" "run in a terminal: cg remind start $P"
+expect "P3 not a terminal, with agent args" 0 env PATH="$T/startbin:$PATH" "$REMIND" start "$P" -- --model "a b"
+same "P3 prints the agent args too" "$out" "run in a terminal: cg remind start $P -- --model a\ b"
 [ ! -e "$T/startlog" ] && ok || bad "P3 started something without a terminal"
 # in_tty CMD...: CMD with stdin and stdout on a terminal, through script(1)
 # (BSD form on macOS, util-linux form on Linux).
@@ -1038,7 +1057,19 @@ if command -v script >/dev/null 2>&1 && in_tty bash -c '[ -t 0 ] && [ -t 1 ]' >/
   else
     bad "P2 cg start was not run"
   fi
+  # a reminder that exists only in this worktree: the new session couldn't see it
+  rm -f "$T/startlog"
+  ( cd "$T/wt-start" && "$REMIND" add "Only here" --due 2026-12-01 --project web >/dev/null 2>&1 &&
+    id=$("$REMIND" list --json | awk -F'"' '/Only here/ { for (i = 1; i < NF; i++) if ($i == "id") print $(i + 2) }') &&
+    out=$(PATH="$T/startbin:$PATH" in_tty "$REMIND" start "$id" 2>&1); case "$out" in *"land it first"*) exit 0 ;; *) printf '%s\n' "$out"; exit 1 ;; esac ) &&
+    ok || bad "P2 refuses a reminder only in this worktree"
+  [ ! -e "$T/startlog" ] && ok || bad "P2 started a session for an unlanded reminder"
   git worktree remove --force "$T/wt-start"; git branch -q -D side
+  # a bare repository has no main worktree
+  git clone -q --bare . "$T/bare.git" && git -C "$T/bare.git" worktree add -q "$T/wt-bare" main 2>/dev/null &&
+  ( cd "$T/wt-bare" && out=$(PATH="$T/startbin:$PATH" in_tty "$REMIND" start "$P" 2>&1); case "$out" in *"is bare"*) exit 0 ;; *) printf '%s\n' "$out"; exit 1 ;; esac ) &&
+    ok || bad "P2 refuses a bare repository"
+  [ ! -e "$T/startlog" ] && ok || bad "P2 started a session from a bare repository"
 else
   skip "P2 start in a terminal (needs script(1))"
 fi

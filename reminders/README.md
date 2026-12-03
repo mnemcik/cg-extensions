@@ -58,7 +58,7 @@ Headless runs (`claude -p`, orchestrated sessions) get the list in their context
 
 ### Starting a session for a reminder
 
-`cg remind start <id> [-- <agent args>…]` builds a prompt from the reminder (its id, due date, summary, project and areas, source and file, set off as data) asking the new session to work on it under the workspace's usual rules and to run `cg remind done <id>` when it is finished. With stdin and stdout on a terminal it changes to the main worktree (so a new session never inherits another session's worktree) and runs `cg start <agent args>… <prompt>`. Run without a terminal (from inside an agent session, for example) it starts nothing and prints `run in a terminal: cg remind start <id>`, so the agent can show the user the command. `--print` prints only the prompt.
+`cg remind start <id> [-- <agent args>…]` builds a prompt from the reminder (its id, due date, summary, project and areas, source and file, set off as data) asking the new session to work on it under the workspace's usual rules and to run `cg remind done <id>` when it is finished. With stdin and stdout on a terminal it changes to the main worktree (so a new session never inherits another session's worktree) and runs `cg start <agent args>… <prompt>`. Run without a terminal (from inside an agent session, for example) it starts nothing and prints `run in a terminal: cg remind start <id>` (with any agent arguments), so the agent can show the user the command. `--print` prints only the prompt. It refuses a reminder the main worktree's view doesn't have yet (one added in a session worktree and not landed, which the new session couldn't read), and a bare repository, which has no main worktree.
 
 ### Where reminders go
 

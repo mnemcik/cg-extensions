@@ -4,7 +4,9 @@
 
 - **Added:** the session agenda: a `SessionStart` hook (`matcher: startup`) that shows what is due today and overdue, up to 10 lines, at the start of every new Claude Code session, and gives the same list to the agent as data; nothing when nothing is due; `CG_REMIND_SESSION=off` turns it off.
 - **Added:** `cg remind today [--json]`: the due set of today, overdue first.
-- **Added:** `cg remind start <id> [--print] [-- <agent args>…]`: from a terminal, opens a new agent session for one reminder through `cg start` in the main worktree; without a terminal it prints the command to run instead.
+- **Added:** `cg remind start <id> [--print] [-- <agent args>…]`: from a terminal, opens a new agent session for one reminder through `cg start` in the main worktree; without a terminal it prints the command to run instead. It refuses a reminder that hasn't reached the main worktree's view.
+- **Changed:** text values also refuse the line and paragraph separators U+2028 and U+2029 (schema and `cg remind`), and terminal output shows them as `?`.
+- **Fixed:** a list line over 8192 bytes (a very long slug) no longer makes mawk drop every reminder from `list`, and a failed read in `today` fails the command instead of reading as nothing due.
 
 ## 0.1.0
 
