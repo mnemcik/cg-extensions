@@ -1315,7 +1315,7 @@ PY
     [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-13" ] && ok || bad "N5 a stopped notifier was recorded"
     sleep 1
     if [ -s "$NLOG/stoppid" ] && ! kill -0 "$(cat "$NLOG/stoppid")" 2>/dev/null && [ ! -e "$NLOG/late" ]; then ok
-    else bad "N5 a stopped notifier was left behind"; kill -KILL "$(cat "$NLOG/stoppid" 2>/dev/null)" 2>/dev/null; fi
+    else bad "N5 a stopped notifier was left behind"; kill -KILL -- -"$(cat "$NLOG/stoppid" 2>/dev/null)" 2>/dev/null; fi
     # a session worktree: notify still reads only the landed state
     git worktree add -q -b s1 "$T/nws-s1"
     ( cd "$T/nws-s1" && "$REMIND" done "$A" >/dev/null && out=$("$REMIND" notify --date 2026-12-08 2>&1) &&

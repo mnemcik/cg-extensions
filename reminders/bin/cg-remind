@@ -1560,7 +1560,9 @@ END {
 new_tmp() { rm -f "$1"; ( set -C; : >"$1" ) 2>/dev/null || die "cannot create $1"; }
 
 # notify_state_dir: the local state folder (<git common dir>/cg-reminders),
-# created when missing; refused when it is a link or not a directory.
+# created mode 700 when missing; refused when it is a link, not a directory or
+# not the user's own; an existing one is set to mode 700 (where the filesystem
+# can't, it is refused only when group or others can write to it).
 notify_state_dir() {
   local gd sd
   gd=$(git rev-parse --git-common-dir 2>/dev/null) || die "cannot find the git directory"
@@ -1569,9 +1571,20 @@ notify_state_dir() {
   if [ -L "$sd" ] || { [ -e "$sd" ] && [ ! -d "$sd" ]; }; then die "$sd is not a directory; refusing to use it"; fi
   [ -d "$sd" ] || ( umask 077; mkdir "$sd" ) 2>/dev/null || [ -d "$sd" ] || die "cannot create $sd"
   [ ! -L "$sd" ] || die "$sd is not a directory; refusing to use it"
-  # an existing folder is used only when it is the user's own, and is kept private
-  [ -O "$sd" ] || die "$sd is not owned by you; refusing to use it"
-  chmod 700 "$sd" 2>/dev/null || die "cannot set the mode of $sd"
+  # an existing folder is used only when it is the user's own, and is kept private;
+  # checked and changed through one entry (the folder entered), never by path again
+  local rc=0
+  ( CDPATH='' cd -P -- "$sd" 2>/dev/null && [ "$(pwd -P)" = "$sd" ] || exit 3
+    [ -O . ] || exit 4
+    chmod 700 . 2>/dev/null && exit 0
+    # no Unix modes here (some mounts): refuse only a folder others can write to
+    [ -z "$(find . -maxdepth 0 \( -perm -g+w -o -perm -o+w \) 2>/dev/null)" ] || exit 5 ) || rc=$?
+  case "$rc" in
+    0) ;;
+    3) die "$sd is not a directory; refusing to use it" ;;
+    4) die "$sd is not owned by you; refusing to use it (remove it, or change its owner to you)" ;;
+    *) die "cannot make $sd private (mode 700), and group or others can write to it; refusing to use it" ;;
+  esac
   printf '%s\n' "$sd"
 }
 
@@ -1612,9 +1625,10 @@ EOF
 
 # send_payload FILE: runs `cg notify send` from the workspace root with FILE
 # on stdin; at most CG_REMIND_NOTIFY_TIMEOUT seconds (default 60), then its
-# process group is stopped. Sets SEND_RC (124 on timeout); the notifier's
+# process group is stopped. Sets SEND_RC and SEND_HOW (timeout, stopped or
+# empty when cg returned on its own); the notifier's
 # stdout and stderr are in $TMPLIST.out and $TMPLIST.err.
-SEND_RC=0 SEND_PG="" SEND_WD="" SEND_LIMIT=60
+SEND_RC=0 SEND_HOW="" SEND_PG="" SEND_WD="" SEND_LIMIT=60
 # group_stop PGID: TERM the process group, then KILL what is left of it after
 # up to 2 seconds (checked once a second).
 group_stop() {
@@ -1666,7 +1680,7 @@ send_payload() {
     ( set -C; : >"$TMPLIST.timeout" ) 2>/dev/null
     group_stop "$pid" ) </dev/null >/dev/null 2>&1 &
   wd=$!; SEND_WD=$wd
-  wait "$pid" 2>/dev/null; SEND_RC=$?
+  wait "$pid" 2>/dev/null; SEND_RC=$?; SEND_HOW=""
   # cg still there after wait: the job was stopped, not finished (bash 5's
   # wait returns on a stop, as on SIGTTIN when the notifier reads the terminal)
   local stopped=""
@@ -1675,7 +1689,7 @@ send_payload() {
     # the limit was reached: let the watchdog finish the grace and the KILL;
     # whatever cg exited with after TERM, it is not a delivery
     wait "$wd" 2>/dev/null
-    SEND_RC=124
+    SEND_HOW=timeout
   else
     kill -TERM -- -"$wd" 2>/dev/null
     wait "$wd" 2>/dev/null
@@ -1687,7 +1701,7 @@ send_payload() {
     if [ -n "$stopped" ]; then
       group_stop "$pid"
       wait "$pid" 2>/dev/null
-      SEND_RC=125
+      SEND_HOW=stopped
     fi
   fi
   set +m
@@ -1725,9 +1739,9 @@ cmd_notify() {
   # the notifier's output is data: control characters are shown as '?'
   if [ -s "$TMPLIST.out" ]; then noctl <"$TMPLIST.out"; fi
   if [ -s "$TMPLIST.err" ]; then noctl <"$TMPLIST.err" >&2; fi
-  if [ "$SEND_RC" -ne 0 ]; then
-    if [ "$SEND_RC" -eq 125 ]; then die "not delivered: $NOTIFIER's notify send was stopped before it finished (it may have read from the terminal); nothing recorded, the next run sends again"; fi
-    if [ "$SEND_RC" -eq 124 ]; then die "not delivered: $NOTIFIER's notify send didn't finish within $SEND_LIMIT seconds; nothing recorded, the next run sends again"; fi
+  if [ "$SEND_RC" -ne 0 ] || [ -n "$SEND_HOW" ]; then
+    if [ "$SEND_HOW" = stopped ]; then die "not delivered: $NOTIFIER's notify send was stopped before it finished (it may have read from the terminal); nothing recorded, the next run sends again"; fi
+    if [ "$SEND_HOW" = timeout ]; then die "not delivered: $NOTIFIER's notify send didn't finish within $SEND_LIMIT seconds; nothing recorded, the next run sends again"; fi
     die "not delivered: $NOTIFIER's notify send exited $SEND_RC; nothing recorded, the next run sends again"
   fi
   rm -f "$mark"
