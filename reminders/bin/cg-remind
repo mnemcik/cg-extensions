@@ -9,7 +9,7 @@
 # the landed state (read through git, never checked out) with this session's
 # own changes on top.
 #
-# Portable bash 3.2+ with POSIX awk/sed/sort/find, git and od only (macOS and
+# Portable bash 3.2+ with POSIX awk/sed/sort/find/cksum, git and od only (macOS and
 # Linux). Dates are integer day numbers computed in awk; no date(1) flags.
 
 set -u
@@ -1575,6 +1575,7 @@ notify_state_dir() {
   # the owner and mode are checked and set through the folder entered, not by path
   local rc=0
   if ! ( CDPATH='' cd -P -- "$sd" ) 2>/dev/null; then
+    [ -e "$sd" ] || die "cannot enter $sd; refusing to use it"
     [ -O "$sd" ] || die "$sd is not owned by you; refusing to use it (remove it, or change its owner to you)"
     # the user's own folder without its search bit: only owner bits are added
     if [ -d "$sd" ] && [ ! -L "$sd" ]; then chmod u+rwx "$sd" 2>/dev/null; fi

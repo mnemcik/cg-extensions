@@ -1315,12 +1315,12 @@ PY
     [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-13" ] && ok || bad "N5 a stopped notifier was recorded"
     sleep 1
     # the notifier runs in cg's process group: that whole group must be gone
-    spg=$(cat "$NLOG/stoppg" 2>/dev/null); mypg=$(ps -o pgid= -p $$ | tr -d ' ')
-    if [ -n "$spg" ] && [ "$spg" != "$mypg" ] && ! kill -0 -- -"$spg" 2>/dev/null && [ ! -e "$NLOG/late" ]; then ok
+    spg=$(cat "$NLOG/stoppg" 2>/dev/null); mypg=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+    if [ -n "$spg" ] && [ -n "$mypg" ] && [ "$spg" != "$mypg" ] && ! kill -0 -- -"$spg" 2>/dev/null && [ ! -e "$NLOG/late" ]; then ok
     else
       bad "N5 a stopped notifier was left behind (group ${spg:-?}, the tests' own ${mypg:-?})"
       # never the tests' own group
-      [ -z "$spg" ] || [ "$spg" = "$mypg" ] || kill -KILL -- -"$spg" 2>/dev/null
+      [ -z "$spg" ] || [ -z "$mypg" ] || [ "$spg" = "$mypg" ] || kill -KILL -- -"$spg" 2>/dev/null
     fi
     # a session worktree: notify still reads only the landed state
     git worktree add -q -b s1 "$T/nws-s1"
