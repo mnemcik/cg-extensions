@@ -8,13 +8,13 @@
 # after the agent, the directory, the time and the process, in the current
 # directory, with the extension's tmux.conf when it starts that server. (tmux
 # gives a new session the PATH of the client that creates it, i.e. cg's; all
-# other variables come from the server's environment, which is the environment
-# of the cg that started the server.) CG_WORKSPACE, which cg 2.0+ sets to the
-# session's workspace, is therefore passed to each session itself and kept out
-# of the server's environment (see below). It runs the agent directly instead
-# when already inside tmux,
-# when stdin or stdout isn't a terminal (tmux can't attach then), or without
-# tmux (with a warning), so cg start always starts the session.
+# other variables, except tmux's update-environment list, come from the server's
+# environment, which is the environment of the cg that started the server.)
+# CG_WORKSPACE and CLAUDE_CONFIG_DIR are therefore passed to each session itself
+# and kept out of the server's environment (see below). It runs the agent
+# directly instead when already inside tmux, when stdin or stdout isn't a
+# terminal (tmux can't attach then), or without tmux (with a warning), so cg
+# start always starts the session.
 #
 # Env: CG_TMUX_SOCKET (default "cg"), CG_TMUX_BIN (tests), CG_TMUX_ASSUME_TTY=1 (tests).
 set -u
@@ -52,12 +52,20 @@ socket=${CG_TMUX_SOCKET:-cg}
 clean() { printf '%s' "$1" | tr -c 'A-Za-z0-9_-' '-' | cut -c1-30; }
 name="$(clean "$(basename "$1")")-$(clean "$(basename "$PWD")")-$(date +%H%M%S)-$$"
 
-# The session's workspace (cg 2.0+) must reach the agent, so `cg <command>` from
-# another directory is still served by this workspace. It is passed to the
-# session with -e (tmux 3.2+; older tmux: `env CG_WORKSPACE=… <agent>`), and
+# Two variables describe the session itself and are fixed for its life: the
+# session's workspace (CG_WORKSPACE, cg 2.0+), so `cg <command>` from another
+# directory is still served by this workspace, and the agent's config folder
+# (CLAUDE_CONFIG_DIR: which Claude account and settings it uses). Each is taken
+# from this cg and passed to the new session with -e (tmux 3.2+; older tmux:
+# `env VAR=… <agent>`, which reaches the agent but not later windows), and
 # removed from tmux's own environment: a server started by this client would
-# otherwise keep it, and hand one workspace's value to every later session that
-# doesn't set its own. Unset or empty (cg 1.x): nothing is passed.
+# otherwise keep it and hand one session's value to every later session that
+# doesn't set its own. Unset or empty: nothing is passed, and the agent has no
+# CLAUDE_CONFIG_DIR even when the server's global environment has one (set with
+# `setenv -g`, or by an older cg-tmux that started the server): it then runs as
+# `env -u CLAUDE_CONFIG_DIR <agent>`, and the session's later windows drop it too.
+# (Variables that describe the attached terminal, such as Warp's, follow it
+# through update-environment in tmux.conf instead.)
 # tmux_arg: tmux reads an argument ending in ';' as a command separator; '\;' keeps it.
 tmux_arg() { case "$1" in *';') printf '%s\\;' "${1%;}" ;; *) printf '%s' "$1" ;; esac; }
 # tmux_has_e: new-session -e exists (tmux 3.2+). An unreadable version counts as new.
@@ -68,13 +76,27 @@ tmux_has_e() {
   major=${v% *} minor=${v#* }
   [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 2 ]; }
 }
-ws=${CG_WORKSPACE:-} pass_ws=""
-unset CG_WORKSPACE
-if [ -n "$ws" ]; then
-  if tmux_has_e; then pass_ws=-e; else pass_ws=env; fi
+ws=${CG_WORKSPACE:-} seat=${CLAUDE_CONFIG_DIR:-}
+unset CG_WORKSPACE CLAUDE_CONFIG_DIR
+pass=()
+[ -n "$ws" ] && pass+=("CG_WORKSPACE=$ws")
+[ -n "$seat" ] && pass+=("CLAUDE_CONFIG_DIR=$seat")
+# The server's global environment has CLAUDE_CONFIG_DIR (no running server: it has none).
+drop_seat=""
+if [ -z "$seat" ] &&
+  "$tmux_bin" -L "$socket" show-environment -g CLAUDE_CONFIG_DIR 2>/dev/null | grep -q '^CLAUDE_CONFIG_DIR='; then
+  drop_seat=1
 fi
-[ "$pass_ws" = env ] && set -- env "$(tmux_arg "CG_WORKSPACE=$ws")" "$@"
-set -- -c "$PWD" -- "$@"
-[ "$pass_ws" = -e ] && set -- -e "$(tmux_arg "CG_WORKSPACE=$ws")" "$@"
+use_e=""
+if [ ${#pass[@]} -gt 0 ] && tmux_has_e; then use_e=1; fi
+env_args=() e_args=()
+[ -n "$drop_seat" ] && env_args+=(-u CLAUDE_CONFIG_DIR)
+for kv in ${pass[@]+"${pass[@]}"}; do
+  if [ -n "$use_e" ]; then e_args+=(-e "$(tmux_arg "$kv")"); else env_args+=("$(tmux_arg "$kv")"); fi
+done
+[ ${#env_args[@]} -gt 0 ] && set -- env "${env_args[@]}" "$@"
+set -- ${e_args[@]+"${e_args[@]}"} -c "$PWD" -- "$@"
+# Run after new-session in the same tmux command: later windows of this session drop it too.
+[ -n "$drop_seat" ] && set -- "$@" ';' set-environment -t "=$name" -r CLAUDE_CONFIG_DIR
 
 exec "$tmux_bin" -L "$socket" -f "$conf" new-session -s "$name" "$@"
