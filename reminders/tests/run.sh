@@ -986,6 +986,13 @@ cg remind start <id> opens a session for one"
   [ "$rc" -ne 0 ] && ok || bad "A3 a failed sort must fail: rc $rc, $out"
   out=$(PATH="$T/badsort:$PATH" "$REMIND" list 2>&1); rc=$?
   [ "$rc" -ne 0 ] && ok || bad "R4 list: a failed sort must fail: rc $rc, $out"
+  # a sort that fails only for list's own sort (not the view's sort -u)
+  mkdir -p "$T/badsort2"; realsort=$(command -v sort)
+  printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = -u ] && exec "%s" "$@"; done\nexit 1\n' "$realsort" >"$T/badsort2/sort"; chmod +x "$T/badsort2/sort"
+  for args in "list" "list --by area"; do
+    out=$(PATH="$T/badsort2:$PATH" "$REMIND" $args 2>&1); rc=$?
+    [ "$rc" -ne 0 ] && ok || bad "R4 $args: a failed list sort must fail: rc $rc, $out"
+  done
   # a failed list read fails the command, never "No reminders."
   mkdir -p "$T/badawk"; realawk=$(command -v awk)
   printf '#!/bin/sh\n[ -n "${F_FORMAT+x}" ] && exit 2\nexec "%s" "$@"\n' "$realawk" >"$T/badawk/awk"; chmod +x "$T/badawk/awk"
