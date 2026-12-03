@@ -1110,6 +1110,17 @@ expect "N1 a notifier among others" 0 nl '[{"name":"shopping","commands":[{"comm
 contains "N1 sends to it" "sent the reminders for 2026-12-02 to phone (1 reminder for 2026-12-02 (1 overdue))"
 [ -s "$T/fake-notify-log" ] && ok || bad "N1 the notifier got no payload"
 rm -f "$T/fake-notify-log" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02"
+# the same extension listed twice is one notifier
+expect "N1 one extension listed twice" 0 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p"}]},{"name":"phone","commands":[{"command":"notify send","binary":"p"}]}]'
+contains "N1 listed twice: sends once" "to phone ("
+rm -f "$T/fake-notify-log" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02"
+expect "N1 two notifiers" 1 nl '[{"name":"a","commands":[{"command":"notify send","binary":"p"}]},{"name":"b","commands":[{"command":"notify send","binary":"p"}]}]'
+contains "N1 two notifiers: names both" "more than one extension declares notify send: a b"
+# a raw control byte in the notifier's name never reaches the terminal
+expect "N1 name with a control byte" 0 nl "[{\"name\":\"ph$(printf '\033')[31mone\",\"commands\":[{\"command\":\"notify send\",\"binary\":\"p\"}]}]"
+contains "N1 name filtered" "to ph?[31mone ("
+lacks "N1 no raw escape" "$(printf '\033')"
+rm -f "$T/fake-notify-log" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02"
 expect "N2 unverified" 1 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p","unverified":"the binary is missing"}]}]'
 contains "N2 unverified: names it" "phone declares notify send but isn't verified: the binary is missing"
 expect "N2 shadowed" 1 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p","shadowedByBuiltin":"notify"}]}]'
@@ -1152,8 +1163,11 @@ EOF
 #!/usr/bin/env bash
 cat >"$NLOG/payload"
 { printf 'pwd=%s\n' "$(pwd -P)"; printf 'command=%s\n' "${CG_COMMAND-}"; } >"$NLOG/env"
+# N_TRAP: on TERM, take a second to clean up, then record that it did
+[ -n "${N_TRAP-}" ] && { trap 'sleep 1; : >"$NLOG/cleaned"; exit 0' TERM; sleep 30 & wait $!; }
 [ -n "${N_SLEEP-}" ] && { ( sleep "$N_SLEEP"; : >"$NLOG/late" ) & sleep "$N_SLEEP"; : >"$NLOG/late"; }
 [ -n "${N_ERR-}" ] && printf '%s\n' "$N_ERR" >&2
+[ -n "${N_OUT-}" ] && printf '%s\n' "$N_OUT"
 exit "${N_EXIT:-0}"
 EOF
     chmod +x phone/bin/fake-notify
@@ -1199,6 +1213,13 @@ PY
     case "$(cat "$NLOG/payload")" in *"Not landed yet"*) bad "N3 sent a reminder that hasn't landed" ;; *) ok ;; esac
     file_has "N6 the day is recorded" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02" "2026-12-02"
     same "N6 nothing in the work tree" "$(git status --porcelain --ignored | grep -v '^?? reminders/')" ""
+    # marks more than 31 days old are removed when a day is recorded
+    sdir="$(git rev-parse --git-common-dir)/cg-reminders"
+    : >"$sdir/notified-2026-10-01"; : >"$sdir/notified-2026-11-15"
+    rm -f "$sdir/notified-2026-12-02"
+    expect "N6 send again after removing the mark" 0 "$REMIND" notify
+    [ ! -e "$sdir/notified-2026-10-01" ] && ok || bad "N6 an old mark was kept"
+    [ -e "$sdir/notified-2026-11-15" ] && ok || bad "N6 a recent mark was removed"
     rm -f "$NLOG/payload"
     expect "N6 once a day" 0 "$REMIND" notify
     same "N6 already sent" "$out" "already sent for 2026-12-02"
@@ -1224,6 +1245,10 @@ PY
     contains "N5 failure: the notifier's stderr" "push service refused the token"
     contains "N5 failure: says so" "not delivered: phone's notify send exited 3; nothing recorded"
     [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-05" ] && ok || bad "N5 a failure was recorded"
+    expect "N5 stdout and stderr filtered" 1 env N_EXIT=3 N_OUT="out $(printf '\033')[2J" N_ERR="err $(printf '\033')]0;x" "$REMIND" notify --date 2026-12-05
+    contains "N5 notifier stdout passed on" "out ?[2J"
+    contains "N5 notifier stderr passed on" "err ?]0;x"
+    lacks "N5 no raw escape" "$(printf '\033')"
     expect "N5 the next run sends again" 0 "$REMIND" notify --date 2026-12-05
     contains "N5 sent on the next run" "sent the reminders for 2026-12-05"
     # N3, N5: the timeout stops the notifier and everything it started
@@ -1235,6 +1260,12 @@ PY
     sleep 5
     [ ! -e "$NLOG/late" ] && ok || bad "N3 the notifier outlived the timeout"
     expect "N5 bad timeout value" 1 env CG_REMIND_NOTIFY_TIMEOUT=0 "$REMIND" notify --date 2026-12-07
+    expect "N5 timeout 00" 1 env CG_REMIND_NOTIFY_TIMEOUT=00 "$REMIND" notify --date 2026-12-07
+    contains "N5 timeout 00: refused" "CG_REMIND_NOTIFY_TIMEOUT must be a whole number of seconds"
+    # TERM first: a notifier that cleans up within the 2-second grace finishes its cleanup
+    rm -f "$NLOG/cleaned"
+    expect "N5 timeout with a TERM handler" 1 env N_TRAP=1 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-07
+    [ -e "$NLOG/cleaned" ] && ok || bad "N5 the notifier got no time to handle TERM"
     # a session worktree: notify still reads only the landed state
     git worktree add -q -b s1 "$T/nws-s1"
     ( cd "$T/nws-s1" && "$REMIND" done "$A" >/dev/null && out=$("$REMIND" notify --date 2026-12-08 2>&1) &&

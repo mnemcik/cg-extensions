@@ -579,7 +579,7 @@ tmp_list() {
   TMPLIST="$gd/cg-remind.$$.list"
   rm -f "$TMPLIST"
   ( set -C; : >"$TMPLIST" ) 2>/dev/null || die "cannot create $TMPLIST"
-  trap 'rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" "$TMPLIST.listing" "$TMPLIST.changed" "$TMPLIST.err" "$TMPLIST.timeout" "$TMPLIST.payload" ${TMPW:+"$TMPW"}' EXIT
+  trap 'rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" "$TMPLIST.listing" "$TMPLIST.changed" "$TMPLIST.err" "$TMPLIST.out" "$TMPLIST.timeout" "$TMPLIST.payload" ${TMPW:+"$TMPW"}' EXIT
 }
 
 # view_records: V/X lines for the view (R3): for each id, the session tree's
@@ -1555,6 +1555,10 @@ END {
   printf ",\"detail\":%s}\n", jstr(counts ? "counts" : "titles")
 }'
 
+# new_tmp FILE: an empty scratch file of our own, created under noclobber
+# (never through a link or onto an existing file); writes then append to it.
+new_tmp() { rm -f "$1"; ( set -C; : >"$1" ) 2>/dev/null || die "cannot create $1"; }
+
 # notify_state_dir: the local state folder (<git common dir>/cg-reminders),
 # created when missing; refused when it is a link or not a directory.
 notify_state_dir() {
@@ -1575,7 +1579,8 @@ NOTIFIER=""
 find_notifier() {
   local listing rc lines line tag name a b c errs="" found=""
   command -v cg >/dev/null 2>&1 || die "cannot look for a notifier: cg not found on PATH"
-  listing=$(cg --no-auto-update extension list --json </dev/null 2>"$TMPLIST.err"); rc=$?
+  new_tmp "$TMPLIST.err"
+  listing=$(cg --no-auto-update extension list --json </dev/null 2>>"$TMPLIST.err"); rc=$?
   if [ "$rc" -ne 0 ]; then
     die "cannot look for a notifier: cg extension list --json failed (exit $rc): $(head -c 2000 "$TMPLIST.err" | tr '\n' ' ')"
   fi
@@ -1592,7 +1597,7 @@ find_notifier() {
   $name declares notify send, but the built-in cg command $b takes it"
         elif [ -n "$c" ]; then errs="$errs
   $name declares notify send but isn't verified: $c"
-        else found="$found${found:+ }$name"; fi ;;
+        else case " $found " in *" $name "*) ;; *) found="$found${found:+ }$name" ;; esac; fi ;;
     esac
   done <<EOF
 $lines
@@ -1605,31 +1610,47 @@ EOF
 # send_payload FILE: runs `cg notify send` from the workspace root with FILE
 # on stdin; at most CG_REMIND_NOTIFY_TIMEOUT seconds (default 60), then its
 # process group is stopped. Sets SEND_RC (124 on timeout); the notifier's
-# stderr is in $TMPLIST.err.
-SEND_RC=0
+# stdout and stderr are in $TMPLIST.out and $TMPLIST.err.
+SEND_RC=0 SEND_PG="" SEND_WD=""
+# send_stop: on an interrupt, the notifier's and the watchdog's process groups
+# go too (job control keeps them out of the terminal's own group).
+send_stop() {
+  [ -z "$SEND_WD" ] || kill -KILL -- -"$SEND_WD" 2>/dev/null
+  [ -z "$SEND_PG" ] || kill -KILL -- -"$SEND_PG" 2>/dev/null
+}
 send_payload() {
-  local file=$1 limit=${CG_REMIND_NOTIFY_TIMEOUT:-60} pid wd
-  case "$limit" in ''|*[!0-9]*|0) die "CG_REMIND_NOTIFY_TIMEOUT must be a whole number of seconds of at least 1" ;; esac
-  rm -f "$TMPLIST.err" "$TMPLIST.timeout"
+  local file=$1 limit=${CG_REMIND_NOTIFY_TIMEOUT:-60} pid wd i
+  case "$limit" in ''|*[!0-9]*) limit=x ;; esac
+  if [ "$limit" = x ] || [ "${#limit}" -gt 5 ] || [ "$((10#$limit))" -lt 1 ]; then
+    die "CG_REMIND_NOTIFY_TIMEOUT must be a whole number of seconds, 1-99999"
+  fi
+  limit=$((10#$limit))
+  new_tmp "$TMPLIST.err"; new_tmp "$TMPLIST.out"; rm -f "$TMPLIST.timeout"
   # Job control: each background job gets its own process group, so the
   # timeout stops cg and the notifier it started together.
   set -m
-  cg --no-auto-update notify send <"$file" 2>"$TMPLIST.err" &
-  pid=$!
+  cg --no-auto-update notify send <"$file" >>"$TMPLIST.out" 2>>"$TMPLIST.err" &
+  pid=$!; SEND_PG=$pid
   ( trap 'exit 0' TERM
     sleep "$limit" & wait $!
-    : >"$TMPLIST.timeout"
-    kill -TERM -- -"$pid" 2>/dev/null; sleep 2; kill -KILL -- -"$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
-  wd=$!
+    ( set -C; : >"$TMPLIST.timeout" ) 2>/dev/null
+    kill -TERM -- -"$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  wd=$!; SEND_WD=$wd
+  trap 'send_stop; exit 130' INT HUP TERM
   wait "$pid" 2>/dev/null; SEND_RC=$?
   kill -TERM -- -"$wd" 2>/dev/null
   wait "$wd" 2>/dev/null
   set +m
-  if [ -e "$TMPLIST.timeout" ]; then
-    # whatever of the group outlived the TERM (a notifier that ignores it)
-    kill -KILL -- -"$pid" 2>/dev/null
+  # A notifier that exited 0 delivered, even if the limit was reached meanwhile.
+  if [ "$SEND_RC" -ne 0 ] && [ -e "$TMPLIST.timeout" ]; then
+    # cg went on TERM; the rest of the group gets up to 2 seconds to finish, then KILL
+    i=0
+    while [ "$i" -lt 2 ] && kill -0 -- -"$pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+    if kill -0 -- -"$pid" 2>/dev/null; then kill -KILL -- -"$pid" 2>/dev/null; fi
     SEND_RC=124
   fi
+  trap - INT HUP TERM
+  SEND_PG="" SEND_WD=""
 }
 
 # cg remind notify [--date D] [--force] [--counts] (N1-N8)
@@ -1659,14 +1680,22 @@ cmd_notify() {
   if [ -z "$payload" ]; then echo "nothing due on $day"; return 0; fi
   write_tmp "$TMPLIST.payload" "$payload"
   send_payload "$TMPLIST.payload"
+  # the notifier's output is data: control characters are shown as '?'
+  if [ -s "$TMPLIST.out" ]; then noctl <"$TMPLIST.out"; fi
   if [ -s "$TMPLIST.err" ]; then noctl <"$TMPLIST.err" >&2; fi
   if [ "$SEND_RC" -ne 0 ]; then
     if [ "$SEND_RC" -eq 124 ]; then die "not delivered: $NOTIFIER's notify send didn't finish within ${CG_REMIND_NOTIFY_TIMEOUT:-60} seconds; nothing recorded, the next run sends again"; fi
     die "not delivered: $NOTIFIER's notify send exited $SEND_RC; nothing recorded, the next run sends again"
   fi
   rm -f "$mark"
+  # marks of days more than 31 days before this one are no longer needed
+  local old f
+  old=$(calc add "$day" -31)
+  for f in "$sd"/notified-*; do
+    case "${f##*/notified-}" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) [ "${f##*/notified-}" \< "$old" ] && rm -f "$f" ;; esac
+  done
   ( set -C; printf '%s\n' "$day" >"$mark" ) 2>/dev/null || printf 'cg remind: delivered, but cannot record it in %s; the next run for %s sends again\n' "$mark" "$day" | noctl >&2
-  printf 'sent the reminders for %s to %s (%s)\n' "$day" "$NOTIFIER" "$(printf '%s' "$payload" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')"
+  printf 'sent the reminders for %s to %s (%s)\n' "$day" "$NOTIFIER" "$(printf '%s' "$payload" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')" | noctl
 }
 
 cmd_help() {
