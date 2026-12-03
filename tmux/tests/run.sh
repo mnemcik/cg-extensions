@@ -11,8 +11,9 @@ CONF="$(cd "$here/.." && pwd)/tmux.conf"
 T=$(mktemp -d "${TMPDIR:-/tmp}/cg-tmux-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 
-# A cg 2.0+ session running this suite must not change what the launcher sees.
-unset CG_WORKSPACE
+# The session running this suite (cg 2.0+, another Claude config folder, Warp)
+# must not change what the launcher sees.
+unset CG_WORKSPACE CLAUDE_CONFIG_DIR WARP_FOCUS_URL WARP_TERMINAL_SESSION_UUID WARP_CLIENT_VERSION WARP_CLI_AGENT_PROTOCOL_VERSION
 
 pass=0 fail=0
 ok()  { pass=$((pass + 1)); }
@@ -31,11 +32,17 @@ cat > "$T/agent" <<'A'
 for a in "$@"; do printf 'ARG[%s]\n' "$a"; done
 exit 7
 A
-# The fake tmux: answers -V with FAKE_TMUX_VERSION (default 3.4); otherwise records
-# its arguments one per line and exits 0.
+# The fake tmux: answers -V with FAKE_TMUX_VERSION (default 3.4), and
+# show-environment on server FAKE_TMUX_SERVER (default cg) with FAKE_TMUX_GLOBAL
+# (its global environment: a VAR=value or -VAR line; unset: no server); otherwise records its
+# arguments one per line and exits 0.
 cat > "$T/tmux" <<A
 #!/bin/sh
 if [ "\$1" = -V ]; then echo "tmux \${FAKE_TMUX_VERSION:-3.4}"; exit 0; fi
+if [ "\$3" = show-environment ]; then
+  [ -n "\${FAKE_TMUX_GLOBAL+x}" ] && [ "\$2" = "\${FAKE_TMUX_SERVER:-cg}" ] || { echo "no server running" >&2; exit 1; }
+  printf '%s\n' "\$FAKE_TMUX_GLOBAL"; exit 0
+fi
 for a in "\$@"; do printf '%s\n' "\$a"; done > "$T/tmux.args"
 exit 0
 A
@@ -90,6 +97,42 @@ tail_want=$(printf '%s\n' -c "$(cd "$T/my.work:space" && pwd)" -- env "CG_WORKSP
 # set but empty: nothing to pass
 ( env -u TMUX CG_WORKSPACE= CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" )
 [ -z "$(grep -x -- -e "$T/tmux.args")" ] && ok || bad "CG_WORKSPACE empty: -e must not be passed: $(cat "$T/tmux.args")"
+
+# --- CLAUDE_CONFIG_DIR: passed with -e like CG_WORKSPACE, after it ---
+( cd "$T/my.work:space" && env -u TMUX CLAUDE_CONFIG_DIR="$T/seat a" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" x )
+tail_want=$(printf '%s\n' -e "CLAUDE_CONFIG_DIR=$T/seat a" -c "$(cd "$T/my.work:space" && pwd)" -- "$T/agent" x)
+[ "$(sed -n '8,$p' "$T/tmux.args")" = "$tail_want" ] && ok || bad "CLAUDE_CONFIG_DIR set: tail args: $(sed -n '8,$p' "$T/tmux.args")"
+( env -u TMUX CG_WORKSPACE=/w CLAUDE_CONFIG_DIR=/s CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" )
+[ "$(sed -n 8,11p "$T/tmux.args")" = "$(printf '%s\n' -e CG_WORKSPACE=/w -e CLAUDE_CONFIG_DIR=/s)" ] && ok || bad "both set: want two -e: $(cat "$T/tmux.args")"
+# its own value wins over the server's
+( env -u TMUX CLAUDE_CONFIG_DIR=/s FAKE_TMUX_GLOBAL=CLAUDE_CONFIG_DIR=/other CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" )
+[ "$(sed -n '8,$p' "$T/tmux.args")" = "$(printf '%s\n' -e CLAUDE_CONFIG_DIR=/s -c "$PWD" -- "$T/agent")" ] && ok || bad "server has another: tail args: $(sed -n '8,$p' "$T/tmux.args")"
+# tmux before 3.2: both through env
+( env -u TMUX CG_WORKSPACE=/w CLAUDE_CONFIG_DIR=/s FAKE_TMUX_VERSION=3.1c CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" x )
+[ "$(sed -n '8,$p' "$T/tmux.args")" = "$(printf '%s\n' -c "$PWD" -- env CG_WORKSPACE=/w CLAUDE_CONFIG_DIR=/s "$T/agent" x)" ] && ok || bad "tmux 3.1, both: tail args: $(sed -n '8,$p' "$T/tmux.args")"
+# a value ending in ';' is escaped
+( env -u TMUX "CLAUDE_CONFIG_DIR=/s;" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" )
+[ "$(sed -n 9p "$T/tmux.args")" = 'CLAUDE_CONFIG_DIR=/s\;' ] && ok || bad "seat with trailing ';': want it escaped: $(sed -n 9p "$T/tmux.args")"
+# unset, and the server has none (or no server runs, or the server marks it removed): nothing added
+for g in unset "" "-CLAUDE_CONFIG_DIR" "CLAUDE_CONFIG_DIR_X=/y"; do
+  if [ "$g" = unset ]; then
+    ( env -u TMUX -u FAKE_TMUX_GLOBAL CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" x )
+  else
+    ( env -u TMUX FAKE_TMUX_GLOBAL="$g" CLAUDE_CONFIG_DIR= CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" x )
+  fi
+  [ "$(sed -n '8,$p' "$T/tmux.args")" = "$(printf '%s\n' -c "$PWD" -- "$T/agent" x)" ] && ok || bad "no seat, server '$g': tail args: $(sed -n '8,$p' "$T/tmux.args")"
+done
+# unset, but the server's global environment has one: the agent runs without it,
+# and the session drops it for later windows (a second command after new-session)
+( env -u TMUX FAKE_TMUX_GLOBAL=CLAUDE_CONFIG_DIR=/stray CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" x )
+name=$(sed -n 7p "$T/tmux.args")
+[ "$(sed -n '8,$p' "$T/tmux.args")" = "$(printf '%s\n' -c "$PWD" -- env -u CLAUDE_CONFIG_DIR "$T/agent" x ';' set-environment -t "=$name" -r CLAUDE_CONFIG_DIR)" ] && ok || bad "stray global seat: tail args: $(sed -n '8,$p' "$T/tmux.args")"
+( env -u TMUX CG_WORKSPACE=/w FAKE_TMUX_VERSION=3.1c FAKE_TMUX_GLOBAL=CLAUDE_CONFIG_DIR=/stray CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" )
+name=$(sed -n 7p "$T/tmux.args")
+[ "$(sed -n '8,$p' "$T/tmux.args")" = "$(printf '%s\n' -c "$PWD" -- env -u CLAUDE_CONFIG_DIR CG_WORKSPACE=/w "$T/agent" ';' set-environment -t "=$name" -r CLAUDE_CONFIG_DIR)" ] && ok || bad "stray global seat, tmux 3.1: tail args: $(sed -n '8,$p' "$T/tmux.args")"
+# the server asked is the one the session starts on
+( env -u TMUX CG_TMUX_SOCKET=other FAKE_TMUX_SERVER=other FAKE_TMUX_GLOBAL=CLAUDE_CONFIG_DIR=/stray CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" )
+[ "$(sed -n 2p "$T/tmux.args")|$(sed -n 11,12p "$T/tmux.args" | tr '\n' ' ')" = "other|env -u " ] && ok || bad "CG_TMUX_SOCKET=other: want the query on it: $(cat "$T/tmux.args")"
 
 # --- two launches in the same second get different session names ---
 n1=$( (env -u TMUX CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux" "$LAUNCH" launch -- "$T/agent" >/dev/null; sed -n 7p "$T/tmux.args") )
@@ -159,6 +202,47 @@ A
   got=$(cat "$T/agent.ws" 2>/dev/null)
   [ "$got" = unset ] && ok || bad "real tmux: a session on a server started with CG_WORKSPACE gets '$got', want 'unset'"
   tmux -L "$sock2" kill-server 2>/dev/null
+
+  # CLAUDE_CONFIG_DIR and Warp's tab variables on a server that is already
+  # running, started from a terminal with another config folder in its
+  # environment (as `setenv -g` or an older cg-tmux would leave it). The agent
+  # writes "<CLAUDE_CONFIG_DIR>|<WARP_FOCUS_URL>" to $T/seat.<its argument>.
+  cat > "$T/agent-seat" <<A
+#!/bin/sh
+printf '%s|%s' "\${CLAUDE_CONFIG_DIR-unset}" "\${WARP_FOCUS_URL-unset}" > "$T/seat.\$1.tmp" && mv "$T/seat.\$1.tmp" "$T/seat.\$1"
+sleep 30
+A
+  chmod +x "$T/agent-seat"
+  seat_of() { # seat_of <tag> <want>: wait for $T/seat.<tag>, compare
+    local i=0 got
+    while [ ! -e "$T/seat.$1" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    got=$(cat "$T/seat.$1" 2>/dev/null)
+    [ "$got" = "$2" ] && ok || bad "real tmux, $1: the agent sees '$got', want '$2'"
+  }
+  sock3="cg-tmux-test3-$$"
+  env -u TMUX CLAUDE_CONFIG_DIR="$T/stray" WARP_FOCUS_URL=tab0 tmux -L "$sock3" -f "$CONF" new-session -d -s base 'sleep 60'
+  env -u TMUX CLAUDE_CONFIG_DIR="$T/seat a" WARP_FOCUS_URL=tab1 CG_TMUX_SOCKET="$sock3" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux-detached" "$LAUNCH" launch -- "$T/agent-seat" a >/dev/null 2>&1
+  seat_of a "$T/seat a|tab1"
+  env -u TMUX WARP_FOCUS_URL=tab2 CG_TMUX_SOCKET="$sock3" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux-detached" "$LAUNCH" launch -- "$T/agent-seat" b >/dev/null 2>&1
+  seat_of b "unset|tab2"
+  sa=$(tmux -L "$sock3" ls -F '#{session_name}' | grep -v '^base$' | head -1)
+  sb=$(tmux -L "$sock3" ls -F '#{session_name}' | grep -v '^base$' | tail -1)
+  # windows the sessions open later (as a `tmux new-window` from inside would) keep each session's value
+  tmux -L "$sock3" new-window -t "=$sa:" "$T/agent-seat a2"
+  seat_of a2 "$T/seat a|tab1"
+  tmux -L "$sock3" new-window -t "=$sb:" "$T/agent-seat b2"
+  seat_of b2 "unset|tab2"
+  # reattaching from a terminal (a pty from script(1)) without CLAUDE_CONFIG_DIR and
+  # with another Warp tab: later windows keep the config folder and get the new tab
+  printf '#!/bin/sh\nexec env -u CLAUDE_CONFIG_DIR WARP_FOCUS_URL=tab3 TERM=xterm tmux -L "%s" attach -t "=%s" \\; new-window "%s a3" \\; detach-client\n' "$sock3" "$sa" "$T/agent-seat" > "$T/reattach"
+  chmod +x "$T/reattach"
+  if script --version 2>/dev/null | grep -q util-linux; then
+    script -qec "$T/reattach" /dev/null </dev/null >/dev/null 2>&1
+  else # BSD / macOS
+    script -q /dev/null "$T/reattach" </dev/null >/dev/null 2>&1
+  fi
+  seat_of a3 "$T/seat a|tab3"
+  tmux -L "$sock3" kill-server 2>/dev/null
 fi
 
 printf '%d passed, %d failed\n' "$pass" "$fail"
