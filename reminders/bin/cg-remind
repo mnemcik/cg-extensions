@@ -1571,17 +1571,24 @@ notify_state_dir() {
   if [ -L "$sd" ] || { [ -e "$sd" ] && [ ! -d "$sd" ]; }; then die "$sd is not a directory; refusing to use it"; fi
   [ -d "$sd" ] || ( umask 077; mkdir "$sd" ) 2>/dev/null || [ -d "$sd" ] || die "cannot create $sd"
   [ ! -L "$sd" ] || die "$sd is not a directory; refusing to use it"
-  # an existing folder is used only when it is the user's own, and is kept private;
-  # checked and changed through one entry (the folder entered), never by path again
+  # an existing folder is used only when it is the user's own, and is kept
+  # private; its owner and mode are checked and set through one entry (the
+  # folder entered), not by path. A folder of the user's own that lost its
+  # search bit gets the user's bits back first, so it can be entered.
+  if [ -d "$sd" ] && [ ! -L "$sd" ] && [ -O "$sd" ] && [ ! -x "$sd" ]; then chmod u+rwx "$sd" 2>/dev/null; fi
   local rc=0
-  ( CDPATH='' cd -P -- "$sd" 2>/dev/null && [ "$(pwd -P)" = "$sd" ] || exit 3
+  ( CDPATH='' cd -P -- "$sd" 2>/dev/null || exit 6
+    [ "$(pwd -P)" = "$sd" ] || exit 3
     [ -O . ] || exit 4
-    chmod 700 . 2>/dev/null && exit 0
-    # no Unix modes here (some mounts): refuse only a folder others can write to
-    [ -z "$(find . -maxdepth 0 \( -perm -g+w -o -perm -o+w \) 2>/dev/null)" ] || exit 5 ) || rc=$?
+    chmod 700 . 2>/dev/null
+    # some mounts ignore modes (chmod may even succeed): whatever chmod did,
+    # refuse a folder group or others can write to, or whose mode can't be read
+    w=$(find . -maxdepth 0 \( -perm -g+w -o -perm -o+w \) 2>/dev/null) || exit 5
+    [ -z "$w" ] || exit 5 ) || rc=$?
   case "$rc" in
     0) ;;
     3) die "$sd is not a directory; refusing to use it" ;;
+    6) die "cannot enter $sd; refusing to use it" ;;
     4) die "$sd is not owned by you; refusing to use it (remove it, or change its owner to you)" ;;
     *) die "cannot make $sd private (mode 700), and group or others can write to it; refusing to use it" ;;
   esac
@@ -1681,10 +1688,12 @@ send_payload() {
     group_stop "$pid" ) </dev/null >/dev/null 2>&1 &
   wd=$!; SEND_WD=$wd
   wait "$pid" 2>/dev/null; SEND_RC=$?; SEND_HOW=""
-  # cg still there after wait: the job was stopped, not finished (bash 5's
-  # wait returns on a stop, as on SIGTTIN when the notifier reads the terminal)
+  # wait returned a signal status and cg is still there: the job was stopped,
+  # not finished (bash 5's wait returns on a stop, as on SIGTTIN when the
+  # notifier reads the terminal; older bash, such as 3.2, waits for the limit).
+  # A cg that exited (status 128 or less) is reaped and never taken as stopped.
   local stopped=""
-  if kill -0 "$pid" 2>/dev/null; then stopped=1; fi
+  if [ "$SEND_RC" -gt 128 ] && kill -0 "$pid" 2>/dev/null; then stopped=1; fi
   if [ -e "$TMPLIST.timeout" ]; then
     # the limit was reached: let the watchdog finish the grace and the KILL;
     # whatever cg exited with after TERM, it is not a delivery
