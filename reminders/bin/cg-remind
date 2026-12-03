@@ -1611,44 +1611,57 @@ EOF
 # on stdin; at most CG_REMIND_NOTIFY_TIMEOUT seconds (default 60), then its
 # process group is stopped. Sets SEND_RC (124 on timeout); the notifier's
 # stdout and stderr are in $TMPLIST.out and $TMPLIST.err.
-SEND_RC=0 SEND_PG="" SEND_WD=""
-# send_stop: on an interrupt, the notifier's and the watchdog's process groups
-# go too (job control keeps them out of the terminal's own group).
+SEND_RC=0 SEND_PG="" SEND_WD="" SEND_LIMIT=60
+# send_stop CODE: on an interrupt, stop the notifier's group (TERM, then KILL
+# what is left a second later) and the watchdog's, then exit CODE. Job
+# control keeps both out of the terminal's own process group.
 send_stop() {
+  # bash would report the killed jobs on stderr: noise for a run that is ending
+  exec 2>/dev/null
   [ -z "$SEND_WD" ] || kill -KILL -- -"$SEND_WD" 2>/dev/null
-  [ -z "$SEND_PG" ] || kill -KILL -- -"$SEND_PG" 2>/dev/null
+  if [ -n "$SEND_PG" ]; then
+    kill -TERM -- -"$SEND_PG" 2>/dev/null
+    sleep 1
+    if kill -0 -- -"$SEND_PG" 2>/dev/null; then kill -KILL -- -"$SEND_PG" 2>/dev/null; fi
+  fi
+  exit "$1"
 }
 send_payload() {
-  local file=$1 limit=${CG_REMIND_NOTIFY_TIMEOUT:-60} pid wd i
+  local file=$1 limit=${CG_REMIND_NOTIFY_TIMEOUT:-60} pid wd
   case "$limit" in ''|*[!0-9]*) limit=x ;; esac
   if [ "$limit" = x ] || [ "${#limit}" -gt 5 ] || [ "$((10#$limit))" -lt 1 ]; then
     die "CG_REMIND_NOTIFY_TIMEOUT must be a whole number of seconds, 1-99999"
   fi
-  limit=$((10#$limit))
+  limit=$((10#$limit)); SEND_LIMIT=$limit
   new_tmp "$TMPLIST.err"; new_tmp "$TMPLIST.out"; rm -f "$TMPLIST.timeout"
+  # set before the jobs start, so no interrupt can leave one behind
+  trap 'send_stop 130' INT; trap 'send_stop 129' HUP; trap 'send_stop 143' TERM
   # Job control: each background job gets its own process group, so the
   # timeout stops cg and the notifier it started together.
   set -m
   cg --no-auto-update notify send <"$file" >>"$TMPLIST.out" 2>>"$TMPLIST.err" &
   pid=$!; SEND_PG=$pid
+  # The watchdog: at the limit, if anything of the group is still running,
+  # mark the timeout, TERM the group, and KILL what is left 2 seconds later.
   ( trap 'exit 0' TERM
     sleep "$limit" & wait $!
+    kill -0 -- -"$pid" 2>/dev/null || exit 0
     ( set -C; : >"$TMPLIST.timeout" ) 2>/dev/null
-    kill -TERM -- -"$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    kill -TERM -- -"$pid" 2>/dev/null
+    sleep 2
+    if kill -0 -- -"$pid" 2>/dev/null; then kill -KILL -- -"$pid" 2>/dev/null; fi ) </dev/null >/dev/null 2>&1 &
   wd=$!; SEND_WD=$wd
-  trap 'send_stop; exit 130' INT HUP TERM
   wait "$pid" 2>/dev/null; SEND_RC=$?
-  kill -TERM -- -"$wd" 2>/dev/null
-  wait "$wd" 2>/dev/null
-  set +m
-  # A notifier that exited 0 delivered, even if the limit was reached meanwhile.
-  if [ "$SEND_RC" -ne 0 ] && [ -e "$TMPLIST.timeout" ]; then
-    # cg went on TERM; the rest of the group gets up to 2 seconds to finish, then KILL
-    i=0
-    while [ "$i" -lt 2 ] && kill -0 -- -"$pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
-    if kill -0 -- -"$pid" 2>/dev/null; then kill -KILL -- -"$pid" 2>/dev/null; fi
+  if [ -e "$TMPLIST.timeout" ]; then
+    # the limit was reached: let the watchdog finish the grace and the KILL;
+    # whatever cg exited with after TERM, it is not a delivery
+    wait "$wd" 2>/dev/null
     SEND_RC=124
+  else
+    kill -TERM -- -"$wd" 2>/dev/null
+    wait "$wd" 2>/dev/null
   fi
+  set +m
   trap - INT HUP TERM
   SEND_PG="" SEND_WD=""
 }
@@ -1684,13 +1697,15 @@ cmd_notify() {
   if [ -s "$TMPLIST.out" ]; then noctl <"$TMPLIST.out"; fi
   if [ -s "$TMPLIST.err" ]; then noctl <"$TMPLIST.err" >&2; fi
   if [ "$SEND_RC" -ne 0 ]; then
-    if [ "$SEND_RC" -eq 124 ]; then die "not delivered: $NOTIFIER's notify send didn't finish within ${CG_REMIND_NOTIFY_TIMEOUT:-60} seconds; nothing recorded, the next run sends again"; fi
+    if [ "$SEND_RC" -eq 124 ]; then die "not delivered: $NOTIFIER's notify send didn't finish within $SEND_LIMIT seconds; nothing recorded, the next run sends again"; fi
     die "not delivered: $NOTIFIER's notify send exited $SEND_RC; nothing recorded, the next run sends again"
   fi
   rm -f "$mark"
   # marks of days more than 31 days before this one are no longer needed
   local old f
-  old=$(calc add "$day" -31)
+  # counted from the earlier of the day and today: a run for a later day never removes recent marks
+  old=$day; [ "$TODAY" \< "$old" ] && old=$TODAY
+  old=$(calc add "$old" -31)
   for f in "$sd"/notified-*; do
     case "${f##*/notified-}" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) [ "${f##*/notified-}" \< "$old" ] && rm -f "$f" ;; esac
   done
