@@ -212,6 +212,28 @@ jobs:
         with:
           python-version: "3.x"
       - run: pip install jsonschema
+      # A released cg for the notify tests (they install a fake notifier extension and
+      # dispatch cg notify send): one pinned version, checked against its checksums.txt.
+      # Raise it only deliberately, never below 2.0.0.
+      - name: Install cg (pinned release)
+        env:
+          CG_VERSION: "2.0.0"
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in macOS) os=darwin ;; Linux) os=linux ;; *) echo "unsupported OS $RUNNER_OS" >&2; exit 1 ;; esac
+          case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; arm64|aarch64) arch=arm64 ;; *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;; esac
+          asset="consigliere_${CG_VERSION}_${os}_${arch}.tar.gz"
+          base="https://github.com/mnemcik/consigliere/releases/download/v${CG_VERSION}"
+          dir="$RUNNER_TEMP/cg"
+          mkdir -p "$dir" && cd "$dir"
+          curl -fsSL -o "$asset" "$base/$asset"
+          curl -fsSL -o checksums.txt "$base/checksums.txt"
+          grep -E "^[0-9a-f]{64}  ${asset}\$" checksums.txt >sum.txt
+          [ "$(wc -l <sum.txt)" -eq 1 ]
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
+          tar -xzf "$asset" cg
+          echo "$dir" >>"$GITHUB_PATH"
+          ./cg --no-auto-update --version
       - name: Run the cg remind test suite
         env:
           CG_REMIND_TEST_STRICT: "1"
