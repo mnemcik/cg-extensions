@@ -4,8 +4,9 @@
 #
 #   tests/run.sh
 #
-# The schema agreement check (L6) needs python3 with jsonschema; without it
-# that check is skipped and says so. CG_REMIND_TEST_STRICT=1 (set in CI)
+# The schema agreement check (L6) needs python3 with jsonschema, and the
+# notify checks against a fake notifier extension (N3-N8) cg 2.0+ on PATH;
+# without them those checks are skipped and say so. CG_REMIND_TEST_STRICT=1 (set in CI)
 # turns every skip into a failure.
 
 set -u
@@ -1078,6 +1079,287 @@ if command -v script >/dev/null 2>&1 && in_tty bash -c '[ -t 0 ] && [ -t 1 ]' >/
   [ ! -e "$T/startlog" ] && ok || bad "P2 started a session from a bare repository"
 else
   skip "P2 start in a terminal (needs script(1))"
+fi
+
+# ================================================================ N1-N8 notify
+# N1, N2 discovery: a fake cg prints a canned `cg extension list --json`.
+newrepo
+add_r "Notify me" --due 2026-12-01 --project web
+commit notify
+mkdir -p "$T/listbin"
+cat >"$T/listbin/cg" <<'EOF'
+#!/usr/bin/env bash
+while [ "${1#--}" != "$1" ]; do shift; done
+case "$1 ${2-}" in
+  "extension list")
+    [ -n "${FAKE_LIST_FAIL-}" ] && { echo "Error: .cg.json not found" >&2; exit 2; }
+    printf '%s\n' "$FAKE_LIST"; exit 0 ;;
+  "notify send") cat >"$FAKE_NOTIFY_LOG"; exit 0 ;;
+esac
+echo "Error: unexpected cg call: $*" >&2; exit 9
+EOF
+chmod +x "$T/listbin/cg"
+nl() { local l=$1; shift; env PATH="$T/listbin:$PATH" FAKE_NOTIFY_LOG="$T/fake-notify-log" FAKE_LIST="$l" "$REMIND" notify "$@"; }
+expect "N2 no extensions" 0 nl '[]'
+same "N2 no notifier says so" "$out" "no notifier installed"
+expect "N2 extensions but no notifier" 0 nl '[{"name":"shopping","version":"0.3.0","commands":[{"command":"shop add","binary":"cg-shop"}],"skills":[]},{"name":"other","commands":[{"command":"notify","binary":"x"},{"command":"notify sendx","binary":"x"}]}]'
+same "N2 only notify send counts" "$out" "no notifier installed"
+[ ! -e "$T/fake-notify-log" ] && ok || bad "N2 called a notifier that isn't one"
+expect "N1 a notifier among others" 0 nl '[{"name":"shopping","commands":[{"command":"shop add","binary":"cg-shop"}]},
+  {"name":"phone","version":"0.1.0","commands":[{"command":"notify send","binary":"phone-notify"}],"skills":[]}]'
+contains "N1 sends to it" "sent the reminders for 2026-12-02 to phone (1 reminder for 2026-12-02 (1 overdue))"
+[ -s "$T/fake-notify-log" ] && ok || bad "N1 the notifier got no payload"
+rm -f "$T/fake-notify-log" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02"
+# the same extension listed twice is one notifier
+expect "N1 one extension listed twice" 0 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p"}]},{"name":"phone","commands":[{"command":"notify send","binary":"p"}]}]'
+same "N1 listed twice: sends once" "$(printf '%s\n' "$out" | grep -c '^sent the reminders for 2026-12-02 to phone (')" 1
+rm -f "$T/fake-notify-log" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02"
+expect "N1 two notifiers" 1 nl '[{"name":"a","commands":[{"command":"notify send","binary":"p"}]},{"name":"b","commands":[{"command":"notify send","binary":"p"}]}]'
+contains "N1 two notifiers: names both" "more than one extension declares notify send: a b"
+# a raw control byte in the notifier's name never reaches the terminal
+expect "N1 name with a control byte" 0 nl "[{\"name\":\"ph$(printf '\033')[31mone\",\"commands\":[{\"command\":\"notify send\",\"binary\":\"p\"}]}]"
+contains "N1 name filtered" "to ph?[31mone ("
+lacks "N1 no raw escape" "$(printf '\033')"
+rm -f "$T/fake-notify-log" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02"
+expect "N2 unverified" 1 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p","unverified":"the binary is missing"}]}]'
+contains "N2 unverified: names it" "phone declares notify send but isn't verified: the binary is missing"
+expect "N2 shadowed" 1 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p","shadowedByBuiltin":"notify"}]}]'
+contains "N2 shadowed: names it" "the built-in cg command notify takes it"
+expect "N2 requirement unmet" 1 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p"}],"requirementUnmet":"phone needs cg >= 9.0.0; this is cg 2.0.0"}]'
+contains "N2 requirement: names it" "phone declares notify send but can't run: phone needs cg >= 9.0.0"
+expect "N2 ledger error" 1 nl '[{"name":"broken","commands":[],"ledgerError":"unexpected end of JSON input"}]'
+contains "N2 ledger: names it" "broken: its ledger can't be read (unexpected end of JSON input)"
+expect "N2 escaped strings" 1 nl '[{"name":"phone","commands":[{"command":"notify send","binary":"p","unverified":"a \"quoted\" \\ reason\u001b[31m"}]}]'
+contains "N2 escaped strings decoded" 'isn'"'"'t verified: a "quoted" \ reason?[31m'
+expect "N2 list fails" 1 env FAKE_LIST_FAIL=1 PATH="$T/listbin:$PATH" "$REMIND" notify
+contains "N2 list fails: says why" "cg extension list --json failed (exit 2): Error: .cg.json not found"
+expect "N2 not JSON" 1 nl 'a new cg version is available'
+contains "N2 not JSON: says so" "not a JSON array of extensions"
+expect "N2 cut-off JSON" 1 nl '[{"name":"phone","commands":[{"command":"notify send"'
+expect "N2 trailing data" 1 nl '[] []'
+expect "N2 cg missing" 1 env PATH="$T/nocg" "$REMIND" notify
+contains "N2 cg missing: says so" "cg not found on PATH"
+[ ! -e "$T/fake-notify-log" ] && ok || bad "N2 a broken notifier was called"
+expect "N3 unknown argument" 2 nl '[]' --all
+expect "N3 bad --date" 2 env PATH="$T/listbin:$PATH" FAKE_LIST='[]' "$REMIND" notify --date 2026-13-01
+expect "N3 empty --date" 2 env PATH="$T/listbin:$PATH" FAKE_LIST='[]' "$REMIND" notify --date ""
+
+# N3-N8 against a fake notifier extension installed with the real cg.
+cg_ok=""
+if command -v cg >/dev/null 2>&1; then
+  v=$(cg --no-auto-update --version 2>/dev/null | sed -n 's/^cg version \([0-9][0-9]*\)\..*/\1/p')
+  [ -n "$v" ] && [ "$v" -ge 2 ] && cg_ok=1
+fi
+if [ -n "$cg_ok" ]; then
+  ( export XDG_CONFIG_HOME="$T/cgconfig" HOME="$T/cghome" CONSIGLIERE_AUTO_UPDATE=0
+    unset CLAUDE_CODE_SESSION_ID CG_SESSION_ID
+    mkdir -p "$HOME" "$T/notifier-src/phone/bin" "$T/nlog"
+    cd "$T/notifier-src" && git init -q -b main
+    cat >phone/cg-extension.json <<'EOF'
+{ "manifest": 2, "name": "phone", "version": "0.0.1", "description": "A fake notifier for the cg remind tests",
+  "contributes": { "commands": [ { "command": "notify send", "binary": "fake-notify" } ] } }
+EOF
+    # records its stdin and environment; exits, sleeps and writes to stderr as told
+    cat >phone/bin/fake-notify <<'EOF'
+#!/usr/bin/env bash
+cat >"$NLOG/payload"
+{ printf 'pwd=%s\n' "$(pwd -P)"; printf 'command=%s\n' "${CG_COMMAND-}"; } >"$NLOG/env"
+# N_STOP: stop its whole process group, as a background job reading the terminal is stopped
+[ -n "${N_STOP-}" ] && { ps -o pgid= -p "$$" | tr -d ' ' >"$NLOG/stoppg"; kill -STOP 0; : >"$NLOG/late"; }
+# N_TRAP: on TERM, take a second to clean up, then record that it did
+[ -n "${N_TRAP-}" ] && { trap 'sleep 1; : >"$NLOG/cleaned"; exit 0' TERM; sleep 30 & wait $!; }
+# N_IGNORE: ignore TERM (only KILL stops it), and say so if it ever finishes
+[ -n "${N_IGNORE-}" ] && { trap '' TERM; sleep 8; : >"$NLOG/late"; }
+[ -n "${N_SLEEP-}" ] && { ( sleep "$N_SLEEP"; : >"$NLOG/late" ) & sleep "$N_SLEEP"; : >"$NLOG/late"; }
+[ -n "${N_ERR-}" ] && printf '%s\n' "$N_ERR" >&2
+[ -n "${N_OUT-}" ] && printf '%s\n' "$N_OUT"
+exit "${N_EXIT:-0}"
+EOF
+    chmod +x phone/bin/fake-notify
+    git add -A && git commit -q -m notifier
+    rm -rf "$T/nws"; mkdir "$T/nws"; cd "$T/nws" && git init -q -b main
+    cg --no-auto-update init </dev/null >/dev/null 2>&1 || bad "N8 cg init failed"
+    git add -A && git commit -q -m init
+    export NLOG="$T/nlog"
+    expect "N2 real cg: no notifier" 0 "$REMIND" notify
+    same "N2 real cg: says so" "$out" "no notifier installed"
+    cg --no-auto-update extension install "$T/notifier-src" --path phone </dev/null >/dev/null 2>&1 || bad "N8 installing the fake notifier failed"
+    git add -A && git commit -q -m phone
+    expect "N3 nothing due" 0 "$REMIND" notify
+    same "N3 nothing due: says so" "$out" "nothing due on 2026-12-02"
+    [ ! -e "$NLOG/payload" ] && ok || bad "N3 called the notifier with nothing due"
+    add_r "Delete the \"rollback\" copy" --due 2026-11-30 --project project-a; A=$ID
+    add_r "Water the plants" --due today --area garden --area home; B=$ID
+    add_r "Later" --due 2026-12-20 --project p
+    add_r "Done already" --due 2026-11-01 --project p; "$REMIND" done "$ID" >/dev/null
+    git add -A reminders && git commit -q -m reminders
+    add_r "Not landed yet" --due 2026-11-29 --project p
+    expect "N3 send" 0 "$REMIND" notify
+    same "N3 send: says so" "$out" "sent the reminders for 2026-12-02 to phone (2 reminders for 2026-12-02 (1 overdue))"
+    same "N3 runs in the workspace root" "$(sed -n 1p "$NLOG/env")" "pwd=$(pwd -P)"
+    same "N1 through cg notify send" "$(sed -n 2p "$NLOG/env")" "command=notify send"
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$NLOG/payload" "$A" "$B" <<'PY' && ok || bad "N4 titles payload: $(cat "$NLOG/payload")"
+import json, sys
+p = json.load(open(sys.argv[1])); a, b = sys.argv[2], sys.argv[3]
+assert p == {
+  "interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-02",
+  "title": "2 reminders for 2026-12-02 (1 overdue)",
+  "text": 'overdue 2d  Delete the "rollback" copy  (project-a)\ndue today  Water the plants  (areas garden, home)',
+  "items": [
+    {"id": a, "summary": 'Delete the "rollback" copy', "due": "2026-11-30", "overdue_days": 2, "project": "project-a", "areas": []},
+    {"id": b, "summary": "Water the plants", "due": "2026-12-02", "overdue_days": 0, "project": None, "areas": ["garden", "home"]},
+  ],
+  "detail": "titles"}, p
+PY
+    else
+      skip "N4 payload check (needs python3)"
+    fi
+    case "$(cat "$NLOG/payload")" in *"Not landed yet"*) bad "N3 sent a reminder that hasn't landed" ;; *) ok ;; esac
+    file_has "N6 the day is recorded" "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-02" "2026-12-02"
+    same "N6 nothing in the work tree" "$(git status --porcelain --ignored | grep -v '^?? reminders/')" ""
+    # marks more than 31 days old are removed when a day is recorded
+    sdir="$(git rev-parse --git-common-dir)/cg-reminders"
+    : >"$sdir/notified-2026-10-01"; : >"$sdir/notified-2026-11-15"
+    rm -f "$sdir/notified-2026-12-02"
+    expect "N6 send again after removing the mark" 0 "$REMIND" notify
+    [ ! -e "$sdir/notified-2026-10-01" ] && ok || bad "N6 an old mark was kept"
+    [ -e "$sdir/notified-2026-11-15" ] && ok || bad "N6 a recent mark was removed"
+    # a run for a far later day never removes today's mark
+    expect "N6 far later day" 0 "$REMIND" notify --date 2027-02-15
+    [ -e "$sdir/notified-2026-12-02" ] && ok || bad "N6 a far later day removed today's mark"
+    [ -e "$sdir/notified-2026-11-15" ] && ok || bad "N6 a far later day removed a recent mark"
+    rm -f "$NLOG/payload"
+    expect "N6 once a day" 0 "$REMIND" notify
+    same "N6 already sent" "$out" "already sent for 2026-12-02"
+    [ ! -e "$NLOG/payload" ] && ok || bad "N6 sent twice in a day"
+    expect "N6 --force" 0 "$REMIND" notify --force --counts
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$NLOG/payload" <<'PY' && ok || bad "N4 counts payload: $(cat "$NLOG/payload")"
+import json, sys
+p = json.load(open(sys.argv[1]))
+assert p == {"interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-02",
+  "title": "2 reminders for 2026-12-02 (1 overdue)", "text": "2 due, 1 overdue", "detail": "counts"}, p
+PY
+    else
+      skip "N4 counts payload check (needs python3)"
+    fi
+    case "$(cat "$NLOG/payload")" in *"$A"*|*project-a*|*rollback*) bad "N4 counts leaks titles, ids or projects" ;; *) ok ;; esac
+    # N6: overdue items are in every later day's payload
+    expect "N6 a later day" 0 "$REMIND" notify --date 2026-12-04
+    contains "N6 later day title" "2 reminders for 2026-12-04 (2 overdue)"
+    case "$(cat "$NLOG/payload")" in *'"overdue_days":4'*) ok ;; *) bad "N6 overdue counted from the day: $(cat "$NLOG/payload")" ;; esac
+    # N5: a failed delivery records nothing and passes on the notifier's stderr
+    expect "N5 failure" 1 env N_EXIT=3 N_ERR="push service refused the token" "$REMIND" notify --date 2026-12-05
+    contains "N5 failure: the notifier's stderr" "push service refused the token"
+    contains "N5 failure: says so" "not delivered: phone's notify send exited 3; nothing recorded"
+    [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-05" ] && ok || bad "N5 a failure was recorded"
+    expect "N5 stdout and stderr filtered" 1 env N_EXIT=3 N_OUT="out $(printf '\033')[2J" N_ERR="err $(printf '\033')]0;x" "$REMIND" notify --date 2026-12-05
+    contains "N5 notifier stdout passed on" "out ?[2J"
+    contains "N5 notifier stderr passed on" "err ?]0;x"
+    lacks "N5 no raw escape" "$(printf '\033')"
+    expect "N5 the next run sends again" 0 "$REMIND" notify --date 2026-12-05
+    contains "N5 sent on the next run" "sent the reminders for 2026-12-05"
+    # N3, N5: the timeout stops the notifier and everything it started
+    rm -f "$NLOG/late"
+    expect "N5 timeout" 1 env N_SLEEP=4 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-06
+    contains "N5 timeout: says so" "didn't finish within 1 seconds; nothing recorded"
+    lacks "N5 timeout: no job-control noise" "Terminated"
+    [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-06" ] && ok || bad "N5 a timeout was recorded"
+    sleep 5
+    [ ! -e "$NLOG/late" ] && ok || bad "N3 the notifier outlived the timeout"
+    # an interrupted run stops the notifier and everything it started, and records nothing
+    rm -f "$NLOG/late"
+    rm -f "$NLOG/env"
+    env N_SLEEP=4 "$REMIND" notify --date 2026-12-11 >"$T/term-out" 2>&1 &
+    rpid=$!
+    # only once the notifier runs, so the TERM reaches the send and not an earlier step
+    i=0; while [ ! -e "$NLOG/env" ] && [ "$i" -lt 100 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+    [ -e "$NLOG/env" ] && ok || bad "N5 the notifier never started for the TERM test"
+    kill -TERM "$rpid" 2>/dev/null
+    wait "$rpid"; rc=$?
+    same "N5 TERM during the send: exit" "$rc" 143
+    same "N5 TERM during the send: no job reports" "$(cat "$T/term-out")" ""
+    [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-11" ] && ok || bad "N5 an interrupted run was recorded"
+    sleep 5
+    [ ! -e "$NLOG/late" ] && ok || bad "N5 the notifier outlived an interrupted run"
+    expect "N5 bad timeout value" 1 env CG_REMIND_NOTIFY_TIMEOUT=0 "$REMIND" notify --date 2026-12-07
+    expect "N5 timeout 00" 1 env CG_REMIND_NOTIFY_TIMEOUT=00 "$REMIND" notify --date 2026-12-07
+    contains "N5 timeout 00: refused" "CG_REMIND_NOTIFY_TIMEOUT must be a whole number of seconds"
+    # TERM first: a notifier that cleans up within the 2-second grace finishes its cleanup
+    rm -f "$NLOG/cleaned"
+    expect "N5 timeout with a TERM handler" 1 env N_TRAP=1 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-07
+    [ -e "$NLOG/cleaned" ] && ok || bad "N5 the notifier got no time to handle TERM"
+    [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-07" ] && ok || bad "N5 a TERMed run was recorded"
+    # a notifier that ignores TERM is killed 2 seconds later: the limit is a hard bound
+    rm -f "$NLOG/late"
+    start=$(date +%s)
+    expect "N5 a notifier ignoring TERM" 1 env N_IGNORE=1 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-07
+    took=$(( $(date +%s) - start ))
+    # limit 1 s + grace 2 s + startup; a notifier never killed runs 8 s (whole seconds, so this bound is loose;
+    # the check for the late file below is what proves the KILL)
+    [ "$took" -le 7 ] && ok || bad "N5 a notifier ignoring TERM took ${took}s (limit 1s + 2s grace)"
+    sleep 6
+    [ ! -e "$NLOG/late" ] && ok || bad "N5 a notifier ignoring TERM was never killed"
+    expect "N5 normalized limit in the message" 1 env N_SLEEP=3 CG_REMIND_NOTIFY_TIMEOUT=0001 "$REMIND" notify --date 2026-12-07
+    contains "N5 normalized limit" "within 1 seconds"
+    # a notifier stopped mid-run (SIGTTIN on a terminal read): not delivered, its group stopped.
+    # bash 5's wait returns on the stop; older bash (3.2) may wait for the limit.
+    rm -f "$NLOG/late" "$NLOG/stoppg"
+    expect "N5 a stopped notifier" 1 env N_STOP=1 CG_REMIND_NOTIFY_TIMEOUT=2 "$REMIND" notify --date 2026-12-13
+    if [ "$(bash -c 'echo "${BASH_VERSINFO[0]}"')" -ge 5 ]; then
+      contains "N5 a stopped notifier: said so" "was stopped before it finished"
+    else
+      case "$out" in *"was stopped before it finished"*|*"within 2 seconds"*) ok ;; *) bad "N5 a stopped notifier: neither stopped nor the limit: $out" ;; esac
+    fi
+    [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-13" ] && ok || bad "N5 a stopped notifier was recorded"
+    sleep 1
+    # the notifier runs in cg's process group: that whole group must be gone
+    spg=$(cat "$NLOG/stoppg" 2>/dev/null); mypg=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+    if [ -n "$spg" ] && [ -n "$mypg" ] && [ "$spg" != "$mypg" ] && ! kill -0 -- -"$spg" 2>/dev/null && [ ! -e "$NLOG/late" ]; then ok
+    else
+      bad "N5 a stopped notifier was left behind (group ${spg:-?}, the tests' own ${mypg:-?})"
+      # never the tests' own group
+      [ -z "$spg" ] || [ -z "$mypg" ] || [ "$spg" = "$mypg" ] || kill -KILL -- -"$spg" 2>/dev/null
+    fi
+    # a session worktree: notify still reads only the landed state
+    git worktree add -q -b s1 "$T/nws-s1"
+    ( cd "$T/nws-s1" && "$REMIND" done "$A" >/dev/null && out=$("$REMIND" notify --date 2026-12-08 2>&1) &&
+      case "$out" in *"sent the reminders for 2026-12-08"*) ;; *) echo "$out"; exit 1 ;; esac ) || bad "N3 notify in a worktree"
+    case "$(cat "$NLOG/payload")" in *"$A"*) ok ;; *) bad "N3 a session's unlanded done hid a landed reminder" ;; esac
+    git worktree remove --force "$T/nws-s1"
+    # invalid landed files are skipped and said so (L3)
+    printf -- '---\nschema: 1\nsummary: "Broken"\nstatus: needs-action\ndue: 2026-11-01\n---\n' >reminders/2026-12-02-broken-abcdef.md
+    git add reminders/2026-12-02-broken-abcdef.md && git commit -q -m broken
+    expect "L3 notify skips invalid" 0 "$REMIND" notify --date 2026-12-09
+    contains "L3 notify says so" "1 invalid reminder skipped; run cg remind lint"
+    case "$(cat "$NLOG/payload")" in *Broken*) bad "L3 notify sent an invalid reminder" ;; *) ok ;; esac
+    # the local state folder must be a real folder
+    sd="$(git rev-parse --git-common-dir)/cg-reminders"
+    mv "$sd" "$T/moved-state" && ln -s "$T/moved-state" "$sd"
+    expect "N6 state folder a link" 1 "$REMIND" notify --date 2026-12-10
+    contains "N6 state folder a link: refused" "is not a directory; refusing to use it"
+    rm "$sd" && mv "$T/moved-state" "$sd"
+    # an existing state folder is kept private
+    chmod 777 "$sd"
+    expect "N6 state folder mode" 0 "$REMIND" notify --date 2026-12-14
+    case "$(ls -ld "$sd")" in drwx------*) ok ;; *) bad "N6 state folder not set to mode 700: $(ls -ld "$sd")" ;; esac
+    # one of the user's own that lost its search bit is repaired, not refused
+    # (root can always enter, so this checks nothing there)
+    if [ "$(id -u)" != 0 ]; then
+      chmod 600 "$sd"
+      expect "N6 state folder without search bit" 0 "$REMIND" notify --date 2026-12-15
+      contains "N6 state folder without search bit: sent" "sent the reminders for 2026-12-15"
+      case "$(ls -ld "$sd")" in drwx------*) ok ;; *) chmod 700 "$sd"; bad "N6 state folder not repaired: $(ls -ld "$sd")" ;; esac
+      [ -e "$sd/notified-2026-12-15" ] && ok || bad "N6 repaired state folder: no mark written"
+    fi
+    # no landed state at all
+    rm -rf "$T/nws2"; mkdir "$T/nws2"; cp .cg.json "$T/nws2/"; cp -R .cg "$T/nws2/" 2>/dev/null
+    ( cd "$T/nws2" && git init -q -b main && out=$("$REMIND" notify 2>&1); rc=$?
+      [ "$rc" -eq 1 ] && case "$out" in *"no landed state to read"*) exit 0 ;; esac; echo "rc $rc: $out"; exit 1 ) || bad "N3 no landed ref"
+  ) || bad "N3-N8 real cg block failed"
+else
+  skip "N3-N8 with a fake notifier extension (needs cg 2.0+ on PATH)"
 fi
 
 # ================================================================ a large landed store

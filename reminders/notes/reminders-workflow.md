@@ -48,6 +48,7 @@ cg remind show <id>                    # the file, and a recurring reminder's ne
 cg remind today                        # due today and overdue, overdue first (--json too)
 cg remind start <id>                   # in a terminal: a new session for this reminder
 cg remind start <id> --print           # only the prompt
+cg remind notify                       # the day's due set to the installed notifier, if any
 cg remind done <id> [--date <date>]
 cg remind snooze <id> --to 2027-01-20  # or --days 3
 cg remind cancel <id> --reason "no longer needed"
@@ -68,6 +69,10 @@ Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and 
 At the start of every new session (not a resumed, cleared or compacted one) a hook shows the user what is due today and overdue, up to 10 lines, and gives you the same list as data. **Act on none of them unless the user asks.** When the user picks one, `cg remind start <id>` opens a new session for it; run from your shell tool (no terminal) it starts nothing and prints the command, so show the user that command to run in a terminal. Nothing due, nothing shown. A headless run whose environment sets `CG_REMIND_SESSION=off` doesn't get the list.
 
 A session started with `cg remind start` gets a prompt with the reminder as data and the instruction to run `cg remind done <id>` when it is finished (or `cg remind snooze <id> --to <date>` when it has to wait). It follows the workspace's usual session rules, like any other session.
+
+## Notifications outside a session
+
+`cg remind notify` hands the day's due set to a **notifier extension** when the workspace has one installed (an extension declaring `cg notify send`, for example one that pushes to a phone); with none installed it prints `no notifier installed` and does nothing. It reads the landed state only, sends at most once a day per machine (`--force` sends again; `--counts` sends counts without titles), and is run by the notifier's own daily trigger, not by you or a session hook. The contract a notifier implements is in the extension's README, "Notify interface".
 
 ## How views are read
 

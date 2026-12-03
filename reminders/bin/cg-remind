@@ -9,14 +9,14 @@
 # the landed state (read through git, never checked out) with this session's
 # own changes on top.
 #
-# Portable bash 3.2+ with POSIX awk/sed/sort, git and od only (macOS and
+# Portable bash 3.2+ with POSIX awk/sed/sort/find/cksum, git and od only (macOS and
 # Linux). Dates are integer day numbers computed in awk; no date(1) flags.
 
 set -u
 LC_ALL=C
 export LC_ALL
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 US=$'\037'
 
 # Messages can carry file names and values from the workspace: control bytes are shown as '?'.
@@ -579,15 +579,19 @@ tmp_list() {
   TMPLIST="$gd/cg-remind.$$.list"
   rm -f "$TMPLIST"
   ( set -C; : >"$TMPLIST" ) 2>/dev/null || die "cannot create $TMPLIST"
-  trap 'rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" "$TMPLIST.listing" "$TMPLIST.changed" ${TMPW:+"$TMPW"}' EXIT
+  trap 'rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" "$TMPLIST.listing" "$TMPLIST.changed" "$TMPLIST.err" "$TMPLIST.out" "$TMPLIST.timeout" "$TMPLIST.payload" ${TMPW:+"$TMPW"}' EXIT
 }
 
 # view_records: V/X lines for the view (R3): for each id, the session tree's
 # file when it differs from its version at the merge base of HEAD and the
-# landed ref, else the landed ref's file.
+# landed ref, else the landed ref's file. With LANDED_ONLY set (notify, N3):
+# the landed ref's files only, never the session tree's.
+LANDED_ONLY=""
 view_records() {
   local changed="" batch="" files=() f listing="" tree st un
-  if [ -n "$BASE" ]; then
+  if [ -n "$LANDED_ONLY" ]; then
+    :
+  elif [ -n "$BASE" ]; then
     st=$(git -c core.quotePath=false diff --name-status --no-renames "$BASE" -- reminders/ 2>/dev/null) || return 1
     un=$(git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null) || return 1
     # every path the session changed, deleted ones included: they hide the landed version (R3)
@@ -1437,6 +1441,334 @@ cmd_start() {
   exec cg start ${agent[@]+"${agent[@]}"} "$prompt"
 }
 
+# ---------------------------------------------------------------- notify (N1-N8)
+# EXTLIST_PROG reads `cg extension list --json` (an array of extension
+# objects) and prints, per extension, one line (fields separated by \037):
+#   L name ledgerError          the extension's ledger can't be read
+#   N name requirementUnmet shadowedByBuiltin unverified
+#                               it declares the command "notify send"
+# and a last line "OK" when the whole input parsed as such an array. Strings
+# are decoded only as far as messages need: \uXXXX and control escapes
+# become '?'.
+EXTLIST_PROG='
+BEGIN { RS = "\001"; SEP = "\037" }
+{ s = s $0 }
+function jdec(t,   o, c, i) {
+  o = ""
+  for (i = 1; i <= length(t); i++) {
+    c = substr(t, i, 1)
+    if (c != "\\") { o = o c; continue }
+    c = substr(t, ++i, 1)
+    if (c == "\"" || c == "\\" || c == "/") o = o c
+    else if (c == "u") { o = o "?"; i += 4 }
+    else o = o "?"
+  }
+  return o
+}
+END {
+  n = length(s); i = 1; d = 0; bad = 0
+  while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
+  if (substr(s, i, 1) != "[") { print "BAD"; exit }
+  while (i <= n) {
+    c = substr(s, i, 1)
+    if (c == "\"") {
+      j = i + 1; t = ""
+      while (j <= n) { ch = substr(s, j, 1); if (ch == "\\") { t = t substr(s, j, 2); j += 2; continue }; if (ch == "\"") break; t = t ch; j++ }
+      if (j > n) { bad = 1; break }
+      i = j + 1; t = jdec(t)
+      if (ty[d] == "o" && want[d]) { key[d] = t; want[d] = 0; continue }
+      # string values: d 2 is an extension, d 4 one of its commands
+      if (d == 2 && ty[1] == "a" && ty[2] == "o") {
+        if (key[2] == "name") name = t
+        else if (key[2] == "ledgerError") lerr = t
+        else if (key[2] == "requirementUnmet") req = t
+      } else if (d == 4 && ty[3] == "a" && key[2] == "commands" && ty[4] == "o") {
+        if (key[4] == "command") cmd = t
+        else if (key[4] == "shadowedByBuiltin") sh = t
+        else if (key[4] == "unverified") un = t
+      }
+      continue
+    }
+    if (c == "{" || c == "[") {
+      d++; ty[d] = (c == "{" ? "o" : "a"); want[d] = (c == "{"); key[d] = ""
+      if (d == 2) { name = ""; lerr = ""; req = ""; nc = 0 }
+      if (d == 4) { cmd = ""; sh = ""; un = "" }
+    } else if (c == "}" || c == "]") {
+      if ((c == "}") != (ty[d] == "o")) { bad = 1; break }
+      if (d == 4 && ty[4] == "o" && cmd == "notify send") { C[++nc] = sh SEP un }
+      if (d == 2 && ty[2] == "o") {
+        if (lerr != "") print "L" SEP name SEP lerr
+        for (k = 1; k <= nc; k++) print "N" SEP name SEP req SEP C[k]
+      }
+      d--
+      if (d == 0) { i++; break }
+    } else if (c == "," && ty[d] == "o") want[d] = 1
+    else if (c == ":" && ty[d] == "o") want[d] = 0
+    i++
+  }
+  while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
+  if (bad || d != 0 || i <= n) { print "BAD"; exit }
+  print "OK"
+}'
+
+# NOTIFY_PROG: the cg-notify v1 payload (N4) from the view's V lines, for day
+# ENVIRON["D"]; prints nothing when nothing is due. ENVIRON["COUNTS"] set:
+# counts only.
+NOTIFY_PROG='
+BEGIN { SEP = "\037"; FS = SEP; D = ENVIRON["D"]; dn0 = sdn(D); n = 0 }
+$1 == "V" && $5 == "needs-action" && $6 != "" && $6 <= D {
+  n++; id[n] = $2; due[n] = $6; pr[n] = $7; ar[n] = $8; su[n] = $16
+  over[n] = dn0 - sdn($6); key[n] = $6 SEP $2
+}
+END {
+  if (!n) exit
+  # insertion sort by due date, then id: overdue first, oldest first
+  for (i = 2; i <= n; i++) {
+    k = key[i]; a1 = id[i]; a2 = due[i]; a3 = pr[i]; a4 = ar[i]; a5 = su[i]; a6 = over[i]
+    for (j = i - 1; j >= 1 && key[j] > k; j--) { key[j + 1] = key[j]; id[j + 1] = id[j]; due[j + 1] = due[j]; pr[j + 1] = pr[j]; ar[j + 1] = ar[j]; su[j + 1] = su[j]; over[j + 1] = over[j] }
+    key[j + 1] = k; id[j + 1] = a1; due[j + 1] = a2; pr[j + 1] = a3; ar[j + 1] = a4; su[j + 1] = a5; over[j + 1] = a6
+  }
+  no = 0; for (i = 1; i <= n; i++) if (over[i] > 0) no++
+  title = n " reminder" (n == 1 ? "" : "s") " for " D (no ? " (" no " overdue)" : "")
+  counts = (ENVIRON["COUNTS"] != "")
+  # jt: the JSON string of text, its lines joined with \n by concatenation
+  # (values hold no control characters; jstr escapes quotes and backslashes)
+  if (counts) jt = jstr(n " due" (no ? ", " no " overdue" : ""))
+  else {
+    jt = ""
+    for (i = 1; i <= n; i++) {
+      where = pr[i]; if (ar[i] != "") { a = ar[i]; gsub(/,/, ", ", a); where = where (where != "" ? "; " : "") "areas " a }
+      l = jstr((over[i] > 0 ? "overdue " over[i] "d" : "due today") "  " su[i] (where != "" ? "  (" where ")" : ""))
+      jt = jt (i > 1 ? "\\n" : "") substr(l, 2, length(l) - 2)
+    }
+    jt = "\"" jt "\""
+  }
+  printf "{\"interface\":\"cg-notify\",\"version\":1,\"sender\":\"reminders\",\"date\":%s,\"title\":%s,\"text\":%s", jstr(D), jstr(title), jt
+  if (!counts) {
+    printf ",\"items\":["
+    for (i = 1; i <= n; i++) {
+      m = split(ar[i], al, ","); a = ""; for (j = 1; j <= m; j++) a = a (j > 1 ? "," : "") jstr(al[j])
+      printf "%s{\"id\":%s,\"summary\":%s,\"due\":%s,\"overdue_days\":%d,\"project\":%s,\"areas\":[%s]}", (i > 1 ? "," : ""), jstr(id[i]), jstr(su[i]), jstr(due[i]), over[i], (pr[i] != "" ? jstr(pr[i]) : "null"), a
+    }
+    printf "]"
+  }
+  printf ",\"detail\":%s}\n", jstr(counts ? "counts" : "titles")
+}'
+
+# new_tmp FILE: an empty scratch file of our own, created under noclobber
+# (never through a link or onto an existing file); writes then append to it.
+new_tmp() { rm -f "$1"; ( set -C; : >"$1" ) 2>/dev/null || die "cannot create $1"; }
+
+# notify_state_dir: the local state folder (<git common dir>/cg-reminders),
+# created mode 700 when missing. Refused when it is a link, not a directory, not
+# the user's own, can't be entered, or group or others can still write to it
+# after chmod 700 (some mounts ignore modes). A folder of the user's own that
+# lost its search bit gets the user's bits back (by path) before it is entered.
+notify_state_dir() {
+  local gd sd
+  gd=$(git rev-parse --git-common-dir 2>/dev/null) || die "cannot find the git directory"
+  gd=$(CDPATH='' cd -P -- "$gd" 2>/dev/null && pwd -P) || die "cannot enter the git directory"
+  sd="$gd/cg-reminders"
+  if [ -L "$sd" ] || { [ -e "$sd" ] && [ ! -d "$sd" ]; }; then die "$sd is not a directory; refusing to use it"; fi
+  [ -d "$sd" ] || ( umask 077; mkdir "$sd" ) 2>/dev/null || [ -d "$sd" ] || die "cannot create $sd"
+  [ ! -L "$sd" ] || die "$sd is not a directory; refusing to use it"
+  # the owner and mode are checked and set through the folder entered, not by path
+  local rc=0
+  if ! ( CDPATH='' cd -P -- "$sd" ) 2>/dev/null; then
+    [ -e "$sd" ] || die "cannot enter $sd; refusing to use it"
+    [ -O "$sd" ] || die "$sd is not owned by you; refusing to use it (remove it, or change its owner to you)"
+    # the user's own folder without its search bit: only owner bits are added
+    if [ -d "$sd" ] && [ ! -L "$sd" ]; then chmod u+rwx "$sd" 2>/dev/null; fi
+  fi
+  ( CDPATH='' cd -P -- "$sd" 2>/dev/null || exit 6
+    [ "$(pwd -P)" = "$sd" ] || exit 3
+    [ -O . ] || exit 4
+    chmod 700 . 2>/dev/null
+    # whatever chmod did, refuse a folder group or others can still write to
+    w=$(find . -prune \( -perm -g+w -o -perm -o+w \) -print 2>/dev/null) || exit 7
+    [ -z "$w" ] || exit 5 ) || rc=$?
+  case "$rc" in
+    0) ;;
+    3) die "$sd is not a directory; refusing to use it" ;;
+    6) die "cannot enter $sd; refusing to use it" ;;
+    4) die "$sd is not owned by you; refusing to use it (remove it, or change its owner to you)" ;;
+    7) die "cannot read the mode of $sd (find failed); refusing to use it" ;;
+    *) die "cannot make $sd private (mode 700), and group or others can write to it; refusing to use it" ;;
+  esac
+  printf '%s\n' "$sd"
+}
+
+# find_notifier: NOTIFIER is the name of the installed extension declaring
+# `notify send`, or empty when there is none; exits 1 when one is declared
+# but can't run, or when cg can't list the extensions (N1, N2).
+NOTIFIER=""
+find_notifier() {
+  local listing rc lines line tag name a b c errs="" found=""
+  command -v cg >/dev/null 2>&1 || die "cannot look for a notifier: cg not found on PATH"
+  new_tmp "$TMPLIST.err"
+  listing=$(cg --no-auto-update extension list --json </dev/null 2>>"$TMPLIST.err"); rc=$?
+  if [ "$rc" -ne 0 ]; then
+    die "cannot look for a notifier: cg extension list --json failed (exit $rc): $(head -c 2000 "$TMPLIST.err" | tr '\n' ' ')"
+  fi
+  lines=$(printf '%s\n' "$listing" | awk "$EXTLIST_PROG") || die "cannot read cg extension list --json (awk failed)"
+  [ "$(printf '%s\n' "$lines" | tail -n 1)" = OK ] || die "cannot read cg extension list --json: not a JSON array of extensions"
+  while IFS=$US read -r tag name a b c; do
+    case "$tag" in
+      L) errs="$errs
+  $name: its ledger can't be read ($a), so cg can't dispatch any extension command" ;;
+      N)
+        if [ -n "$a" ]; then errs="$errs
+  $name declares notify send but can't run: $a"
+        elif [ -n "$b" ]; then errs="$errs
+  $name declares notify send, but the built-in cg command $b takes it"
+        elif [ -n "$c" ]; then errs="$errs
+  $name declares notify send but isn't verified: $c"
+        else case " $found " in *" $name "*) ;; *) found="$found${found:+ }$name" ;; esac; fi ;;
+    esac
+  done <<EOF
+$lines
+EOF
+  [ -z "$errs" ] || die "the notifier can't run:$errs"
+  case "$found" in *' '*) die "more than one extension declares notify send: $found" ;; esac
+  NOTIFIER=$found
+}
+
+# send_payload FILE: runs `cg notify send` from the workspace root with FILE
+# on stdin; at most CG_REMIND_NOTIFY_TIMEOUT seconds (default 60), then its
+# process group is stopped. Sets SEND_RC and SEND_HOW (timeout, stopped or
+# empty when cg returned on its own); the notifier's
+# stdout and stderr are in $TMPLIST.out and $TMPLIST.err.
+SEND_RC=0 SEND_HOW="" SEND_PG="" SEND_WD="" SEND_LIMIT=60
+# group_stop PGID: TERM the process group, then KILL what is left of it after
+# up to 2 seconds (checked once a second).
+group_stop() {
+  local i=0
+  kill -TERM -- -"$1" 2>/dev/null || return 0
+  # a stopped member acts on TERM only once continued
+  kill -CONT -- -"$1" 2>/dev/null
+  while [ "$i" -lt 2 ] && kill -0 -- -"$1" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+  if kill -0 -- -"$1" 2>/dev/null; then kill -KILL -- -"$1" 2>/dev/null; fi
+  return 0
+}
+# send_stop CODE: on an interrupt, stop the watchdog's group and the
+# notifier's, then exit CODE. Job control keeps both out of the terminal's
+# own process group. A signal right after a fork, before its pid is stored,
+# finds the job in $!.
+send_stop() {
+  # bash would report the killed jobs on stderr: noise for a run that is ending
+  exec 2>/dev/null
+  local last
+  # bash 3.2 treats an unset $! as an error under set -u, even with ${!:-}
+  set +u; last=$!; set -u
+  if [ -z "$SEND_PG" ]; then SEND_PG=$last
+  elif [ -z "$SEND_WD" ] && [ "$last" != "$SEND_PG" ]; then SEND_WD=$last
+  fi
+  [ -z "$SEND_WD" ] || kill -KILL -- -"$SEND_WD" 2>/dev/null
+  [ -z "$SEND_PG" ] || group_stop "$SEND_PG"
+  exit "$1"
+}
+send_payload() {
+  local file=$1 limit=${CG_REMIND_NOTIFY_TIMEOUT:-60} pid wd
+  case "$limit" in ''|*[!0-9]*) limit=x ;; esac
+  if [ "$limit" = x ] || [ "${#limit}" -gt 5 ] || [ "$((10#$limit))" -lt 1 ]; then
+    die "CG_REMIND_NOTIFY_TIMEOUT must be a whole number of seconds, 1-99999"
+  fi
+  limit=$((10#$limit)); SEND_LIMIT=$limit
+  new_tmp "$TMPLIST.err"; new_tmp "$TMPLIST.out"; rm -f "$TMPLIST.timeout"
+  # set before the jobs start; send_stop finds a job forked but not yet stored in $!
+  trap 'send_stop 130' INT; trap 'send_stop 129' HUP; trap 'send_stop 143' TERM
+  # Job control: each background job gets its own process group, so the
+  # timeout stops cg and the notifier it started together.
+  set -m
+  cg --no-auto-update notify send <"$file" >>"$TMPLIST.out" 2>>"$TMPLIST.err" &
+  pid=$!; SEND_PG=$pid
+  # The watchdog: at the limit, if anything of the group is still running,
+  # mark the timeout and stop the group (TERM, up to 2 seconds, KILL).
+  ( trap 'exit 0' TERM
+    sleep "$limit" & wait $!
+    kill -0 -- -"$pid" 2>/dev/null || exit 0
+    ( set -C; : >"$TMPLIST.timeout" ) 2>/dev/null
+    group_stop "$pid" ) </dev/null >/dev/null 2>&1 &
+  wd=$!; SEND_WD=$wd
+  wait "$pid" 2>/dev/null; SEND_RC=$?; SEND_HOW=""
+  # wait returned a signal status and cg is still there: the job was stopped,
+  # not finished (bash 5's wait returns on a stop, as on SIGTTIN when the
+  # notifier reads the terminal; older bash, such as 3.2, waits for the limit).
+  # A cg that exited (status 128 or less) is reaped and never taken as stopped.
+  local stopped=""
+  if [ "$SEND_RC" -gt 128 ] && kill -0 "$pid" 2>/dev/null; then stopped=1; fi
+  if [ -e "$TMPLIST.timeout" ]; then
+    # the limit was reached: let the watchdog finish the grace and the KILL;
+    # whatever cg exited with after TERM, it is not a delivery
+    wait "$wd" 2>/dev/null
+    SEND_HOW=timeout
+  else
+    kill -TERM -- -"$wd" 2>/dev/null
+    wait "$wd" 2>/dev/null
+    # cg returned just as the limit was reached: the watchdog may have marked
+    # the timeout and been stopped before stopping the group. cg finished, so
+    # its own exit decides delivery; what is left of the group is stopped.
+    if [ -e "$TMPLIST.timeout" ]; then group_stop "$pid"; fi
+    # a stopped job didn't deliver: stop its group like at the limit
+    if [ -n "$stopped" ]; then
+      group_stop "$pid"
+      wait "$pid" 2>/dev/null
+      SEND_HOW=stopped
+    fi
+  fi
+  set +m
+  trap - INT HUP TERM
+  SEND_PG="" SEND_WD=""
+}
+
+# cg remind notify [--date D] [--force] [--counts] (N1-N8)
+cmd_notify() {
+  local day="" dayset="" force="" counts=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --date)   [ "$#" -ge 2 ] || usage_die "--date needs a value"; day=$2; dayset=1; shift 2 ;;
+      --force)  force=1; shift ;;
+      --counts) counts=1; shift ;;
+      *) usage_die "notify: unknown argument $1" ;;
+    esac
+  done
+  if [ -n "$dayset" ]; then day=$(resolve_date --date "$day") || exit $?; else day=$TODAY; fi
+  find_notifier
+  if [ -z "$NOTIFIER" ]; then echo "no notifier installed"; return 0; fi
+  local sd mark
+  sd=$(notify_state_dir) || exit 1
+  mark="$sd/notified-$day"
+  if [ -z "$force" ] && { [ -e "$mark" ] || [ -L "$mark" ]; }; then echo "already sent for $day"; return 0; fi
+  [ -n "$LANDED" ] || die "no landed state to read: $LANDED_REF doesn't exist here (cg remind notify reads only the landed state, and never fetches)"
+  LANDED_ONLY=1
+  load_view
+  report_invalid
+  local payload
+  payload=$(printf '%s\n' "$VIEW" | D="$day" COUNTS="$counts" awk "$AWK_LIB$NOTIFY_PROG") || die "cannot build the notification (awk failed)"
+  if [ -z "$payload" ]; then echo "nothing due on $day"; return 0; fi
+  write_tmp "$TMPLIST.payload" "$payload"
+  send_payload "$TMPLIST.payload"
+  # the notifier's output is data: control characters are shown as '?'
+  if [ -s "$TMPLIST.out" ]; then noctl <"$TMPLIST.out"; fi
+  if [ -s "$TMPLIST.err" ]; then noctl <"$TMPLIST.err" >&2; fi
+  if [ "$SEND_RC" -ne 0 ] || [ -n "$SEND_HOW" ]; then
+    if [ "$SEND_HOW" = stopped ]; then die "not delivered: $NOTIFIER's notify send was stopped before it finished (it may have read from the terminal); nothing recorded, the next run sends again"; fi
+    if [ "$SEND_HOW" = timeout ]; then die "not delivered: $NOTIFIER's notify send didn't finish within $SEND_LIMIT seconds; nothing recorded, the next run sends again"; fi
+    die "not delivered: $NOTIFIER's notify send exited $SEND_RC; nothing recorded, the next run sends again"
+  fi
+  rm -f "$mark"
+  # marks of days more than 31 days before this one are no longer needed
+  local old f
+  # counted from the earlier of the day and today: a run for a later day never removes recent marks
+  old=$day; [ "$TODAY" \< "$old" ] && old=$TODAY
+  old=$(calc add "$old" -31)
+  for f in "$sd"/notified-*; do
+    case "${f##*/notified-}" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) [ "${f##*/notified-}" \< "$old" ] && rm -f "$f" ;; esac
+  done
+  ( set -C; printf '%s\n' "$day" >"$mark" ) 2>/dev/null || printf 'cg remind: delivered, but cannot record it in %s; the next run for %s sends again\n' "$mark" "$day" | noctl >&2
+  printf 'sent the reminders for %s to %s (%s)\n' "$day" "$NOTIFIER" "$(printf '%s' "$payload" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')" | noctl
+}
+
 cmd_help() {
   cat <<'EOF'
 cg remind — dated reminders in the workspace
@@ -1465,6 +1797,7 @@ Usage:
   cg remind today [--json]
   cg remind start <id> [--print] [-- <agent args>...]
   cg remind session-start
+  cg remind notify [--date <date>] [--force] [--counts]
   cg remind lint [--strict] | lint --staged
   cg remind version
 
@@ -1477,7 +1810,13 @@ for one reminder (through cg start, in the main worktree) when run in a
 terminal; --print prints its prompt only. session-start is the SessionStart
 hook's agenda; CG_REMIND_SESSION=off turns it off.
 
-Exit codes: 0 ok, 1 error, 2 usage.
+notify hands the due set of a day (default today), read from the landed
+state only, to the installed notifier extension (the one declaring
+cg notify send), once a day; --force sends again, --counts sends counts
+only. With no notifier installed it does nothing.
+
+Exit codes: 0 ok, 1 error, 2 usage; notify exits 130, 129 or 143 when
+interrupted (INT, HUP, TERM) while it waits for the notifier.
 EOF
 }
 
@@ -1486,7 +1825,7 @@ main() {
   case "$cmd" in
     help|-h|--help) cmd_help; return ;;
     version|--version) printf 'cg-remind %s\n' "$VERSION"; return ;;
-    add|done|snooze|cancel|edit|list|ls|show|lint|today|session-start|start) ;;
+    add|done|snooze|cancel|edit|list|ls|show|lint|today|session-start|start|notify) ;;
     *) usage_die "unknown command '$cmd'" ;;
   esac
   local a staged=""
@@ -1497,7 +1836,7 @@ main() {
     cd "$ROOT" || die "cannot enter $ROOT"
   else
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-    case "$cmd" in list|ls|show|lint|today|session-start|start) init_root read ;; *) init_root write ;; esac
+    case "$cmd" in list|ls|show|lint|today|session-start|start|notify) init_root read ;; *) init_root write ;; esac
   fi
   TODAY=$(today) || exit 1
   tmp_list
@@ -1514,6 +1853,7 @@ main() {
     today)   cmd_today "$@" ;;
     session-start) cmd_session_start "$@" ;;
     start)   cmd_start "$@" ;;
+    notify)  cmd_notify "$@" ;;
   esac
 }
 

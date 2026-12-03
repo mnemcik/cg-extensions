@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- **Added:** the notify interface: `cg remind notify [--date <date>] [--force] [--counts]` hands the due set of a day, read from the landed state only, to the installed notifier extension (the one declaring `cg notify send`) as a versioned JSON payload (`cg-notify` version 1) on stdin, waiting at most 60 seconds. Exit 0 from the notifier counts as delivered and is recorded once per day and machine under the git directory; any other result records nothing, so the next run sends again. With no notifier installed it prints `no notifier installed` and exits 0; a notifier that is declared but can't run is an error. A notifier that runs past the limit or is stopped before it finishes is stopped with its process group (`SIGTERM`, then `SIGKILL`) and not counted as delivered; an interrupt during the send does the same and exits 130, 129 or 143. The record lives in `<git common dir>/cg-reminders`, which is kept at mode 700 and refused when it isn't the user's own or stays writable by group or others. The contract is published in the README ("Notify interface").
+
 ## 0.2.0
 
 - **Added:** the session agenda: a `SessionStart` hook (`matcher: startup`) that shows what is due today and overdue, up to 10 lines, at the start of every new Claude Code session, and gives the same list to the agent as data; nothing when nothing is due; `CG_REMIND_SESSION=off` turns it off.
