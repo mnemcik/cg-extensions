@@ -225,8 +225,10 @@ A
   seat_of a "$T/seat a|tab1"
   env -u TMUX WARP_FOCUS_URL=tab2 CG_TMUX_SOCKET="$sock3" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux-detached" "$LAUNCH" launch -- "$T/agent-seat" b >/dev/null 2>&1
   seat_of b "unset|tab2"
-  sa=$(tmux -L "$sock3" ls -F '#{session_name}' | grep -v '^base$' | head -1)
-  sb=$(tmux -L "$sock3" ls -F '#{session_name}' | grep -v '^base$' | tail -1)
+  # each session by the agent it started, not by name order (names hold the time of day)
+  sess_of() { tmux -L "$sock3" list-panes -a -F '#{session_name}|#{pane_start_command}' | sed -n "s/^\([^|]*\)|.*agent-seat\"* $1\"*\$/\1/p" | head -1; }
+  sa=$(sess_of a) sb=$(sess_of b)
+  [ -n "$sa" ] && [ -n "$sb" ] && [ "$sa" != "$sb" ] && ok || bad "real tmux: sessions of agents a and b not found ('$sa', '$sb')"
   # windows the sessions open later (as a `tmux new-window` from inside would) keep each session's value
   tmux -L "$sock3" new-window -t "=$sa:" "$T/agent-seat a2"
   seat_of a2 "$T/seat a|tab1"
@@ -243,6 +245,29 @@ A
   fi
   seat_of a3 "$T/seat a|tab3"
   tmux -L "$sock3" kill-server 2>/dev/null
+
+  # A server that is already running picks up the bundled tmux.conf with
+  # source-file, without a restart, and sourcing it again adds nothing twice.
+  sock4="cg-tmux-test4-$$"
+  tmux -L "$sock4" -f /dev/null new-session -d -s t 'sleep 60'
+  ue0=$(tmux -L "$sock4" show -gv update-environment 2>/dev/null)
+  tf0=$(tmux -L "$sock4" show -gv terminal-features 2>/dev/null)
+  tmux -L "$sock4" source-file "$CONF" && tmux -L "$sock4" source-file "$CONF"
+  ue=$(tmux -L "$sock4" show -gv update-environment 2>/dev/null)
+  tf=$(tmux -L "$sock4" show -gv terminal-features 2>/dev/null)
+  for v in WARP_FOCUS_URL WARP_TERMINAL_SESSION_UUID WARP_CLIENT_VERSION WARP_CLI_AGENT_PROTOCOL_VERSION; do
+    n=$(printf '%s\n' "$ue" | grep -cx "$v")
+    [ "$n" = 1 ] && ok || bad "source-file twice: update-environment has $v $n times, want 1"
+  done
+  [ "$(printf '%s\n' "$ue" | grep -vx 'WARP_[A-Z_]*')" = "$ue0" ] && ok || bad "source-file: tmux's own update-environment entries changed: $ue"
+  [ "$(printf '%s\n' "$tf" | grep -cx '\*:RGB')" = 1 ] && ok || bad "source-file twice: terminal-features has *:RGB $(printf '%s\n' "$tf" | grep -cx '\*:RGB') times, want 1"
+  [ "$(printf '%s\n' "$tf" | grep -vx '\*:RGB')" = "$tf0" ] && ok || bad "source-file: tmux's own terminal-features entries changed: $tf"
+  # a session created after that takes the Warp variables from its client
+  rm -f "$T/seat.c"
+  env -u TMUX WARP_FOCUS_URL=tab4 CG_TMUX_SOCKET="$sock4" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux-detached" "$LAUNCH" launch -- "$T/agent-seat" c >/dev/null 2>&1
+  tmux -L "$sock4" new-window -t "=$(tmux -L "$sock4" list-panes -a -F '#{session_name}|#{pane_start_command}' | sed -n 's/^\([^|]*\)|.*agent-seat"* c"*$/\1/p' | head -1):" "$T/agent-seat c2"
+  seat_of c2 "unset|tab4"
+  tmux -L "$sock4" kill-server 2>/dev/null
 fi
 
 printf '%d passed, %d failed\n' "$pass" "$fail"
