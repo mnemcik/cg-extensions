@@ -1142,6 +1142,7 @@ contains "N2 cg missing: says so" "cg not found on PATH"
 [ ! -e "$T/fake-notify-log" ] && ok || bad "N2 a broken notifier was called"
 expect "N3 unknown argument" 2 nl '[]' --all
 expect "N3 bad --date" 2 env PATH="$T/listbin:$PATH" FAKE_LIST='[]' "$REMIND" notify --date 2026-13-01
+expect "N3 empty --date" 2 env PATH="$T/listbin:$PATH" FAKE_LIST='[]' "$REMIND" notify --date ""
 
 # N3-N8 against a fake notifier extension installed with the real cg.
 cg_ok=""
@@ -1163,6 +1164,8 @@ EOF
 #!/usr/bin/env bash
 cat >"$NLOG/payload"
 { printf 'pwd=%s\n' "$(pwd -P)"; printf 'command=%s\n' "${CG_COMMAND-}"; } >"$NLOG/env"
+# N_STOP: stop its whole process group, as a background job reading the terminal is stopped
+[ -n "${N_STOP-}" ] && { echo "$$" >"$NLOG/stoppid"; kill -STOP 0; : >"$NLOG/late"; }
 # N_TRAP: on TERM, take a second to clean up, then record that it did
 [ -n "${N_TRAP-}" ] && { trap 'sleep 1; : >"$NLOG/cleaned"; exit 0' TERM; sleep 30 & wait $!; }
 # N_IGNORE: ignore TERM (only KILL stops it), and say so if it ever finishes
@@ -1300,6 +1303,19 @@ PY
     [ ! -e "$NLOG/late" ] && ok || bad "N5 a notifier ignoring TERM was never killed"
     expect "N5 normalized limit in the message" 1 env N_SLEEP=3 CG_REMIND_NOTIFY_TIMEOUT=0001 "$REMIND" notify --date 2026-12-07
     contains "N5 normalized limit" "within 1 seconds"
+    # a notifier stopped mid-run (SIGTTIN on a terminal read): not delivered, its group stopped.
+    # bash 4+ wait returns on the stop; bash 3.2 waits for the limit.
+    rm -f "$NLOG/late" "$NLOG/stoppid"
+    expect "N5 a stopped notifier" 1 env N_STOP=1 CG_REMIND_NOTIFY_TIMEOUT=2 "$REMIND" notify --date 2026-12-13
+    if [ "$(bash -c 'echo "${BASH_VERSINFO[0]}"')" -ge 4 ]; then
+      contains "N5 a stopped notifier: said so" "was stopped before it finished"
+    else
+      contains "N5 a stopped notifier: the limit" "within 2 seconds"
+    fi
+    [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-13" ] && ok || bad "N5 a stopped notifier was recorded"
+    sleep 1
+    if [ -s "$NLOG/stoppid" ] && ! kill -0 "$(cat "$NLOG/stoppid")" 2>/dev/null && [ ! -e "$NLOG/late" ]; then ok
+    else bad "N5 a stopped notifier was left behind"; kill -KILL "$(cat "$NLOG/stoppid" 2>/dev/null)" 2>/dev/null; fi
     # a session worktree: notify still reads only the landed state
     git worktree add -q -b s1 "$T/nws-s1"
     ( cd "$T/nws-s1" && "$REMIND" done "$A" >/dev/null && out=$("$REMIND" notify --date 2026-12-08 2>&1) &&
@@ -1318,6 +1334,10 @@ PY
     expect "N6 state folder a link" 1 "$REMIND" notify --date 2026-12-10
     contains "N6 state folder a link: refused" "is not a directory; refusing to use it"
     rm "$sd" && mv "$T/moved-state" "$sd"
+    # an existing state folder is kept private
+    chmod 777 "$sd"
+    expect "N6 state folder mode" 0 "$REMIND" notify --date 2026-12-14
+    case "$(ls -ld "$sd")" in drwx------*) ok ;; *) bad "N6 state folder not set to mode 700: $(ls -ld "$sd")" ;; esac
     # no landed state at all
     rm -rf "$T/nws2"; mkdir "$T/nws2"; cp .cg.json "$T/nws2/"; cp -R .cg "$T/nws2/" 2>/dev/null
     ( cd "$T/nws2" && git init -q -b main && out=$("$REMIND" notify 2>&1); rc=$?

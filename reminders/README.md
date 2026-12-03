@@ -127,15 +127,15 @@ The contract between `cg/reminders` (the sender) and a **notifier**: an extensio
 
 Every reminder with `status: needs-action` and `due` on or before `date` is in the payload, so an overdue reminder is in every later day's payload until it is done, snoozed or cancelled. Invalid reminder files are left out, and `cg remind notify` says so on stderr. A notifier ignores fields it doesn't know; adding a field keeps `version` 1, and removing a field or changing its meaning raises it.
 
-**The result.** Exit 0 from `cg notify send` means delivered. Any other exit, or the time limit, means not delivered: `cg remind notify` exits 1 and records nothing, so the next run sends again.
+**The result.** Exit 0 from `cg notify send` means delivered. Any other exit, the time limit, or `cg notify send` being stopped before it finished (as when a notifier run from a terminal reads it, which stops a background job; its process group is then stopped as at the limit) means not delivered: `cg remind notify` exits 1 and records nothing, so the next run sends again.
 
-**Once a day.** A delivered day is recorded as `<git common dir>/cg-reminders/notified-<date>` (per machine and repository, shared by its worktrees, never in a work tree). A later run for the same day prints `already sent for <date>` and sends nothing, unless `--force` is given. A run for a later day (`--date tomorrow`) is a delivery for that day too and is recorded as one; to look at a later day without sending, use `cg remind list --due-before`. Marks of days more than 31 days before the earlier of that day and today are removed. A run interrupted (Ctrl-C, `SIGHUP`, `SIGTERM`) stops the notifier the same way (`SIGTERM`, then `SIGKILL` after up to 2 seconds) and records nothing.
+**Once a day.** A delivered day is recorded as `<git common dir>/cg-reminders/notified-<date>` (per machine and repository, shared by its worktrees, never in a work tree). The `cg-reminders` folder is created mode 700; an existing one is used only when it is the user's own, and is set to mode 700. A later run for the same day prints `already sent for <date>` and sends nothing, unless `--force` is given. A run for a later day (`--date tomorrow`) is a delivery for that day too and is recorded as one; to look at a later day without sending, use `cg remind list --due-before`. Marks of days more than 31 days before the earlier of that day and today are removed. A run interrupted (Ctrl-C, `SIGHUP`, `SIGTERM`) stops the notifier the same way (`SIGTERM`, then `SIGKILL` after up to 2 seconds) and records nothing.
 
 **Landed state only.** The payload is built from the landed ref (the landing branch from `.cg.json` `worktree`, as for [views](#mechanism)), never from a session's unlanded changes. `cg remind notify` never fetches: a trigger that wants changes landed on another machine fetches first. With no landed ref at all it exits 1.
 
 **Not in the contract** (the notifier's own): when and where `cg remind notify` runs (its daily trigger, on a machine whose landed ref is current), the push service and its credentials, and telling the owner when the trigger or delivery has stopped.
 
-`cg remind notify` exits 0 when it sent, when nothing is due, when the day was already sent and when no notifier is installed; 1 when the notifier failed, timed out or can't run; 2 on a usage error.
+`cg remind notify` exits 0 when it sent, when nothing is due, when the day was already sent and when no notifier is installed; 1 when the notifier failed, timed out, was stopped or can't run; 2 on a usage error; 130, 129 or 143 when interrupted (`SIGINT`, `SIGHUP`, `SIGTERM`) while it waits for the notifier.
 
 ## Install
 
