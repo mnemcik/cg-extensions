@@ -1612,18 +1612,28 @@ EOF
 # process group is stopped. Sets SEND_RC (124 on timeout); the notifier's
 # stdout and stderr are in $TMPLIST.out and $TMPLIST.err.
 SEND_RC=0 SEND_PG="" SEND_WD="" SEND_LIMIT=60
-# send_stop CODE: on an interrupt, stop the notifier's group (TERM, then KILL
-# what is left a second later) and the watchdog's, then exit CODE. Job
-# control keeps both out of the terminal's own process group.
+# group_stop PGID: TERM the process group, then KILL what is left of it after
+# up to 2 seconds (checked once a second).
+group_stop() {
+  local i=0
+  kill -TERM -- -"$1" 2>/dev/null || return 0
+  while [ "$i" -lt 2 ] && kill -0 -- -"$1" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+  if kill -0 -- -"$1" 2>/dev/null; then kill -KILL -- -"$1" 2>/dev/null; fi
+  return 0
+}
+# send_stop CODE: on an interrupt, stop the watchdog's group and the
+# notifier's, then exit CODE. Job control keeps both out of the terminal's
+# own process group. A signal right after a fork, before its pid is stored,
+# finds the job in $!.
 send_stop() {
   # bash would report the killed jobs on stderr: noise for a run that is ending
   exec 2>/dev/null
-  [ -z "$SEND_WD" ] || kill -KILL -- -"$SEND_WD" 2>/dev/null
-  if [ -n "$SEND_PG" ]; then
-    kill -TERM -- -"$SEND_PG" 2>/dev/null
-    sleep 1
-    if kill -0 -- -"$SEND_PG" 2>/dev/null; then kill -KILL -- -"$SEND_PG" 2>/dev/null; fi
+  local last=${!:-}
+  if [ -z "$SEND_PG" ]; then SEND_PG=$last
+  elif [ -z "$SEND_WD" ] && [ "$last" != "$SEND_PG" ]; then SEND_WD=$last
   fi
+  [ -z "$SEND_WD" ] || kill -KILL -- -"$SEND_WD" 2>/dev/null
+  [ -z "$SEND_PG" ] || group_stop "$SEND_PG"
   exit "$1"
 }
 send_payload() {
@@ -1634,7 +1644,7 @@ send_payload() {
   fi
   limit=$((10#$limit)); SEND_LIMIT=$limit
   new_tmp "$TMPLIST.err"; new_tmp "$TMPLIST.out"; rm -f "$TMPLIST.timeout"
-  # set before the jobs start, so no interrupt can leave one behind
+  # set before the jobs start; send_stop finds a job forked but not yet stored in $!
   trap 'send_stop 130' INT; trap 'send_stop 129' HUP; trap 'send_stop 143' TERM
   # Job control: each background job gets its own process group, so the
   # timeout stops cg and the notifier it started together.
@@ -1642,14 +1652,12 @@ send_payload() {
   cg --no-auto-update notify send <"$file" >>"$TMPLIST.out" 2>>"$TMPLIST.err" &
   pid=$!; SEND_PG=$pid
   # The watchdog: at the limit, if anything of the group is still running,
-  # mark the timeout, TERM the group, and KILL what is left 2 seconds later.
+  # mark the timeout and stop the group (TERM, up to 2 seconds, KILL).
   ( trap 'exit 0' TERM
     sleep "$limit" & wait $!
     kill -0 -- -"$pid" 2>/dev/null || exit 0
     ( set -C; : >"$TMPLIST.timeout" ) 2>/dev/null
-    kill -TERM -- -"$pid" 2>/dev/null
-    sleep 2
-    if kill -0 -- -"$pid" 2>/dev/null; then kill -KILL -- -"$pid" 2>/dev/null; fi ) </dev/null >/dev/null 2>&1 &
+    group_stop "$pid" ) </dev/null >/dev/null 2>&1 &
   wd=$!; SEND_WD=$wd
   wait "$pid" 2>/dev/null; SEND_RC=$?
   if [ -e "$TMPLIST.timeout" ]; then
@@ -1660,6 +1668,10 @@ send_payload() {
   else
     kill -TERM -- -"$wd" 2>/dev/null
     wait "$wd" 2>/dev/null
+    # cg returned just as the limit was reached: the watchdog may have marked
+    # the timeout and been stopped before stopping the group. cg finished, so
+    # its own exit decides delivery; what is left of the group is stopped.
+    if [ -e "$TMPLIST.timeout" ]; then group_stop "$pid"; fi
   fi
   set +m
   trap - INT HUP TERM

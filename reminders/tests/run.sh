@@ -1164,7 +1164,9 @@ EOF
 cat >"$NLOG/payload"
 { printf 'pwd=%s\n' "$(pwd -P)"; printf 'command=%s\n' "${CG_COMMAND-}"; } >"$NLOG/env"
 # N_TRAP: on TERM, take a second to clean up, then record that it did
-[ -n "${N_TRAP-}" ] && { trap ': >"$NLOG/cleaned"; exit 0' TERM; sleep 30 & wait $!; }
+[ -n "${N_TRAP-}" ] && { trap 'sleep 1; : >"$NLOG/cleaned"; exit 0' TERM; sleep 30 & wait $!; }
+# N_IGNORE: ignore TERM (only KILL stops it), and say so if it ever finishes
+[ -n "${N_IGNORE-}" ] && { trap '' TERM; sleep 8; : >"$NLOG/late"; }
 [ -n "${N_SLEEP-}" ] && { ( sleep "$N_SLEEP"; : >"$NLOG/late" ) & sleep "$N_SLEEP"; : >"$NLOG/late"; }
 [ -n "${N_ERR-}" ] && printf '%s\n' "$N_ERR" >&2
 [ -n "${N_OUT-}" ] && printf '%s\n' "$N_OUT"
@@ -1265,9 +1267,13 @@ PY
     [ ! -e "$NLOG/late" ] && ok || bad "N3 the notifier outlived the timeout"
     # an interrupted run stops the notifier and everything it started, and records nothing
     rm -f "$NLOG/late"
+    rm -f "$NLOG/env"
     env N_SLEEP=4 "$REMIND" notify --date 2026-12-11 >"$T/term-out" 2>&1 &
     rpid=$!
-    sleep 1; kill -TERM "$rpid" 2>/dev/null
+    # only once the notifier runs, so the TERM reaches the send and not an earlier step
+    i=0; while [ ! -e "$NLOG/env" ] && [ "$i" -lt 100 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+    [ -e "$NLOG/env" ] && ok || bad "N5 the notifier never started for the TERM test"
+    kill -TERM "$rpid" 2>/dev/null
     wait "$rpid"; rc=$?
     same "N5 TERM during the send: exit" "$rc" 143
     same "N5 TERM during the send: no job reports" "$(cat "$T/term-out")" ""
@@ -1281,9 +1287,15 @@ PY
     rm -f "$NLOG/cleaned"
     expect "N5 timeout with a TERM handler" 1 env N_TRAP=1 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-07
     [ -e "$NLOG/cleaned" ] && ok || bad "N5 the notifier got no time to handle TERM"
-    # a notifier whose TERM handler exits 0 after the limit is not a delivery
-    expect "N5 exit 0 after TERM" 1 env N_TRAP=1 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-07
     [ ! -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-2026-12-07" ] && ok || bad "N5 a TERMed run was recorded"
+    # a notifier that ignores TERM is killed 2 seconds later: the limit is a hard bound
+    rm -f "$NLOG/late"
+    start=$(date +%s)
+    expect "N5 a notifier ignoring TERM" 1 env N_IGNORE=1 CG_REMIND_NOTIFY_TIMEOUT=1 "$REMIND" notify --date 2026-12-07
+    took=$(( $(date +%s) - start ))
+    [ "$took" -le 6 ] && ok || bad "N5 a notifier ignoring TERM took ${took}s (limit 1s + 2s grace)"
+    sleep 6
+    [ ! -e "$NLOG/late" ] && ok || bad "N5 a notifier ignoring TERM was never killed"
     expect "N5 normalized limit in the message" 1 env N_SLEEP=3 CG_REMIND_NOTIFY_TIMEOUT=0001 "$REMIND" notify --date 2026-12-07
     contains "N5 normalized limit" "within 1 seconds"
     # a session worktree: notify still reads only the landed state
