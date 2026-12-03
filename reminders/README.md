@@ -13,6 +13,8 @@ Each reminder is one markdown file, `reminders/<id>.md` at the root of the works
 - **Schema-enforced.** Every write goes through `cg remind`, which validates the result and writes nothing when it is invalid, naming the field and the rule. A `pre-commit` hook runs `cg remind lint --staged`, so a hand edit with a broken field doesn't reach a commit where cg's git hooks run; reading commands skip any invalid file that gets in anyway, and say so.
 - **One file per reminder, in git.** A new reminder is a new file with a random part in its name, and a change edits only that reminder's file, so parallel sessions in separate worktrees land without conflicts (the test suite checks this). Reminders travel with the workspace and show in its history.
 - **Views are computed, not stored.** `cg remind list` reads the **landed state** (the landing branch from `.cg.json` `worktree`, read through git with one batch read, never checked out) with **this session's own changes on top**, so a reminder ticked in this session, or in another session that has landed, no longer shows as due. It never fetches.
+- **An agenda when a session starts.** A `SessionStart` hook shows what is due today and overdue (up to 10 lines) at the start of every new Claude Code session, and gives the same list to the agent as data it acts on only when asked. Nothing due, nothing shown. `CG_REMIND_SESSION=off` turns it off, for example for headless runs.
+- **A session per reminder.** `cg remind start <id>`, run in a terminal, opens a new agent session for one reminder through `cg start` (and the installed launcher, if any), in the workspace's main worktree, with a prompt built from the reminder.
 - **Recurring reminders** carry an `rrule` (a subset of iCalendar `RRULE`: daily, weekly on given days, monthly on given days or ordinal weekdays, yearly, with an interval). Done moves the due date to the next occurrence, counted from the schedule or from the day it was done.
 - **Platform-neutral:** one bash script with POSIX tools and integer date arithmetic; no scheduler, no network, no OS-specific paths.
 
@@ -20,10 +22,11 @@ The extension contributes:
 
 | Contribution | What | When it runs |
 |---|---|---|
-| `commands` | `cg remind`, `cg remind add`, `done`, `snooze`, `cancel`, `edit`, `list`, `show`, `lint` (`bin/cg-remind`, a bash script) | When typed |
+| `commands` | `cg remind`, `cg remind add`, `done`, `snooze`, `cancel`, `edit`, `list`, `show`, `today`, `start`, `lint`, `session-start` (`bin/cg-remind`, a bash script) | When typed (`session-start` by the hook below) |
+| `hooks` | `SessionStart` with `matcher: startup` (a new session, not a resumed, cleared or compacted one): `hooks/reminders-session.sh` runs `cg remind session-start` and shows the agenda; it exits 0 whatever happens and does nothing when `cg` is missing or `CG_REMIND_SESSION=off` | At the start of every new Claude Code session in the workspace |
 | `git-hooks` | `pre-commit`: `git-hooks/lint.sh` runs `cg remind lint --staged` and refuses a commit that stages an invalid reminder; when `cg` is missing or `cg remind` can't run, the commit goes ahead with a warning | Every commit in the workspace (and its worktrees), once cg has approved the script |
 | `claude-md-sections` | A short rule: a date-bound follow-up is a reminder, never a dated line in `todo.md`; writes go through `cg remind`; lint before landing | Loaded with `CLAUDE.md` |
-| `notes` | `notes/reminders-workflow.md`: fields, commands, recurrence and snooze rules, how views are read, moving dated todo lines | When an agent loads it |
+| `notes` | `notes/reminders-workflow.md`: fields, commands, recurrence and snooze rules, how views are read, the session agenda and `cg remind start`, moving dated todo lines | When an agent loads it |
 
 ## Usage
 
@@ -34,6 +37,9 @@ cg remind list                     # open reminders, sorted by due date
 cg remind list --overdue --by project
 cg remind list --area car --due-before +2w --json
 cg remind show <id>
+cg remind today                    # due today and overdue, overdue first
+cg remind start <id>               # a new agent session for one (in a terminal)
+cg remind start <id> --print       # only the prompt it would use
 cg remind done <id>
 cg remind snooze <id> --days 3
 cg remind cancel <id> --reason "no longer needed"
@@ -43,6 +49,16 @@ cg remind help
 ```
 
 `cg remind` writes the files but does not commit them; commit them with the session's work. `CG_REMIND_TODAY=YYYY-MM-DD` sets the day it takes as today.
+
+### The session agenda
+
+At the start of every new Claude Code session (not a resumed, cleared or compacted one), the hook prints the due set of today as cg's hooks do: a `systemMessage` the user sees, with a heading such as `Reminders for 2026-12-07: 3 due (1 overdue)`, up to 10 lines (`+N more: cg remind today` beyond that) and the hint `cg remind start <id> opens a session for one`; and the same list as `additionalContext` for the agent, marked as data from the workspace's files that it acts on only when the user asks. There is no once-a-day marker: every new session with something due shows the list. It reads the same view as `cg remind list`, so a reminder landed on another machine shows once the landing branch has been fetched.
+
+Headless runs (`claude -p`, orchestrated sessions) get the list in their context too, unless their environment sets `CG_REMIND_SESSION=off`; the hook can't tell them from an interactive session.
+
+### Starting a session for a reminder
+
+`cg remind start <id> [-- <agent args>…]` builds a prompt from the reminder (its id, due date, summary, project and areas, source and file, set off as data) asking the new session to work on it under the workspace's usual rules and to run `cg remind done <id>` when it is finished. With stdin and stdout on a terminal it changes to the main worktree (so a new session never inherits another session's worktree) and runs `cg start <agent args>… <prompt>`. Run without a terminal (from inside an agent session, for example) it starts nothing and prints `run in a terminal: cg remind start <id>` (with any agent arguments), so the agent can show the user the command. `--print` prints only the prompt. It refuses a reminder the main worktree's view doesn't have yet (one added in a session worktree and not landed, which the new session couldn't read), and a bare repository, which has no main worktree.
 
 ### Where reminders go
 
@@ -75,7 +91,7 @@ cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 
 ## Requirements and limits
 
-- **cg 2.0 or later** (manifest v2 `commands`). The `pre-commit` hook needs cg's git hooks: git 2.31 or later, and no `core.hooksPath` (with it set, cg installs no hooks and warns).
+- **cg 2.0 or later** (manifest v2 `commands` and hook `matcher`). The `pre-commit` hook needs cg's git hooks: git 2.31 or later, and no `core.hooksPath` (with it set, cg installs no hooks and warns).
 - bash 3.2 or later, git, and POSIX `awk`, `sed`, `sort`, `od`, `cksum`. Tested on macOS (bash 3.2, BSD awk) and Linux (bash 5, GNU tools), and with mawk and gawk.
 - **Windows is not supported yet:** cg can't start extension binaries there ([consigliere#239](https://github.com/mnemcik/consigliere/issues/239)); once it can, `cg remind` runs under Git Bash.
 - Dates only: the unit is a day; there are no times of day or time zones.
@@ -86,4 +102,4 @@ cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 reminders/tests/run.sh
 ```
 
-The schema agreement check needs `python3` with `jsonschema`; without it, that check is skipped and says so.
+The schema agreement check needs `python3` with `jsonschema`, the agenda checks `python3`, and the terminal path of `cg remind start` `script(1)`; without them, those checks are skipped and say so.
