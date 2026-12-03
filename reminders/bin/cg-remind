@@ -427,8 +427,12 @@ init_root() {
   fi
   git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || die "$ROOT is not in a git repository; reminders live in the workspace's git work tree"
   cd "$ROOT" || die "cannot enter $ROOT"
+  check_store_dir "$ROOT"
+}
+# check_store_dir ROOT: the current directory's reminders/ is a real directory (or absent).
+check_store_dir() {
   if [ -L reminders ] || { [ -e reminders ] && [ ! -d reminders ]; }; then
-    die "$ROOT/reminders is not a directory; cg remind reads and writes only a real reminders/ folder"
+    die "$1/reminders is not a directory; cg remind reads and writes only a real reminders/ folder"
   fi
 }
 
@@ -1420,11 +1424,12 @@ cmd_start() {
   cd -P -- "$main" 2>/dev/null || die "cannot enter the main worktree $main"
   # The new session reads the main worktree's view: the reminder must be there
   # (landed, or in the main worktree itself), not only in this worktree.
+  check_store_dir "$main"
   BASE="" LANDED="" LANDED_REF=""
   init_landed
   load_view
   printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "V" && $2 == ENVIRON["I"] && $5 == "needs-action" { f = 1 } END { exit !f }' ||
-    die "$id isn't open in the main worktree's view yet (it exists only here): land it first, then run cg remind start again"
+    die "$id isn't open in the main worktree's view: land it first, then run cg remind start again"
   unset CG_SESSION_WORKTREE CG_EXTENSION_WORKSPACE CG_COMMAND CG_WORKSPACE
   # exec replaces this process, so the EXIT trap would never remove the scratch files.
   rm -f "$TMPLIST" "$TMPLIST.links" "$TMPLIST.batch" "$TMPLIST.listing" "$TMPLIST.changed"

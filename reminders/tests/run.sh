@@ -1064,6 +1064,12 @@ if command -v script >/dev/null 2>&1 && in_tty bash -c '[ -t 0 ] && [ -t 1 ]' >/
     out=$(PATH="$T/startbin:$PATH" in_tty "$REMIND" start "$id" 2>&1); case "$out" in *"land it first"*) exit 0 ;; *) printf '%s\n' "$out"; exit 1 ;; esac ) &&
     ok || bad "P2 refuses a reminder only in this worktree"
   [ ! -e "$T/startlog" ] && ok || bad "P2 started a session for an unlanded reminder"
+  # the main worktree's reminders/ must be a real directory there too
+  mv reminders "$T/moved-reminders" && ln -s "$T/moved-reminders" reminders
+  ( cd "$T/wt-start" && out=$(PATH="$T/startbin:$PATH" in_tty "$REMIND" start "$P" 2>&1); case "$out" in *"reminders is not a directory"*) exit 0 ;; *) printf '%s\n' "$out"; exit 1 ;; esac ) &&
+    ok || bad "P2 refuses a main worktree whose reminders/ is a link"
+  [ ! -e "$T/startlog" ] && ok || bad "P2 started a session with a linked reminders/"
+  rm reminders && mv "$T/moved-reminders" reminders
   git worktree remove --force "$T/wt-start"; git branch -q -D side
   # a bare repository has no main worktree
   git clone -q --bare . "$T/bare.git" && git -C "$T/bare.git" worktree add -q "$T/wt-bare" main 2>/dev/null &&
