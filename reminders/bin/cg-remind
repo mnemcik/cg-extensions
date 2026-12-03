@@ -591,7 +591,7 @@ view_records() {
     st=$(git -c core.quotePath=false diff --name-status --no-renames "$BASE" -- reminders/ 2>/dev/null) || return 1
     un=$(git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null) || return 1
     # every path the session changed, deleted ones included: they hide the landed version (R3)
-    listing=$({ printf '%s\n' "$st" | cut -f2-; printf '%s\n' "$un"; } | grep . | sort -u)
+    listing=$(set -o pipefail; { printf '%s\n' "$st" | cut -f2-; printf '%s\n' "$un"; } | awk 'length' | sort -u) || return 1
     changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
     # quoted names the session tree still has
     { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }'; printf '%s\n' "$un"; } | quoted_x S || return 1
@@ -1167,12 +1167,14 @@ cmd_list() {
   report_invalid
   local rows
   rows=$(printf '%s\n' "$VIEW" | TODAY="$TODAY" F_STATUS="$status" F_PROJECT="$project" F_AREA="$area" F_OVERDUE="$overdue" \
-    F_BEFORE="$before" F_AFTER="$after" F_KIND="$kind" F_BY="$by" F_FORMAT="$format" awk "$AWK_LIB$LIST_PROG")
+    F_BEFORE="$before" F_AFTER="$after" F_KIND="$kind" F_BY="$by" F_FORMAT="$format" awk "$AWK_LIB$LIST_PROG") ||
+    die "cannot read the reminders (awk failed)"
   if [ "$format" = json ]; then printf '%s\n' "$rows"; return 0; fi
   if [ -z "$rows" ]; then echo "No reminders."; return 0; fi
-  printf '%s\n' "$rows" | sort -t "$US" -k1,1 -k3,3 -k4,4 | awk -F"$US" -v by="$by" '
-    by != "" && $1 != cur { printf "%s%s\n", (n++ ? "\n" : ""), $2; cur = $1 }
-    { print $5 }'
+  ( set -o pipefail
+    printf '%s\n' "$rows" | sort -t "$US" -k1,1 -k3,3 -k4,4 | awk -F"$US" -v by="$by" '
+      by != "" && $1 != cur { printf "%s%s\n", (n++ ? "\n" : ""), $2; cur = $1 }
+      { print $5 }' ) || die "cannot sort the reminders"
 }
 
 cmd_show() {

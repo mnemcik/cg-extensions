@@ -983,7 +983,17 @@ cg remind start <id> opens a session for one"
   [ "$rc" -ne 0 ] && ok || bad "R5 a failed sort must fail: rc $rc, $out"
   case "$out" in *"Nothing due today."*) bad "R5 a failed sort read as nothing due" ;; *) ok ;; esac
   out=$(PATH="$T/badsort:$PATH" "$REMIND" session-start 2>&1); rc=$?
-  [ "$rc" -ne 0 ] && ok || bad "A3 a failed sort must fail: rc $rc, $out" )
+  [ "$rc" -ne 0 ] && ok || bad "A3 a failed sort must fail: rc $rc, $out"
+  out=$(PATH="$T/badsort:$PATH" "$REMIND" list 2>&1); rc=$?
+  [ "$rc" -ne 0 ] && ok || bad "R4 list: a failed sort must fail: rc $rc, $out"
+  # a failed list read fails the command, never "No reminders."
+  mkdir -p "$T/badawk"; realawk=$(command -v awk)
+  printf '#!/bin/sh\n[ -n "${F_FORMAT+x}" ] && exit 2\nexec "%s" "$@"\n' "$realawk" >"$T/badawk/awk"; chmod +x "$T/badawk/awk"
+  for args in "list" "list --json" "today --json"; do
+    out=$(PATH="$T/badawk:$PATH" "$REMIND" $args 2>&1); rc=$?
+    [ "$rc" -ne 0 ] && ok || bad "R4 $args: a failed read must fail: rc $rc, $out"
+    case "$out" in *"No reminders."*) bad "R4 $args: a failed read read as no reminders" ;; *) ok ;; esac
+  done )
 expect "R5 today lists all 18" 0 "$REMIND" today
 same "R5 all 18" "$(printf '%s\n' "$out" | grep -c overdue)" 18
 
