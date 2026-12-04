@@ -49,6 +49,7 @@ printf 'pwd=%s\nCG_WORKSPACE=%s\n' "$(pwd -P)" "${CG_WORKSPACE-unset}" >"$FAKE_C
 case "${FAKE_CG_MODE:-ok}" in
   oldflag) printf 'Error: unknown flag: --all\nUsage:\n  cg active [flags]\n\nFlags:\n  -h, --help   help for active\n' >&2; exit 1 ;;
   fail) echo "Error: not in a Consigliere workspace (no .cg.json found)" >&2; exit 1 ;;
+  failesc) printf 'Error: bad \033[31mname\n' >&2; exit 1 ;;
 esac
 cat "$FAKE_ACTIVE"
 C
@@ -59,7 +60,9 @@ case "${FAKE_CLAUDE_MODE:-ok}" in
   fail) echo boom >&2; exit 3 ;;
   nonjson) echo 'not json'; exit 0 ;;
   object) echo '{"a":1}'; exit 0 ;;
-  hang) sleep 30; exit 0 ;;
+  two) echo '5 []'; exit 0 ;;
+  stubborn) trap '' TERM; echo $$ >"$FAKE_HANG_PID.self"; sleep 30 & echo $! >"$FAKE_HANG_PID"; while :; do wait; sleep 0.1; done ;; # ignores SIGTERM
+  hang) sleep 30 & echo $! >"$FAKE_HANG_PID"; wait; exit 0 ;; # a wrapper that doesn't exec its child
   seq)
     n=$(cat "$FAKE_SEQ/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$FAKE_SEQ/n"
     f="$FAKE_SEQ/$n.json"; [ -f "$f" ] || f="$FAKE_SEQ/last.json"
@@ -193,11 +196,15 @@ contains "linked worktree kept" "$t" "12121212"
 contains "symlinked path kept" "$t" "13131313"
 lacks "sibling left out" "$full" "sibling"
 lacks "other repo left out" "$full" "otherrepo"
-contains "left-out count" "$full" "2 sessions outside this workspace not shown (cg overview --everywhere lists them)"
+contains "left-out count" "$full" "2 other Claude Code sessions not shown (cg overview --everywhere lists them)"
 expect "everywhere" 0 "$OV" --everywhere
 contains "everywhere sibling" "$out" "sibling"; contains "everywhere other" "$out" "otherrepo"
 lacks "everywhere no count" "$out" "not shown"
 # A joined session is kept even outside the workspace (dddddddd's cwd is elsewhere): checked above.
+
+# B11: HOME with a trailing slash still gives ~.
+expect "home trailing slash" 0 env HOME="$P/" "$OV"
+contains "home trailing slash" "$out" "~/W--wt"
 
 # --- 14 (B11): control characters ---
 contains "escape replaced" "$k" "e?[31mvil"
@@ -246,7 +253,7 @@ expect "extension workspace wins" 0 env CG_WORKSPACE="$P/X" sh -c 'cd "$1" && ex
 contains "extension workspace: cg ran in W" "$(cat "$T/cg.log")" "pwd=$P/W"$'\n'
 
 # --- 13: agent status unavailable, cg failures ---
-for mode in fail nonjson object; do
+for mode in fail nonjson object two; do
   expect "claude $mode" 0 env FAKE_CLAUDE_MODE=$mode "$OV"
   [ "$(printf '%s\n' "$out" | head -1 | cut -c1-26)" = "agent status unavailable: " ] && ok || bad "claude $mode first line: $out"
   [ "$(headers "$out" | tr '\n' '|')" = "Agent status unknown|Paused|" ] && ok || bad "claude $mode groups: $(headers "$out" | tr '\n' '|')"
@@ -265,8 +272,23 @@ for b in jq bash env sh sed grep sort mktemp rm mv cp cat date sleep awk tr; do
 done
 expect "claude missing" 0 env PATH="$T/nocl" "$OV"
 contains "claude missing" "$out" "agent status unavailable: claude not found on PATH"
-expect "claude timeout" 0 env FAKE_CLAUDE_MODE=hang CG_OVERVIEW_AGENT_TIMEOUT=1 "$OV"
+expect "claude timeout" 0 env FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang.pid" CG_OVERVIEW_AGENT_TIMEOUT=1 "$OV"
 contains "claude timeout" "$out" "agent status unavailable: claude agents timed out after 1 s"
+sleep 0.5
+if [ -s "$T/hang.pid" ] && kill -0 "$(cat "$T/hang.pid")" 2>/dev/null; then
+  bad "claude timeout: the agent call's child is still running"; kill "$(cat "$T/hang.pid")"
+else ok; fi
+# One that ignores SIGTERM is killed after the grace: the run still ends within the limit.
+s0=$(date +%s)
+expect "claude ignores SIGTERM" 0 env FAKE_CLAUDE_MODE=stubborn FAKE_HANG_PID="$T/hang2.pid" CG_OVERVIEW_AGENT_TIMEOUT=1 "$OV"
+contains "claude ignores SIGTERM" "$out" "agent status unavailable: claude agents timed out after 1 s"
+[ $(($(date +%s) - s0)) -le 6 ] && ok || bad "claude ignores SIGTERM: took $(($(date +%s) - s0)) s"
+sleep 0.3
+[ -s "$T/hang2.pid" ] && kill -0 "$(cat "$T/hang2.pid")" 2>/dev/null && { bad "stubborn child still running"; kill -9 "$(cat "$T/hang2.pid")"; } || ok
+[ -s "$T/hang2.pid.self" ] && kill -0 "$(cat "$T/hang2.pid.self")" 2>/dev/null && { bad "stubborn claude still running"; kill -9 "$(cat "$T/hang2.pid.self")"; } || ok
+# A leading zero is decimal, not octal.
+expect "timeout 01" 0 env FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang3.pid" CG_OVERVIEW_AGENT_TIMEOUT=01 "$OV"
+contains "timeout 01" "$out" "timed out after 1 s"
 expect "claude fail with --stale" 0 env FAKE_CLAUDE_MODE=fail "$OV" --stale
 contains "unavailable stale shown" "$(group "$out" "Agent status unknown" | grep cccccccc)" "stale"
 expect "old cg" 1 env FAKE_CG_MODE=oldflag "$OV"
@@ -274,6 +296,14 @@ expect "old cg" 1 env FAKE_CG_MODE=oldflag "$OV"
 [ -z "$out" ] && ok || bad "old cg stdout: $out"
 expect "cg fails" 1 env FAKE_CG_MODE=fail "$OV"
 [ "$err" = "Error: not in a Consigliere workspace (no .cg.json found)" ] && ok || bad "cg fails stderr: $err"
+expect "cg fails with an escape" 1 env FAKE_CG_MODE=failesc "$OV"
+[ "$err" = "Error: bad ?[31mname" ] && ok || bad "cg stderr escape: $err"
+echo '5 []' >"$T/two.json"
+expect "cg prints two values" 1 env FAKE_ACTIVE="$T/two.json" "$OV"
+contains "cg two values message" "$err" "cg active --all --json failed"
+echo '[{"project":"p","area":"","dirty":false,"mtime":"x","session_id":"n1234567","state":"live","mtime_rfc3339":5,"worktree":""}]' >"$T/numtime.json"
+expect "numeric mtime_rfc3339" 0 env FAKE_ACTIVE="$T/numtime.json" FAKE_AGENTS="$T/empty.json" "$OV"
+contains "numeric mtime_rfc3339 listed" "$out" "n1234567"
 
 # --- B9: nothing listed ---
 echo '[]' >"$T/empty.json"
@@ -300,15 +330,14 @@ printf '%s' "$waiting" >"$T/seq/6.json"
 printf '%s' "$waiting" >"$T/seq/last.json"
 FAKE_CLAUDE_MODE=seq FAKE_SEQ="$T/seq" FAKE_ACTIVE="$T/empty.json" "$OV" --watch 2 >"$T/watch.out" 2>&1 &
 wpid=$!
-# Six draws, two seconds apart: wait for the sixth, then interrupt.
+# Six draws, two seconds apart: the seventh call starts only after the sixth draw printed.
 i=0
-while [ "$(cat "$T/seq/n" 2>/dev/null || echo 0)" -lt 6 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
-sleep 1
+while [ "$(cat "$T/seq/n" 2>/dev/null || echo 0)" -lt 7 ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
 kill -INT "$wpid"
 wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "watch Ctrl-C exit $rc"
 # Split the output into draws at each clear-screen sequence.
-awk 'BEGIN{RS="\033\\[H\033\\[2J"} NR>1 {f=sprintf("'"$T"'/draw.%d", NR-1); printf "%s", $0 > f; close(f)}' "$T/watch.out"
+awk 'BEGIN{RS="\033\\[H\033\\[2J\033\\[3J"} NR>1 {f=sprintf("'"$T"'/draw.%d", NR-1); printf "%s", $0 > f; close(f)}' "$T/watch.out"
 d() { cat "$T/draw.$1" 2>/dev/null; }
 # Seconds of the "waiting <n>s" detail on the row matching $2 in draw $1, or "none".
 secs() { d "$1" | grep -- "$2" | sed -n 's/.*waiting \([0-9][0-9]*\)s.*/\1/p' | grep . || echo none; }
@@ -329,14 +358,18 @@ b3=$(secs 3 bg-wait)
 rm -f "$T/seq/n"
 FAKE_CLAUDE_MODE=seq FAKE_SEQ="$T/seq" FAKE_ACTIVE="$T/empty.json" "$OV" --watch --stale >"$T/watch2.out" 2>&1 &
 wpid=$!
+# From the first draw, wait 3 s: a 2 s interval would draw again, the 5 s default doesn't.
+i=0
+while [ ! -s "$T/seq/n" ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
 sleep 3
 kill -INT "$wpid"; wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "watch --stale exit $rc"
-[ "$(cat "$T/seq/n")" = 1 ] && ok || bad "watch --stale drew $(cat "$T/seq/n") times in 3 s, want 1 (default 5 s)"
+[ "$(cat "$T/seq/n")" = 1 ] && ok || bad "watch --stale drew $(cat "$T/seq/n") times in 3 s after the first, want 1 (default 5 s)"
 # B16: a failing draw doesn't end watch mode.
 FAKE_CG_MODE=fail "$OV" --watch 2 >"$T/watch3.out" 2>&1 &
 wpid=$!
-sleep 3
+i=0
+while [ "$(grep -c 'not in a Consigliere workspace' "$T/watch3.out" 2>/dev/null)" -lt 2 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$wpid" 2>/dev/null && ok || bad "watch exited on a failing draw"
 kill -INT "$wpid"; wait "$wpid"
 [ "$(grep -c 'not in a Consigliere workspace' "$T/watch3.out")" -ge 2 ] && ok || bad "watch didn't retry: $(cat "$T/watch3.out")"
