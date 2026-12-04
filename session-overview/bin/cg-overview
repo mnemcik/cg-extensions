@@ -360,11 +360,13 @@ canon_cwds() {
 
 # One draw: prints the whole list (or the failure) to $tmp/out; returns 1 when the draw
 # failed (cg failed or timed out, the session data couldn't be read, or the list
-# couldn't be written).
+# couldn't be written). When $tmp/out itself couldn't be written, the message is in
+# $draw_err instead and $tmp/out, which may hold part of the list, isn't shown.
 draw() {
   # Each draw's files have their own names, so a job left behind by a time limit (already
   # sent SIGKILL with its whole group) can't truncate a file a later draw reads.
   draws=$((draws + 1))
+  draw_err=""
   : >"$tmp/out"
   # Under the time limit too: cg reads every badge file, which a stalled filesystem can block.
   run_limited "$AGENT_TIMEOUT" active_call
@@ -434,7 +436,7 @@ draw() {
     return 1
   }
   if ! jq -r '.text[]' "$tmp/result" >"$tmp/out" 2>/dev/null; then
-    { echo "cg overview: could not write the list" >"$tmp/out"; } 2>/dev/null
+    draw_err="cg overview: could not write the list to $tmp"
     return 1
   fi
   # The waiting record moves on only when the agent status was read: a draw without it
@@ -464,7 +466,7 @@ if ! $watch; then
     fi
     exit 0
   fi
-  cat "$tmp/out" >&2
+  if [ -n "$draw_err" ]; then echo "$draw_err" >&2; else cat "$tmp/out" >&2; fi
   exit 1
 fi
 
@@ -473,22 +475,27 @@ trap 'exit 0' INT TERM HUP
 trap 'exit 131' QUIT
 while :; do
   draw
-  # Home, clear the screen and the scrollback, then the draw, written by one cat:
-  # the shell itself never writes to stdout, so a closed pipe can't kill it before
-  # the EXIT trap. The screen file is checked first, so a failing cat failed on
-  # stdout: a closed reader (cat killed by SIGPIPE, or a failed write to a pipe when
-  # SIGPIPE was ignored on entry, e.g. | head) ends quietly. Any other error is
-  # reported, and the next draw tries again (B16).
-  if ! { { printf '\033[H\033[2J\033[3J' && cat "$tmp/out"; } >"$tmp/screen"; } 2>/dev/null; then
-    echo "cg overview: could not write the screen to $tmp" >&2
-    rc=0
+  if [ -n "$draw_err" ]; then
+    # Nothing of $tmp/out is shown; the message goes below the last screen.
+    echo "$draw_err" >&2
   else
-    cat "$tmp/screen" 2>/dev/null
-    rc=$?
-  fi
-  if [ "$rc" -ne 0 ]; then
-    { [ "$rc" -eq 141 ] || [ -p /dev/stdout ]; } && exit 141
-    echo "cg overview: could not write the output" >&2
+    # Home, clear the screen and the scrollback, then the draw, written by one cat:
+    # the shell itself never writes to stdout, so a closed pipe can't kill it before
+    # the EXIT trap. The screen file is checked first, so a failing cat failed on
+    # stdout: a closed reader (cat killed by SIGPIPE, or a failed write to a pipe when
+    # SIGPIPE was ignored on entry, e.g. | head) ends quietly. Any other error is
+    # reported, and the next draw tries again (B16).
+    if ! { { printf '\033[H\033[2J\033[3J' && cat "$tmp/out"; } >"$tmp/screen"; } 2>/dev/null; then
+      echo "cg overview: could not write the screen to $tmp" >&2
+      rc=0
+    else
+      cat "$tmp/screen" 2>/dev/null
+      rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+      { [ "$rc" -eq 141 ] || [ -p /dev/stdout ]; } && exit 141
+      echo "cg overview: could not write the output" >&2
+    fi
   fi
   sleep "$interval" &
   sleep_pid=$!

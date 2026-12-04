@@ -86,7 +86,20 @@ case "\$*" in *"worktree list"*) printf 'git %s GIT_DIR=%s\n' "\$*" "\${GIT_DIR-
 case "\$*" in *"worktree list"*) [ -n "\${FAKE_GIT_FAIL:-}" ] && [ -e "\$FAKE_GIT_FAIL" ] && exit 128 ;; esac
 exec "$real_git" "\$@"
 C
-chmod +x "$T/bin/cg" "$T/bin/claude" "$T/bin/git"
+# A jq wrapper that, with FAKE_JQ_FAIL set, writes part of the list and fails when the
+# list is written out; with FAKE_JQ_FAIL=dir it also turns that file into a directory,
+# so a message written to it would fail too.
+real_jq=$(command -v jq)
+cat >"$T/bin/jq" <<C
+#!/usr/bin/env bash
+if [ -n "\${FAKE_JQ_FAIL:-}" ] && [ "\$1 \$2" = "-r .text[]" ]; then
+  echo PARTIAL
+  [ "\$FAKE_JQ_FAIL" = dir ] && rm -f "\${3%/result}/out" && mkdir "\${3%/result}/out"
+  exit 1
+fi
+exec "$real_jq" "\$@"
+C
+chmod +x "$T/bin/cg" "$T/bin/claude" "$T/bin/git" "$T/bin/jq"
 export PATH="$T/bin:$PATH" FAKE_CG_LOG="$T/cg.log" FAKE_GIT_LOG="$T/git.log"
 unset CG_EXTENSION_WORKSPACE CG_WORKSPACE CG_SESSION_ID CLAUDE_CODE_SESSION_ID GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
 
@@ -573,6 +586,21 @@ alive "$wpid" && ok || bad "watch ended on an unwritable stdout"
 kill -INT "$wpid"; wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "watch unwritable stdout: Ctrl-C exit $rc"
 [ "$(grep -c "^cg overview: could not write the output$" "$T/watch6.err")" -ge 2 ] && ok || bad "watch unwritable stdout: write errors not reported: $(cat "$T/watch6.err")"
+# The list can't be written to the temp file (and, with dir, neither can a message):
+# the message goes to stderr and nothing of the partial list is shown.
+expect "list not written" 1 env FAKE_JQ_FAIL=dir "$OV"
+case "$err" in "cg overview: could not write the list to "*) ok ;; *) bad "list not written: stderr: $err" ;; esac
+lacks "list not written: stdout" "$out" "PARTIAL"
+FAKE_JQ_FAIL=1 "$OV" --watch 2 >"$T/watch8.out" 2>"$T/watch8.err" &
+wpid=$!
+i=0
+while [ "$(cat "$T/watch8.err" 2>/dev/null | grep -c "could not write the list")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+alive "$wpid" && ok || bad "watch ended when the list couldn't be written"
+kill -INT "$wpid"; wait "$wpid"; rc=$?
+[ $rc -eq 0 ] && ok || bad "watch list not written: Ctrl-C exit $rc"
+[ "$(grep -c "^cg overview: could not write the list to " "$T/watch8.err")" -ge 2 ] && ok || bad "watch list not written: not reported: $(cat "$T/watch8.err")"
+lacks "watch list not written: stdout" "$(cat "$T/watch8.out")" "PARTIAL"
+lacks "watch list not written: message on the screen" "$(cat "$T/watch8.out")" "could not write"
 set +m
 
 # --- no temp files left behind ---
