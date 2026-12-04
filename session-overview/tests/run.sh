@@ -131,7 +131,7 @@ cat >"$T/agents.json" <<EOF
   {"kind": "interactive", "sessionId": "13131313-link", "status": "idle", "cwd": "$P/W-link/sub"},
   {"kind": "interactive", "sessionId": "14141414-sibling", "name": "sibling", "status": "idle", "cwd": "$P/W-other"},
   {"kind": "interactive", "sessionId": "15151515-other", "name": "otherrepo", "status": "busy", "cwd": "$P/X"},
-  {"kind": "interactive", "sessionId": "16161616-esc", "name": "e\u001b[31mvil", "status": "busy", "cwd": "$P/W"}
+  {"kind": "interactive", "sessionId": "16161616-esc", "name": "e\u001b[31mvil\u202ex\u200by\u2066z\ufeffq", "status": "busy", "cwd": "$P/W"}
 ]
 EOF
 export FAKE_AGENTS="$T/agents.json" CG_SESSION_ID="ffffffff-me"
@@ -209,7 +209,8 @@ expect "home trailing slash" 0 env HOME="$P/" "$OV"
 contains "home trailing slash" "$out" "~/W--wt"
 
 # --- 14 (B11): control characters ---
-contains "escape replaced" "$k" "e?[31mvil"
+contains "escape replaced" "$k" "e?[31mvil?x?y?z?q"
+case "$full" in *$'\342\200\256'*|*$'\342\200\213'*|*$'\342\201\246'*|*$'\357\273\277'*) bad "bidi or zero-width character printed" ;; *) ok ;; esac
 case "$full" in *$'\033'*) bad "escape sequence printed" ;; *) ok ;; esac
 
 # --- 15: this session, arguments ---
