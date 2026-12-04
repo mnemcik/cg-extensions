@@ -86,24 +86,31 @@ case "\$*" in *"worktree list"*) printf 'git %s GIT_DIR=%s\n' "\$*" "\${GIT_DIR-
 case "\$*" in *"worktree list"*) [ -n "\${FAKE_GIT_FAIL:-}" ] && [ -e "\$FAKE_GIT_FAIL" ] && exit 128 ;; esac
 exec "$real_git" "\$@"
 C
-# A jq wrapper that, while the file named by FAKE_JQ_FAIL exists, writes only part of
-# the list when it is written out: and fails ("fail"), exits 0 as jq before 1.7 does
-# after a short write ("short"), or also turns the list file into a directory, so any
-# message written there would fail too ("dir").
+# A jq wrapper, on PATH only for the tests that use it (in $T/jqbin), that while the
+# file named by FAKE_JQ_FAIL exists writes only part of the list when it is written
+# out: and fails ("fail"), exits 0 as jq before 1.7 does after a short write ("short"),
+# or also turns the list file into a directory, so any message written there would
+# fail too ("dir"); with "wshort" it cuts the waiting record short and exits 0.
 real_jq=$(command -v jq)
-cat >"$T/bin/jq" <<C
+mkdir -p "$T/jqbin"
+cat >"$T/jqbin/jq" <<C
 #!/usr/bin/env bash
-if [ -n "\${FAKE_JQ_FAIL:-}" ] && [ -e "\$FAKE_JQ_FAIL" ] && [ "\$1 \$2" = "-r .text[]" ]; then
-  echo PARTIAL
-  case "\$(cat "\$FAKE_JQ_FAIL")" in
-    short) exit 0 ;;
-    dir) rm -f "\${3%/result}/out" && mkdir "\${3%/result}/out" ;;
-  esac
-  exit 1
+if [ -n "\${FAKE_JQ_FAIL:-}" ] && [ -e "\$FAKE_JQ_FAIL" ]; then
+  mode=\$(cat "\$FAKE_JQ_FAIL")
+  if [ "\$mode" = wshort ]; then
+    [ "\$1 \$2" = "-c .waiting" ] && printf '{"x":1' && exit 0
+  elif [ "\$1 \$2" = "-r .text[]" ]; then
+    echo PARTIAL
+    case "\$mode" in
+      short) exit 0 ;;
+      dir) rm -f "\${3%/result}/out" && mkdir "\${3%/result}/out" ;;
+    esac
+    exit 1
+  fi
 fi
 exec "$real_jq" "\$@"
 C
-chmod +x "$T/bin/cg" "$T/bin/claude" "$T/bin/git" "$T/bin/jq"
+chmod +x "$T/bin/cg" "$T/bin/claude" "$T/bin/git" "$T/jqbin/jq"
 export PATH="$T/bin:$PATH" FAKE_CG_LOG="$T/cg.log" FAKE_GIT_LOG="$T/git.log"
 unset CG_EXTENSION_WORKSPACE CG_WORKSPACE CG_SESSION_ID CLAUDE_CODE_SESSION_ID GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
 
@@ -595,14 +602,14 @@ kill -INT "$wpid"; wait "$wpid"; rc=$?
 # goes to stderr and nothing of the partial list is shown.
 for mode in fail short dir; do
   echo "$mode" >"$T/jqfail"
-  expect "list not written ($mode)" 1 env FAKE_JQ_FAIL="$T/jqfail" "$OV"
+  expect "list not written ($mode)" 1 env PATH="$T/jqbin:$PATH" FAKE_JQ_FAIL="$T/jqfail" "$OV"
   [ "$err" = "cg overview: could not write the list to the temp directory" ] && ok || bad "list not written ($mode): stderr: $err"
   lacks "list not written ($mode): stdout" "$out" "PARTIAL"
 done
 rm -f "$T/jqfail"
 # In watch mode the failure starts after a good screen: the next screens show the
 # message, never the partial list or the old list as if it were current.
-FAKE_JQ_FAIL="$T/jqfail" "$OV" --watch 2 >"$T/watch8.out" 2>"$T/watch8.err" &
+PATH="$T/jqbin:$PATH" FAKE_JQ_FAIL="$T/jqfail" "$OV" --watch 2 >"$T/watch8.out" 2>"$T/watch8.err" &
 wpid=$!
 i=0
 while [ "$(cat "$T/watch8.out" 2>/dev/null | grep -c "Working")" -lt 1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
@@ -613,12 +620,27 @@ alive "$wpid" && ok || bad "watch ended when the list couldn't be written"
 kill -INT "$wpid"; wait "$wpid"; rc=$?
 rm -f "$T/jqfail"
 [ $rc -eq 0 ] && ok || bad "watch list not written: Ctrl-C exit $rc"
+rm -f "$T"/draw.*
 split_draws "$T/watch8.out"
-contains "watch list not written: good screen first" "$(d 1)" "Working"
-[ "$(d 2)" = "cg overview: could not write the list to the temp directory" ] && ok || bad "watch list not written: screen 2: $(d 2)"
-[ "$(d 3)" = "cg overview: could not write the list to the temp directory" ] && ok || bad "watch list not written: screen 3: $(d 3)"
+# The screens before the flag was set are lists, every one after it the message.
+msg="cg overview: could not write the list to the temp directory"
+n=1
+while [ -e "$T/draw.$n" ] && [ "$(d $n)" != "$msg" ]; do n=$((n + 1)); done
+[ "$n" -ge 2 ] && contains "watch list not written: good screen first" "$(d 1)" "Working" || bad "watch list not written: no good screen first"
+m=$n; while [ -e "$T/draw.$m" ] && [ "$(d $m)" = "$msg" ]; do m=$((m + 1)); done
+[ $((m - n)) -ge 2 ] && [ ! -e "$T/draw.$m" ] && ok || bad "watch list not written: screens after the failure: $(cat "$T/watch8.out")"
 lacks "watch list not written: stdout" "$(cat "$T/watch8.out")" "PARTIAL"
 [ ! -s "$T/watch8.err" ] && ok || bad "watch list not written: stderr: $(cat "$T/watch8.err")"
+# A waiting record cut short isn't kept: the next draws still read theirs.
+echo wshort >"$T/jqfail"
+PATH="$T/jqbin:$PATH" FAKE_JQ_FAIL="$T/jqfail" "$OV" --watch 2 >"$T/watch9.out" 2>"$T/watch9.err" &
+wpid=$!
+i=0
+while [ "$(cat "$T/watch9.out" 2>/dev/null | grep -c "Working")" -lt 3 ] && ! grep -q "could not" "$T/watch9.out" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+kill -INT "$wpid"; wait "$wpid"
+rm -f "$T/jqfail"
+[ "$(grep -c "Working" "$T/watch9.out")" -ge 3 ] && ok || bad "watch short waiting record: $(cat "$T/watch9.out")"
+lacks "watch short waiting record: failure" "$(cat "$T/watch9.out")" "could not"
 set +m
 
 # --- no temp files left behind ---

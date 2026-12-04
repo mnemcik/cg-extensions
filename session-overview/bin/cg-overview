@@ -450,7 +450,11 @@ draw() {
   # The waiting record moves on only when the agent status was read: a draw without it
   # keeps the record, so a passing failure doesn't restart every count.
   if $watch && [ -z "$agent_reason" ]; then
-    jq -c '.waiting' "$tmp/result" >"$tmp/waiting.new" && mv "$tmp/waiting.new" "$tmp/waiting"
+    # Checked before it replaces the record: a record cut short (a full disk, which jq
+    # before 1.7 doesn't report) would make every later draw fail to read it.
+    jq -c '.waiting' "$tmp/result" >"$tmp/waiting.new" \
+      && jq -e 'type == "object"' "$tmp/waiting.new" >/dev/null 2>&1 \
+      && mv "$tmp/waiting.new" "$tmp/waiting"
   fi
   return 0
 }
@@ -474,7 +478,8 @@ if ! $watch; then
     fi
     exit 0
   fi
-  printf '%s\n' "$draw_err" >&2
+  # Through cat, so a closed stderr ends cat, not this shell: the exit status stays 1.
+  printf '%s\n' "$draw_err" | cat >&2
   exit 1
 fi
 
@@ -499,6 +504,7 @@ while :; do
   fi
   if [ "$rc" -ne 0 ]; then
     { [ "$rc" -eq 141 ] || [ -p /dev/stdout ]; } && exit 141
+    [ -n "$draw_err" ] && printf '%s\n' "$draw_err" >&2
     echo "cg overview: could not write the output" >&2
   fi
   sleep "$interval" &
