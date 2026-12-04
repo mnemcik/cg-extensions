@@ -131,7 +131,7 @@ cat >"$T/agents.json" <<EOF
   {"kind": "interactive", "sessionId": "13131313-link", "status": "idle", "cwd": "$P/W-link/sub"},
   {"kind": "interactive", "sessionId": "14141414-sibling", "name": "sibling", "status": "idle", "cwd": "$P/W-other"},
   {"kind": "interactive", "sessionId": "15151515-other", "name": "otherrepo", "status": "busy", "cwd": "$P/X"},
-  {"kind": "interactive", "sessionId": "16161616-esc", "name": "e\u001b[31mvil\u202ex\u200by\u2066z\ufeffq\u200f1\u20282\u20293\u20694\u061c5\u20606\udb40\udc417\u00ad8\ufffb9\u200dj\u200ck\u2010l", "status": "busy", "cwd": "$P/W"}
+  {"kind": "interactive", "sessionId": "16161616-esc", "name": "e\u001b[31mvil\u202ex\u200by\u2066z\ufeffq\u200f1\u20282\u20293\u20694\u061c5\u20606\udb40\udc417\u00ad8\ufffb9\u2064A\u206fB\ufff9C\udb40\udc00D\udb40\udc7fE\u034fF\u3164G\uffa0H\u2065I\ud834\udd73J\ud834\udd7aK\ud82f\udca0L\ud80d\udc30M\ud80d\udc3fN\u115fO\u17b4P\ufff0Q\u200dj\u200ck\u2010l\u2070m\ufffco\udb40\udc80p\ufe0fq\udb40\udd00r\u180bs", "status": "busy", "cwd": "$P/W"}
 ]
 EOF
 export FAKE_AGENTS="$T/agents.json" CG_SESSION_ID="ffffffff-me"
@@ -209,9 +209,11 @@ expect "home trailing slash" 0 env HOME="$P/" "$OV"
 contains "home trailing slash" "$out" "~/W--wt"
 
 # --- 14 (B11): control characters ---
-contains "escape replaced" "$k" "e?[31mvil?x?y?z?q?1?2?3?4?5?6?7?8?9"
-# ZWJ, ZWNJ and a visible neighbour of the ranges (U+2010) are kept.
-contains "joiners kept" "$k" "9"$'\342\200\215'"j"$'\342\200\214'"k"$'\342\200\220'"l"
+contains "escape replaced" "$k" "e?[31mvil?x?y?z?q?1?2?3?4?5?6?7?8?9?A?B?C?D?E?F?G?H?I?J?K?L?M?N?O?P?Q"
+# Kept: ZWJ, ZWNJ, neighbours just outside the ranges (U+2010, U+2070, U+FFFC,
+# U+E0080), the variation selectors (U+FE0F, U+E0100) and a Mongolian free
+# variation selector (U+180B).
+contains "joiners kept" "$k" "Q"$'\342\200\215'"j"$'\342\200\214'"k"$'\342\200\220'"l"$'\342\201\260'"m"$'\357\277\274'"o"$'\363\240\202\200'"p"$'\357\270\217'"q"$'\363\240\204\200'"r"$'\341\240\213'"s"
 case "$full" in *$'\342\200\256'*|*$'\342\200\213'*|*$'\342\201\246'*|*$'\357\273\277'*) bad "bidi or zero-width character printed" ;; *) ok ;; esac
 case "$full" in *$'\033'*) bad "escape sequence printed" ;; *) ok ;; esac
 
@@ -316,6 +318,10 @@ echo '[{"project":"p\u202eq","area":"a\u2069b","dirty":false,"mtime":"x","sessio
 expect "bidi in badge fields" 0 env FAKE_ACTIVE="$T/bidiactive.json" "$OV"
 contains "bidi in badge project and area" "$out" "p?q (a?b)"
 contains "bidi in badge worktree" "$out" "/w?t"
+# A home directory with an invisible character still shortens to ~ (~ first, then the filter).
+echo '[{"project":"h","area":"","dirty":false,"mtime":"x","session_id":"h1234567","state":"live","mtime_rfc3339":"2026-12-04T10:00:00Z","worktree":"/home/a\u00adb/w"}]' >"$T/shyhome.json"
+expect "home with soft hyphen" 0 env FAKE_ACTIVE="$T/shyhome.json" HOME=$'/home/a\302\255b' "$OV"
+contains "home with soft hyphen" "$out" "~/w"
 echo '5 []' >"$T/two.json"
 expect "cg prints two values" 1 env FAKE_ACTIVE="$T/two.json" "$OV"
 contains "cg two values message" "$err" "cg active --all --json failed"
@@ -420,6 +426,19 @@ for f in "$T/hang4.pid" "$T/hang4.pid.self"; do
   if [ -s "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null; then bad "double Ctrl-C left $(basename "$f") running"; kill -9 "$(cat "$f")"; else ok; fi
 done
 [ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "double Ctrl-C left a temp directory"
+# Ctrl-\ (SIGQUIT) also removes the temp directory; bash skips the EXIT trap on an untrapped one.
+"$OV" --watch 2 >"$T/watch5.out" 2>&1 &
+wpid=$!
+i=0
+while ! grep -q 'Working' "$T/watch5.out" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+kill -QUIT "$wpid"; wait "$wpid"; rc=$?
+[ $rc -eq 131 ] && ok || bad "SIGQUIT exit $rc"
+[ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "SIGQUIT left a temp directory"
+# A closed output pipe ends watch mode at the next redraw and removes the temp directory.
+"$OV" --watch 2 | head -c 1 >/dev/null
+rc=${PIPESTATUS[0]}
+[ $rc -eq 141 ] && ok || bad "closed pipe exit $rc"
+[ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "closed pipe left a temp directory"
 set +m
 
 # --- no temp files left behind ---

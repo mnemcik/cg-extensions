@@ -3,8 +3,9 @@
 #
 # Joins cg's session badges (cg active --all --json) with Claude Code's own
 # session status (claude agents --json --all) on the session ID. Read-only:
-# it leaves no file behind: its temp directory is removed on exit (only a
-# SIGKILL, which can't be trapped, leaves it).
+# it leaves no file behind: its temp directory is removed when it exits, also on
+# INT, TERM, HUP, QUIT and a closed output pipe (only a SIGKILL, which can't be
+# trapped, leaves it).
 # Runs on bash 3.2 (macOS /bin/bash): no associative arrays, no `timeout`.
 set -u
 
@@ -23,14 +24,19 @@ EOF
 }
 
 NEEDS_CG="2.2.0"
-# B11: besides C0, DEL and C1, every printed value has the invisible characters
-# that reorder or hide text replaced: soft hyphen, Arabic letter mark, Mongolian
-# vowel separator, zero-width space, LRM/RLM, line/paragraph separators, bidi
-# embeddings, overrides and isolates, word joiner and invisible operators,
-# deprecated format characters, BOM, interlinear annotation, tag characters.
-# ZWJ and ZWNJ stay: emoji sequences and several scripts need them.
+# B11: besides C0, DEL and C1, every printed value has the characters replaced
+# that print nothing visible and so can hide or reorder text: Unicode's
+# default-ignorable code points (soft hyphen, combining grapheme joiner, Hangul
+# fillers, Khmer inherent vowels, Mongolian vowel separator, zero-width space,
+# LRM/RLM, bidi embeddings, overrides and isolates, word joiner, invisible
+# operators, deprecated format characters, BOM, shorthand format controls,
+# musical symbol formatting, tag characters), plus the line and paragraph
+# separators, interlinear annotation and Egyptian hieroglyph format controls.
+# Kept, because ordinary text needs them: ZWJ and ZWNJ (emoji sequences, several
+# scripts), the variation selectors (emoji presentation, CJK variants) and the
+# Mongolian free variation selectors.
 # Oniguruma regex syntax, passed to jq with --arg.
-INVISIBLE='\x{00AD}\x{061C}\x{180E}\x{200B}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{206F}\x{FEFF}\x{FFF9}-\x{FFFB}\x{E0000}-\x{E007F}'
+INVISIBLE='\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180E}\x{200B}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFFB}\x{13430}-\x{1343F}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E007F}'
 # Seconds to wait for `claude agents` (B12). Tests lower it; not meant for users.
 AGENT_TIMEOUT=${CG_OVERVIEW_AGENT_TIMEOUT:-10}
 case "$AGENT_TIMEOUT" in '' | *[!0-9]*) AGENT_TIMEOUT=10 ;; esac
@@ -97,7 +103,7 @@ umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cg-overview.XXXXXX") || exit 1
 bg_pid="" sleep_pid="" draws=0 afile="" timed_out=false
 cleanup() {
-  trap '' INT TERM HUP # a second Ctrl-C mustn't cut the cleanup short
+  trap '' INT TERM HUP QUIT PIPE # a second Ctrl-C mustn't cut the cleanup short
   if [ -n "$bg_pid" ] && kill -TERM -- "-$bg_pid" 2>/dev/null; then
     local i=0 # the same 1 s grace as run_limited
     while kill -0 -- "-$bg_pid" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1; i=$((i + 1)); done
@@ -163,7 +169,7 @@ def kept_by_cwd: (.cwd | canon) as $c | $c | set and any($checkouts[]; . as $d |
                 elif .cwd | set then ((.cwd | sub("/+$"; "") | split("/") | last) as $l | if $l | set then $l else .cwd end)
                 else "?" end | ctl),
         project: project_area($e),
-        where: (if $e != null and ($e.worktree | set) then $e.worktree elif .cwd | set then .cwd else "" end | ctl | tilde),
+        where: (if $e != null and ($e.worktree | set) then $e.worktree elif .cwd | set then .cwd else "" end | tilde | ctl),
         details: (
           (if $g == "w" and (.waitingFor | set) then [.waitingFor | ctl] else [] end)
           + (if $g == "w" and $watch and wkey != null then ["waiting " + ($now - ($waiting[wkey] // $now) | dur)] else [] end)
@@ -182,7 +188,7 @@ def kept_by_cwd: (.cwd | canon) as $c | $c | set and any($checkouts[]; . as $d |
       project: (if (.session_id | set | not) and (.project | set) then
                   (.project | ctl) + (if .area | set then " (" + (.area | ctl) + ")" else "" end)
                 else project_area(.) end),
-      where: (.worktree // "" | ctl | tilde),
+      where: (.worktree // "" | tilde | ctl),
       details: ((if $state_detail then [.state | ctl] else [] end)
                 + (age as $a | if $a == null then [] else [$a] end)
                 + (if (.state == "stale") and ($state_detail | not) then ["stale"] else [] end)
@@ -396,6 +402,8 @@ if ! $watch; then
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  trap 'exit 131' QUIT
+  trap 'exit 141' PIPE # stdout closed: bash would die without the EXIT trap
   if draw; then
     cat "$tmp/out"
     exit 0
@@ -406,6 +414,8 @@ fi
 
 # B14-B16: redraw until interrupted; a failed draw shows its message and the next one tries again.
 trap 'exit 0' INT TERM HUP
+trap 'exit 131' QUIT
+trap 'exit 141' PIPE # e.g. cg overview --watch | head: the next redraw ends it
 while :; do
   draw
   printf '\033[H\033[2J\033[3J' # home, clear the screen and the scrollback
