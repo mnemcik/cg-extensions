@@ -86,9 +86,9 @@ fi
 
 umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cg-overview.XXXXXX") || exit 1
-bg_pid="" sleep_pid=""
+bg_pid="" sleep_pid="" draws=0 afile=""
 cleanup() {
-  [ -n "$bg_pid" ] && { pkill -P "$bg_pid" 2>/dev/null; kill "$bg_pid" 2>/dev/null; }
+  [ -n "$bg_pid" ] && kill -TERM -- "-$bg_pid" 2>/dev/null
   [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
   rm -rf "$tmp"
 }
@@ -107,9 +107,10 @@ def under($d): . == $d or startswith(if $d | endswith("/") then $d else $d + "/"
 def epoch:
   if type != "string" then null
   elif test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}") | not then null
-  else (.[0:19] + "Z" | fromdateiso8601) as $t
+  else (try (.[0:19] + "Z" | fromdateiso8601) catch null) as $t
     | (capture("(?<s>[+-])(?<h>[0-9]{2}):(?<m>[0-9]{2})$") // null) as $o
-    | if $o == null then $t
+    | if $t == null then null
+      elif $o == null then $t
       else (($o.h | tonumber) * 3600 + ($o.m | tonumber) * 60) as $off
         | if $o.s == "+" then $t - $off else $t + $off end
       end
@@ -124,7 +125,8 @@ def age: (.mtime_rfc3339 // "" | epoch) as $t | if $t == null then null else ($n
 def canon: if set then ($canon[.] // .) else . end;
 def kept_by_cwd: (.cwd | canon) as $c | $c | set and any($checkouts[]; . as $d | $c | under($d));
 
-($active | map(select(.session_id | set)) | map({key: .session_id, value: .}) | from_entries) as $badge
+($active | map(objects)) as $active
+| ($active | map(select(.session_id | set)) | map({key: .session_id, value: .}) | from_entries) as $badge
 | def entry_of: if .sessionId | set then $badge[.sessionId] else null end;
   def group_of:
     if .kind == "background" then
@@ -218,45 +220,53 @@ JQ
 # True when file $1 holds exactly one JSON value and it is an array.
 is_one_array() { [ "$(jq -s 'length == 1 and (.[0] | type == "array")' "$1" 2>/dev/null)" = true ]; }
 
+# True while background job $1 (started by this shell) still runs. Reads bash's own job
+# table, so a PID the system has reused for another process never counts.
+job_running() {
+  case " $(jobs -pr | tr '\n' ' ') " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
 # Runs a command in the background with a time limit of $1 seconds, as `timeout` would
-# (macOS has none). Returns the command's status, or 124 when the limit is reached: then
-# the command and its direct children get SIGTERM, and SIGKILL after a 1 s grace. A
-# process that survives even that (stuck in the kernel, e.g. on a stale network mount)
-# is left behind rather than waited for, so a draw never hangs.
+# (macOS has none). Returns the command's status, or 124 when the limit is reached. The
+# command runs in its own process group, so the limit reaches everything it started
+# (a `claude` wrapper's children, a `cd` stuck on a stale network mount): the group gets
+# SIGTERM, then SIGKILL after a 1 s grace. A process that can't die yet (stuck in the
+# kernel) is left behind rather than waited for, so a draw never hangs. stderr is kept
+# off the screen meanwhile: the commands' own, and bash's report of a killed job.
 run_limited() {
-  local limit=$1 i=0 ticks
+  local limit=$1 i=0 rc=124
   shift
-  ticks=$((limit * 10))
+  exec 3>&2 2>/dev/null
+  set -m
   "$@" &
   bg_pid=$!
-  while kill -0 "$bg_pid" 2>/dev/null; do
-    if [ "$i" -ge "$ticks" ]; then
-      pkill -P "$bg_pid" 2>/dev/null
-      kill "$bg_pid" 2>/dev/null
+  set +m
+  while job_running "$bg_pid"; do
+    if [ "$i" -ge $((limit * 10)) ]; then
+      kill -TERM -- "-$bg_pid"
       i=0
-      while kill -0 "$bg_pid" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1; i=$((i + 1)); done
-      if kill -0 "$bg_pid" 2>/dev/null; then
-        pkill -9 -P "$bg_pid" 2>/dev/null
-        kill -9 "$bg_pid" 2>/dev/null
-        sleep 0.1
-      fi
-      kill -0 "$bg_pid" 2>/dev/null || wait "$bg_pid" 2>/dev/null
+      while kill -0 -- "-$bg_pid" && [ "$i" -lt 10 ]; do sleep 0.1; i=$((i + 1)); done
+      kill -0 -- "-$bg_pid" && kill -KILL -- "-$bg_pid" && sleep 0.1
+      job_running "$bg_pid" || wait "$bg_pid"
       bg_pid=""
+      exec 2>&3 3>&-
       return 124
     fi
     sleep 0.1
     i=$((i + 1))
   done
   wait "$bg_pid"
-  local rc=$?
+  rc=$?
   bg_pid=""
+  exec 2>&3 3>&-
   return "$rc"
 }
 
-# exec, so the time limit signals claude itself and its direct children.
-agent_call() { exec claude agents --json --all </dev/null >"$tmp/agents" 2>/dev/null; }
+# Each call gets its own file: a call left behind by the limit can't write into a later draw's.
+agent_call() { exec claude agents --json --all </dev/null >"$afile"; }
 
-# Runs `claude agents --json --all` into $tmp/agents with a time limit (B12).
+# Runs `claude agents --json --all` into $afile with a time limit (B12).
 # Sets $agent_reason (empty when the output is one JSON array).
 read_agents() {
   agent_reason=""
@@ -264,15 +274,27 @@ read_agents() {
     agent_reason="claude not found on PATH"
     return
   fi
+  draws=$((draws + 1))
+  afile="$tmp/agents.$draws"
   run_limited "$AGENT_TIMEOUT" agent_call
   local rc=$?
   if [ "$rc" -eq 124 ]; then
     agent_reason="claude agents timed out after ${AGENT_TIMEOUT} s"
   elif [ "$rc" -ne 0 ]; then
     agent_reason="claude agents exited with status $rc"
-  elif ! is_one_array "$tmp/agents"; then
+  elif ! is_one_array "$afile"; then
     agent_reason="claude agents output is not a JSON array"
   fi
+}
+
+# The workspace checkouts, canonicalised (B5), as a JSON array in $tmp/checkouts.
+list_checkouts() {
+  {
+    printf '%s\n' "$wsp"
+    git_clean -C "$wsp" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r p; do
+      phys "$p"
+    done
+  } | jq -R . | jq -s 'unique' >"$tmp/checkouts"
 }
 
 # Canonical form of each agent cwd that exists (symlinks resolved, B5), as a JSON object.
@@ -293,7 +315,7 @@ draw() {
     elif [ -s "$tmp/active.err" ]; then
       # cg's own message, with control characters replaced as for every other printed value (B11).
       jq -Rr 'gsub("[\u0000-\u0008\u000b-\u001f\u007f-\u009f]"; "?")' <"$tmp/active.err" >"$tmp/out" 2>/dev/null \
-        || LC_ALL=C tr -d '\000-\010\013-\037\177' <"$tmp/active.err" >"$tmp/out"
+        || echo "cg overview: cg active --all --json failed" >"$tmp/out"
     else
       echo "cg overview: cg active --all --json failed" >"$tmp/out"
     fi
@@ -301,16 +323,12 @@ draw() {
   fi
 
   # Workspace checkouts, canonicalised (B5).
-  {
-    printf '%s\n' "$wsp"
-    git_clean -C "$wsp" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r p; do
-      phys "$p"
-    done
-  } | jq -R . | jq -s 'unique' >"$tmp/checkouts"
+  # Under the time limit too (a worktree on a stale mount); past it, the main checkout only.
+  run_limited "$AGENT_TIMEOUT" list_checkouts || jq -n --arg w "$wsp" '[$w]' >"$tmp/checkouts"
 
   read_agents
   if [ -z "$agent_reason" ]; then
-    cp "$tmp/agents" "$tmp/agents.json"
+    mv "$afile" "$tmp/agents.json"
     # A directory that blocks (a stale network mount) mustn't hang the draw: past the
     # limit, cwds are compared as Claude Code reports them.
     run_limited "$AGENT_TIMEOUT" canon_cwds || printf '{}' >"$tmp/canon"

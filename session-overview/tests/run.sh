@@ -62,7 +62,7 @@ case "${FAKE_CLAUDE_MODE:-ok}" in
   object) echo '{"a":1}'; exit 0 ;;
   two) echo '5 []'; exit 0 ;;
   stubborn) trap '' TERM; echo $$ >"$FAKE_HANG_PID.self"; sleep 30 & echo $! >"$FAKE_HANG_PID"; while :; do wait; sleep 0.1; done ;; # ignores SIGTERM
-  hang) sleep 30 & echo $! >"$FAKE_HANG_PID"; wait; exit 0 ;; # a wrapper that doesn't exec its child
+  hang) bash -c 'sleep 30 & echo $! >"$FAKE_HANG_PID"; wait' & wait; exit 0 ;; # the sleep is a grandchild
   seq)
     n=$(cat "$FAKE_SEQ/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$FAKE_SEQ/n"
     f="$FAKE_SEQ/$n.json"; [ -f "$f" ] || f="$FAKE_SEQ/last.json"
@@ -274,6 +274,7 @@ expect "claude missing" 0 env PATH="$T/nocl" "$OV"
 contains "claude missing" "$out" "agent status unavailable: claude not found on PATH"
 expect "claude timeout" 0 env FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang.pid" CG_OVERVIEW_AGENT_TIMEOUT=1 "$OV"
 contains "claude timeout" "$out" "agent status unavailable: claude agents timed out after 1 s"
+[ -z "$err" ] && ok || bad "claude timeout: stderr not empty: $err"
 sleep 0.5
 if [ -s "$T/hang.pid" ] && kill -0 "$(cat "$T/hang.pid")" 2>/dev/null; then
   bad "claude timeout: the agent call's child is still running"; kill "$(cat "$T/hang.pid")"
@@ -287,8 +288,8 @@ sleep 0.3
 [ -s "$T/hang2.pid" ] && kill -0 "$(cat "$T/hang2.pid")" 2>/dev/null && { bad "stubborn child still running"; kill -9 "$(cat "$T/hang2.pid")"; } || ok
 [ -s "$T/hang2.pid.self" ] && kill -0 "$(cat "$T/hang2.pid.self")" 2>/dev/null && { bad "stubborn claude still running"; kill -9 "$(cat "$T/hang2.pid.self")"; } || ok
 # A leading zero is decimal, not octal.
-expect "timeout 01" 0 env FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang3.pid" CG_OVERVIEW_AGENT_TIMEOUT=01 "$OV"
-contains "timeout 01" "$out" "timed out after 1 s"
+expect "timeout 08" 0 env FAKE_CLAUDE_MODE=fail CG_OVERVIEW_AGENT_TIMEOUT=08 "$OV"
+contains "timeout 08" "$out" "agent status unavailable: claude agents exited with status 3"
 expect "claude fail with --stale" 0 env FAKE_CLAUDE_MODE=fail "$OV" --stale
 contains "unavailable stale shown" "$(group "$out" "Agent status unknown" | grep cccccccc)" "stale"
 expect "old cg" 1 env FAKE_CG_MODE=oldflag "$OV"
@@ -302,6 +303,11 @@ echo '5 []' >"$T/two.json"
 expect "cg prints two values" 1 env FAKE_ACTIVE="$T/two.json" "$OV"
 contains "cg two values message" "$err" "cg active --all --json failed"
 echo '[{"project":"p","area":"","dirty":false,"mtime":"x","session_id":"n1234567","state":"live","mtime_rfc3339":5,"worktree":""}]' >"$T/numtime.json"
+# A malformed element of cg's array and an impossible date don't fail the draw.
+echo '[5, null, {"project":"p","area":"","dirty":false,"mtime":"x","session_id":"m1234567","state":"live","mtime_rfc3339":"2026-13-45T10:00:00Z","worktree":""}]' >"$T/badactive.json"
+expect "malformed badges" 0 env FAKE_ACTIVE="$T/badactive.json" FAKE_AGENTS="$T/empty.json" "$OV"
+contains "malformed badges listed" "$out" "m1234567"
+lacks "impossible date no age" "$(printf '%s\n' "$out" | grep m1234567)" "ago"
 expect "numeric mtime_rfc3339" 0 env FAKE_ACTIVE="$T/numtime.json" FAKE_AGENTS="$T/empty.json" "$OV"
 contains "numeric mtime_rfc3339 listed" "$out" "n1234567"
 
