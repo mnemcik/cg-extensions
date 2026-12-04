@@ -230,6 +230,7 @@ def kept_by_cwd: (.cwd | canon) as $c | $c | set and any($checkouts[]; . as $d |
   | {
       text: (
         (if $agents == null then ["agent status unavailable: " + ($reason | ctl)] else [] end)
+        + (if $resolved then [] else ["paths not resolved within \($limit) s: sessions in a worktree or a symlinked directory may be missing"] end)
         + (if ($rows | length) == 0 then ["No sessions."]
            else [ $order[] as [$k, $title]
                   | ($rows | map(select(.group == $k)) | sort_by(.project, .label)) as $g
@@ -240,7 +241,10 @@ def kept_by_cwd: (.cwd | canon) as $c | $c | set and any($checkouts[]; . as $d |
              ["", "\($left) other Claude Code session\(if $left == 1 then "" else "s" end) not shown (cg overview --everywhere lists \(if $left == 1 then "it" else "them" end))"]
            else [] end)
       ),
-      waiting: ($rows | map(select(.wkey != null) | {key: .wkey, value: ($waiting[.wkey] // $now)}) | from_entries)
+      # Every session Claude Code reports as waiting, shown or not: one that drops out of
+      # the list only because its directory couldn't be resolved keeps its count, and one
+      # that stops waiting loses it (B15).
+      waiting: ($all | map(select(group_of == "w") | wkey | select(. != null) | {key: ., value: ($waiting[.] // $now)}) | from_entries)
     }
 JQ
 
@@ -326,10 +330,16 @@ read_agents() {
 }
 
 # The workspace checkouts, canonicalised (B5), as a JSON array in $tmp/checkouts.
+# Fails when git fails in a git workspace (a workspace that isn't a git repository has no
+# linked worktrees).
 list_checkouts() {
+  local wl=""
+  if git_clean -C "$wsp" rev-parse --git-dir >/dev/null 2>&1; then
+    wl=$(git_clean -C "$wsp" worktree list --porcelain 2>/dev/null) || return 1
+  fi
   {
     printf '%s\n' "$wsp"
-    git_clean -C "$wsp" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r p; do
+    printf '%s\n' "$wl" | sed -n 's/^worktree //p' | while IFS= read -r p; do
       phys "$p"
     done
   } | jq -R . | jq -s 'unique' >"$tmp/checkouts.$draws" && mv "$tmp/checkouts.$draws" "$tmp/checkouts"
@@ -375,7 +385,7 @@ draw() {
 
   # Workspace checkouts, canonicalised (B5).
   # Under the time limit too (a worktree on a stale mount); past it, the main checkout only.
-  resolved=true # false when a path step hit its limit: rows can drop out of their group
+  resolved=true # false when a path step failed or hit its limit: rows can drop out (a notice says so)
   if ! run_limited "$AGENT_TIMEOUT" list_checkouts; then
     resolved=false
     rm -f "$tmp/checkouts.$draws"
@@ -406,6 +416,8 @@ draw() {
     --arg reason "$agent_reason" \
     --arg home "${HOME:-}" \
     --arg inv "$INVISIBLE" \
+    --argjson resolved "$resolved" \
+    --argjson limit "$AGENT_TIMEOUT" \
     --arg caller "$caller" \
     --argjson now "$(date +%s)" \
     --argjson everywhere "$everywhere" \
@@ -421,15 +433,9 @@ draw() {
     return 1
   fi
   # The waiting record moves on only when the agent status was read: a draw without it
-  # keeps the record, so a passing failure doesn't restart every count. When a path step
-  # timed out, rows can drop out only because their directory couldn't be resolved: the
-  # draw's entries are added to the record and no old one is dropped.
+  # keeps the record, so a passing failure doesn't restart every count.
   if $watch && [ -z "$agent_reason" ]; then
-    if $resolved; then
-      jq -c '.waiting' "$tmp/result" >"$tmp/waiting.new"
-    else
-      jq -c --slurpfile old "$tmp/waiting" '$old[0] + .waiting' "$tmp/result" >"$tmp/waiting.new"
-    fi && mv "$tmp/waiting.new" "$tmp/waiting"
+    jq -c '.waiting' "$tmp/result" >"$tmp/waiting.new" && mv "$tmp/waiting.new" "$tmp/waiting"
   fi
   return 0
 }
@@ -468,7 +474,7 @@ while :; do
   # stdout: a closed reader (cat killed by SIGPIPE, or a failed write to a pipe when
   # SIGPIPE was ignored on entry, e.g. | head) ends quietly. Any other error is
   # reported, and the next draw tries again (B16).
-  if ! { printf '\033[H\033[2J\033[3J' && cat "$tmp/out"; } >"$tmp/screen" 2>/dev/null; then
+  if ! { { printf '\033[H\033[2J\033[3J' && cat "$tmp/out"; } >"$tmp/screen"; } 2>/dev/null; then
     echo "cg overview: could not write the screen to $tmp" >&2
     rc=0
   else

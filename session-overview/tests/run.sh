@@ -83,6 +83,7 @@ real_git=$(command -v git)
 cat >"$T/bin/git" <<C
 #!/usr/bin/env bash
 case "\$*" in *"worktree list"*) printf 'git %s GIT_DIR=%s\n' "\$*" "\${GIT_DIR-unset}" >>"\$FAKE_GIT_LOG" ;; esac
+case "\$*" in *"worktree list"*) [ -n "\${FAKE_GIT_FAIL:-}" ] && [ -e "\$FAKE_GIT_FAIL" ] && exit 128 ;; esac
 exec "$real_git" "\$@"
 C
 chmod +x "$T/bin/cg" "$T/bin/claude" "$T/bin/git"
@@ -452,6 +453,27 @@ while [ "$(grep -c 'agent status unavailable' "$T/watch4.out" 2>/dev/null)" -lt 
 n=$(ls "$TMPDIR"/cg-overview.*/ 2>/dev/null | grep -Ec '^(agents|checkouts|canon)\.[0-9]')
 kill -INT "$wpid"; wait "$wpid"
 [ "$n" -le 1 ] && ok || bad "failed agent calls left $n files behind (one may belong to the draw in progress)"
+
+# git failing to list the worktrees: a notice says sessions may be missing. In watch mode
+# a session hidden only by that keeps its waiting count: it shows up later with the count
+# from the first draw, not restarted.
+touch "$T/gitfail"
+expect "git worktree list fails" 0 env FAKE_GIT_FAIL="$T/gitfail" "$OV"
+contains "git fails: notice" "$out" "paths not resolved within 10 s: sessions in a worktree or a symlinked directory may be missing"
+lacks "no notice normally" "$full" "paths not resolved"
+cat >"$T/wtwait.json" <<J
+[{"kind": "interactive", "sessionId": "77777777-wtwait", "name": "wtwait", "status": "waiting", "waitingFor": "input needed", "cwd": "$P/W--wt"}]
+J
+FAKE_GIT_FAIL="$T/gitfail" FAKE_AGENTS="$T/wtwait.json" FAKE_ACTIVE="$T/empty.json" "$OV" --watch 2 >"$T/watch7.out" 2>&1 &
+wpid=$!
+i=0
+while [ "$(grep -c 'paths not resolved' "$T/watch7.out" 2>/dev/null)" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+rm -f "$T/gitfail"
+i=0
+while ! grep -q 'wtwait' "$T/watch7.out" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+kill -INT "$wpid"; wait "$wpid"
+w7=$(grep 'wtwait' "$T/watch7.out" | head -1 | sed -n 's/.*waiting \([0-9][0-9]*\)s.*/\1/p')
+[ -n "$w7" ] && [ "$w7" -ge 2 ] && ok || bad "hidden waiting session: want its count kept (>= 2s) when it shows up, got '$w7'"
 
 # Ctrl-C twice while a call that ignores SIGTERM runs: the cleanup still kills it and
 # removes the temp directory.
