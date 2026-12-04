@@ -56,11 +56,13 @@ C
 cat >"$T/bin/claude" <<'C'
 #!/usr/bin/env bash
 [ "$*" = "agents --json --all" ] || { echo "fake claude: unexpected args: $*" >&2; exit 64; }
+[ -n "${FAKE_FD3:-}" ] && [ -e /dev/fd/3 ] && echo open >"$FAKE_FD3"
 case "${FAKE_CLAUDE_MODE:-ok}" in
   fail) echo boom >&2; exit 3 ;;
   nonjson) echo 'not json'; exit 0 ;;
   object) echo '{"a":1}'; exit 0 ;;
   two) echo '5 []'; exit 0 ;;
+  rc124) exit 124 ;;
   stubborn) trap '' TERM; echo $$ >"$FAKE_HANG_PID.self"; sleep 30 & echo $! >"$FAKE_HANG_PID"; while :; do wait; sleep 0.1; done ;; # ignores SIGTERM
   hang) bash -c 'sleep 30 & echo $! >"$FAKE_HANG_PID"; wait' & wait; exit 0 ;; # the sleep is a grandchild
   seq)
@@ -270,6 +272,11 @@ for b in cg git; do ln -sf "$T/bin/$b" "$T/nocl/$b"; done
 for b in jq bash env sh sed grep sort mktemp rm mv cp cat date sleep awk tr; do
   src=$(command -v "$b") && [ ! -e "$T/nocl/$b" ] && ln -s "$src" "$T/nocl/$b"
 done
+expect "claude exits 124" 0 env FAKE_CLAUDE_MODE=rc124 "$OV"
+contains "claude exits 124" "$out" "agent status unavailable: claude agents exited with status 124"
+rm -f "$T/fd3"
+expect "no fd 3 in claude" 0 env FAKE_FD3="$T/fd3" "$OV"
+[ ! -e "$T/fd3" ] && ok || bad "claude inherited fd 3"
 expect "claude missing" 0 env PATH="$T/nocl" "$OV"
 contains "claude missing" "$out" "agent status unavailable: claude not found on PATH"
 expect "claude timeout" 0 env FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang.pid" CG_OVERVIEW_AGENT_TIMEOUT=1 "$OV"
@@ -290,6 +297,8 @@ sleep 0.3
 # A leading zero is decimal, not octal.
 expect "timeout 08" 0 env FAKE_CLAUDE_MODE=fail CG_OVERVIEW_AGENT_TIMEOUT=08 "$OV"
 contains "timeout 08" "$out" "agent status unavailable: claude agents exited with status 3"
+expect "timeout 02" 0 env FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang3.pid" CG_OVERVIEW_AGENT_TIMEOUT=02 "$OV"
+contains "timeout 02" "$out" "agent status unavailable: claude agents timed out after 2 s"
 expect "claude fail with --stale" 0 env FAKE_CLAUDE_MODE=fail "$OV" --stale
 contains "unavailable stale shown" "$(group "$out" "Agent status unknown" | grep cccccccc)" "stale"
 expect "old cg" 1 env FAKE_CG_MODE=oldflag "$OV"
@@ -379,6 +388,14 @@ while [ "$(grep -c 'not in a Consigliere workspace' "$T/watch3.out" 2>/dev/null)
 kill -0 "$wpid" 2>/dev/null && ok || bad "watch exited on a failing draw"
 kill -INT "$wpid"; wait "$wpid"
 [ "$(grep -c 'not in a Consigliere workspace' "$T/watch3.out")" -ge 2 ] && ok || bad "watch didn't retry: $(cat "$T/watch3.out")"
+# Failed agent calls leave no files behind in watch mode.
+FAKE_CLAUDE_MODE=nonjson "$OV" --watch 2 >"$T/watch4.out" 2>&1 &
+wpid=$!
+i=0
+while [ "$(grep -c 'agent status unavailable' "$T/watch4.out" 2>/dev/null)" -lt 3 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+n=$(ls "$TMPDIR"/cg-overview.*/ 2>/dev/null | grep -c '^agents')
+kill -INT "$wpid"; wait "$wpid"
+[ "$n" -le 1 ] && ok || bad "failed agent calls left $n files behind (one may belong to the draw in progress)"
 
 set +m
 

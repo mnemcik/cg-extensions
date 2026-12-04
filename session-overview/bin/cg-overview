@@ -86,9 +86,11 @@ fi
 
 umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cg-overview.XXXXXX") || exit 1
-bg_pid="" sleep_pid="" draws=0 afile=""
+bg_pid="" sleep_pid="" draws=0 afile="" timed_out=false
 cleanup() {
-  [ -n "$bg_pid" ] && kill -TERM -- "-$bg_pid" 2>/dev/null
+  if [ -n "$bg_pid" ]; then
+    kill -TERM -- "-$bg_pid" 2>/dev/null && sleep 0.2 && kill -KILL -- "-$bg_pid" 2>/dev/null
+  fi
   [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
   rm -rf "$tmp"
 }
@@ -228,18 +230,19 @@ job_running() {
 }
 
 # Runs a command in the background with a time limit of $1 seconds, as `timeout` would
-# (macOS has none). Returns the command's status, or 124 when the limit is reached. The
+# (macOS has none). Returns the command's status, or 124 with $timed_out true when the limit is reached. The
 # command runs in its own process group, so the limit reaches everything it started
 # (a `claude` wrapper's children, a `cd` stuck on a stale network mount): the group gets
 # SIGTERM, then SIGKILL after a 1 s grace. A process that can't die yet (stuck in the
 # kernel) is left behind rather than waited for, so a draw never hangs. stderr is kept
 # off the screen meanwhile: the commands' own, and bash's report of a killed job.
 run_limited() {
-  local limit=$1 i=0 rc=124
+  local limit=$1 i=0 rc=0
   shift
+  timed_out=false
   exec 3>&2 2>/dev/null
   set -m
-  "$@" &
+  "$@" 3>&- &
   bg_pid=$!
   set +m
   while job_running "$bg_pid"; do
@@ -248,9 +251,11 @@ run_limited() {
       i=0
       while kill -0 -- "-$bg_pid" && [ "$i" -lt 10 ]; do sleep 0.1; i=$((i + 1)); done
       kill -0 -- "-$bg_pid" && kill -KILL -- "-$bg_pid" && sleep 0.1
-      job_running "$bg_pid" || wait "$bg_pid"
+      # A job that can't die yet is disowned: bash then never reports it on the screen later.
+      if job_running "$bg_pid"; then disown "$bg_pid"; else wait "$bg_pid"; fi
       bg_pid=""
       exec 2>&3 3>&-
+      timed_out=true
       return 124
     fi
     sleep 0.1
@@ -278,13 +283,15 @@ read_agents() {
   afile="$tmp/agents.$draws"
   run_limited "$AGENT_TIMEOUT" agent_call
   local rc=$?
-  if [ "$rc" -eq 124 ]; then
+  if $timed_out; then
     agent_reason="claude agents timed out after ${AGENT_TIMEOUT} s"
   elif [ "$rc" -ne 0 ]; then
     agent_reason="claude agents exited with status $rc"
   elif ! is_one_array "$afile"; then
     agent_reason="claude agents output is not a JSON array"
   fi
+  # A failed call's file goes now (a call left behind keeps writing only to the unlinked file).
+  [ -n "$agent_reason" ] && rm -f "$afile"
 }
 
 # The workspace checkouts, canonicalised (B5), as a JSON array in $tmp/checkouts.
