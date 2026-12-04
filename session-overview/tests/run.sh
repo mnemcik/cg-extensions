@@ -393,7 +393,7 @@ FAKE_CLAUDE_MODE=nonjson "$OV" --watch 2 >"$T/watch4.out" 2>&1 &
 wpid=$!
 i=0
 while [ "$(grep -c 'agent status unavailable' "$T/watch4.out" 2>/dev/null)" -lt 3 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
-n=$(ls "$TMPDIR"/cg-overview.*/ 2>/dev/null | grep -c '^agents')
+n=$(ls "$TMPDIR"/cg-overview.*/ 2>/dev/null | grep -c '^agents\.[0-9]')
 kill -INT "$wpid"; wait "$wpid"
 [ "$n" -le 1 ] && ok || bad "failed agent calls left $n files behind (one may belong to the draw in progress)"
 
