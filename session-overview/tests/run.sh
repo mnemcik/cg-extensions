@@ -49,7 +49,7 @@ printf 'pwd=%s\nCG_WORKSPACE=%s\n' "$(pwd -P)" "${CG_WORKSPACE-unset}" >"$FAKE_C
 case "${FAKE_CG_MODE:-ok}" in
   oldflag) printf 'Error: unknown flag: --all\nUsage:\n  cg active [flags]\n\nFlags:\n  -h, --help   help for active\n' >&2; exit 1 ;;
   fail) echo "Error: not in a Consigliere workspace (no .cg.json found)" >&2; exit 1 ;;
-  failesc) printf 'Error: bad \033[31mname\n' >&2; exit 1 ;;
+  failesc) printf 'Error: bad \033[31mname\342\200\256x\tend\n' >&2; exit 1 ;;
 esac
 cat "$FAKE_ACTIVE"
 C
@@ -131,7 +131,7 @@ cat >"$T/agents.json" <<EOF
   {"kind": "interactive", "sessionId": "13131313-link", "status": "idle", "cwd": "$P/W-link/sub"},
   {"kind": "interactive", "sessionId": "14141414-sibling", "name": "sibling", "status": "idle", "cwd": "$P/W-other"},
   {"kind": "interactive", "sessionId": "15151515-other", "name": "otherrepo", "status": "busy", "cwd": "$P/X"},
-  {"kind": "interactive", "sessionId": "16161616-esc", "name": "e\u001b[31mvil\u202ex\u200by\u2066z\ufeffq", "status": "busy", "cwd": "$P/W"}
+  {"kind": "interactive", "sessionId": "16161616-esc", "name": "e\u001b[31mvil\u202ex\u200by\u2066z\ufeffq\u200f1\u20282\u20293\u20694\u061c5\u20606\udb40\udc417\u00ad8\ufffb9\u200dj\u200ck\u2010l", "status": "busy", "cwd": "$P/W"}
 ]
 EOF
 export FAKE_AGENTS="$T/agents.json" CG_SESSION_ID="ffffffff-me"
@@ -209,7 +209,9 @@ expect "home trailing slash" 0 env HOME="$P/" "$OV"
 contains "home trailing slash" "$out" "~/W--wt"
 
 # --- 14 (B11): control characters ---
-contains "escape replaced" "$k" "e?[31mvil?x?y?z?q"
+contains "escape replaced" "$k" "e?[31mvil?x?y?z?q?1?2?3?4?5?6?7?8?9"
+# ZWJ, ZWNJ and a visible neighbour of the ranges (U+2010) are kept.
+contains "joiners kept" "$k" "9"$'\342\200\215'"j"$'\342\200\214'"k"$'\342\200\220'"l"
 case "$full" in *$'\342\200\256'*|*$'\342\200\213'*|*$'\342\201\246'*|*$'\357\273\277'*) bad "bidi or zero-width character printed" ;; *) ok ;; esac
 case "$full" in *$'\033'*) bad "escape sequence printed" ;; *) ok ;; esac
 
@@ -308,7 +310,12 @@ expect "old cg" 1 env FAKE_CG_MODE=oldflag "$OV"
 expect "cg fails" 1 env FAKE_CG_MODE=fail "$OV"
 [ "$err" = "Error: not in a Consigliere workspace (no .cg.json found)" ] && ok || bad "cg fails stderr: $err"
 expect "cg fails with an escape" 1 env FAKE_CG_MODE=failesc "$OV"
-[ "$err" = "Error: bad ?[31mname" ] && ok || bad "cg stderr escape: $err"
+[ "$err" = "Error: bad ?[31mname?x"$'\t'"end" ] && ok || bad "cg stderr escape: $err"
+# Badge fields go through the same filter: project, area, worktree.
+echo '[{"project":"p\u202eq","area":"a\u2069b","dirty":false,"mtime":"x","session_id":"r1234567","state":"live","mtime_rfc3339":"2026-12-04T10:00:00Z","worktree":"/w\u200bt"}]' >"$T/bidiactive.json"
+expect "bidi in badge fields" 0 env FAKE_ACTIVE="$T/bidiactive.json" "$OV"
+contains "bidi in badge project and area" "$out" "p?q (a?b)"
+contains "bidi in badge worktree" "$out" "/w?t"
 echo '5 []' >"$T/two.json"
 expect "cg prints two values" 1 env FAKE_ACTIVE="$T/two.json" "$OV"
 contains "cg two values message" "$err" "cg active --all --json failed"

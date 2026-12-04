@@ -3,7 +3,8 @@
 #
 # Joins cg's session badges (cg active --all --json) with Claude Code's own
 # session status (claude agents --json --all) on the session ID. Read-only:
-# it leaves no file outside its own temp directory, which it removes on exit.
+# it leaves no file behind: its temp directory is removed on exit (only a
+# SIGKILL, which can't be trapped, leaves it).
 # Runs on bash 3.2 (macOS /bin/bash): no associative arrays, no `timeout`.
 set -u
 
@@ -22,6 +23,14 @@ EOF
 }
 
 NEEDS_CG="2.2.0"
+# B11: besides C0, DEL and C1, every printed value has the invisible characters
+# that reorder or hide text replaced: soft hyphen, Arabic letter mark, Mongolian
+# vowel separator, zero-width space, LRM/RLM, line/paragraph separators, bidi
+# embeddings, overrides and isolates, word joiner and invisible operators,
+# deprecated format characters, BOM, interlinear annotation, tag characters.
+# ZWJ and ZWNJ stay: emoji sequences and several scripts need them.
+# Oniguruma regex syntax, passed to jq with --arg.
+INVISIBLE='\x{00AD}\x{061C}\x{180E}\x{200B}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{206F}\x{FEFF}\x{FFF9}-\x{FFFB}\x{E0000}-\x{E007F}'
 # Seconds to wait for `claude agents` (B12). Tests lower it; not meant for users.
 AGENT_TIMEOUT=${CG_OVERVIEW_AGENT_TIMEOUT:-10}
 case "$AGENT_TIMEOUT" in '' | *[!0-9]*) AGENT_TIMEOUT=10 ;; esac
@@ -105,9 +114,7 @@ caller=${CG_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}
 # The one jq program that joins, groups and formats a draw (B4-B11, B15).
 # Output: {"text": [lines], "waiting": {key: first-seen epoch}}.
 read -r -d '' PROGRAM <<'JQ'
-# C0, DEL, C1, and the invisible format characters that reorder or hide text
-# (zero-width, bidi embeddings and isolates, line/paragraph separators, BOM).
-def ctl: tostring | gsub("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]"; "?");
+def ctl: tostring | gsub("[\\x{0000}-\\x{001F}\\x{007F}-\\x{009F}" + $inv + "]"; "?");
 def set: type == "string" and . != "";
 def tilde: ($home | sub("/+$"; "")) as $home | if $home != "" and (. == $home or startswith($home + "/")) then "~" + .[($home | length):] else . end;
 def under($d): . == $d or startswith(if $d | endswith("/") then $d else $d + "/" end);
@@ -328,7 +335,7 @@ draw() {
       echo "cg overview needs cg $NEEDS_CG or later (cg active --all)" >"$tmp/out"
     elif [ -s "$tmp/active.err" ]; then
       # cg's own message, with control characters replaced as for every other printed value (B11).
-      jq -Rr 'gsub("[\u0000-\u0008\u000b-\u001f\u007f-\u009f]"; "?")' <"$tmp/active.err" >"$tmp/out" 2>/dev/null \
+      jq -Rr --arg inv "$INVISIBLE" 'gsub("[\\x{0000}-\\x{0008}\\x{000B}-\\x{001F}\\x{007F}-\\x{009F}" + $inv + "]"; "?")' <"$tmp/active.err" >"$tmp/out" 2>/dev/null \
         || echo "cg overview: cg active --all --json failed" >"$tmp/out"
     else
       echo "cg overview: cg active --all --json failed" >"$tmp/out"
@@ -365,6 +372,7 @@ draw() {
     --slurpfile waiting "$tmp/waiting" \
     --arg reason "$agent_reason" \
     --arg home "${HOME:-}" \
+    --arg inv "$INVISIBLE" \
     --arg caller "$caller" \
     --argjson now "$(date +%s)" \
     --argjson everywhere "$everywhere" \
