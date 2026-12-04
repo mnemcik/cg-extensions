@@ -86,15 +86,19 @@ case "\$*" in *"worktree list"*) printf 'git %s GIT_DIR=%s\n' "\$*" "\${GIT_DIR-
 case "\$*" in *"worktree list"*) [ -n "\${FAKE_GIT_FAIL:-}" ] && [ -e "\$FAKE_GIT_FAIL" ] && exit 128 ;; esac
 exec "$real_git" "\$@"
 C
-# A jq wrapper that, with FAKE_JQ_FAIL set, writes part of the list and fails when the
-# list is written out; with FAKE_JQ_FAIL=dir it also turns that file into a directory,
-# so a message written to it would fail too.
+# A jq wrapper that, while the file named by FAKE_JQ_FAIL exists, writes only part of
+# the list when it is written out: and fails ("fail"), exits 0 as jq before 1.7 does
+# after a short write ("short"), or also turns the list file into a directory, so any
+# message written there would fail too ("dir").
 real_jq=$(command -v jq)
 cat >"$T/bin/jq" <<C
 #!/usr/bin/env bash
-if [ -n "\${FAKE_JQ_FAIL:-}" ] && [ "\$1 \$2" = "-r .text[]" ]; then
+if [ -n "\${FAKE_JQ_FAIL:-}" ] && [ -e "\$FAKE_JQ_FAIL" ] && [ "\$1 \$2" = "-r .text[]" ]; then
   echo PARTIAL
-  [ "\$FAKE_JQ_FAIL" = dir ] && rm -f "\${3%/result}/out" && mkdir "\${3%/result}/out"
+  case "\$(cat "\$FAKE_JQ_FAIL")" in
+    short) exit 0 ;;
+    dir) rm -f "\${3%/result}/out" && mkdir "\${3%/result}/out" ;;
+  esac
   exit 1
 fi
 exec "$real_jq" "\$@"
@@ -586,21 +590,35 @@ alive "$wpid" && ok || bad "watch ended on an unwritable stdout"
 kill -INT "$wpid"; wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "watch unwritable stdout: Ctrl-C exit $rc"
 [ "$(grep -c "^cg overview: could not write the output$" "$T/watch6.err")" -ge 2 ] && ok || bad "watch unwritable stdout: write errors not reported: $(cat "$T/watch6.err")"
-# The list can't be written to the temp file (and, with dir, neither can a message):
-# the message goes to stderr and nothing of the partial list is shown.
-expect "list not written" 1 env FAKE_JQ_FAIL=dir "$OV"
-case "$err" in "cg overview: could not write the list to "*) ok ;; *) bad "list not written: stderr: $err" ;; esac
-lacks "list not written: stdout" "$out" "PARTIAL"
-FAKE_JQ_FAIL=1 "$OV" --watch 2 >"$T/watch8.out" 2>"$T/watch8.err" &
+# The list can't be written to the temp directory (a failing write, a short write jq
+# doesn't report, and with dir a message written there would fail too): the message
+# goes to stderr and nothing of the partial list is shown.
+for mode in fail short dir; do
+  echo "$mode" >"$T/jqfail"
+  expect "list not written ($mode)" 1 env FAKE_JQ_FAIL="$T/jqfail" "$OV"
+  [ "$err" = "cg overview: could not write the list to the temp directory" ] && ok || bad "list not written ($mode): stderr: $err"
+  lacks "list not written ($mode): stdout" "$out" "PARTIAL"
+done
+rm -f "$T/jqfail"
+# In watch mode the failure starts after a good screen: the next screens show the
+# message, never the partial list or the old list as if it were current.
+FAKE_JQ_FAIL="$T/jqfail" "$OV" --watch 2 >"$T/watch8.out" 2>"$T/watch8.err" &
 wpid=$!
 i=0
-while [ "$(cat "$T/watch8.err" 2>/dev/null | grep -c "could not write the list")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ "$(cat "$T/watch8.out" 2>/dev/null | grep -c "Working")" -lt 1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+echo fail >"$T/jqfail"
+i=0
+while [ "$(cat "$T/watch8.out" 2>/dev/null | grep -c "could not write the list")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 alive "$wpid" && ok || bad "watch ended when the list couldn't be written"
 kill -INT "$wpid"; wait "$wpid"; rc=$?
+rm -f "$T/jqfail"
 [ $rc -eq 0 ] && ok || bad "watch list not written: Ctrl-C exit $rc"
-[ "$(grep -c "^cg overview: could not write the list to " "$T/watch8.err")" -ge 2 ] && ok || bad "watch list not written: not reported: $(cat "$T/watch8.err")"
+split_draws "$T/watch8.out"
+contains "watch list not written: good screen first" "$(d 1)" "Working"
+[ "$(d 2)" = "cg overview: could not write the list to the temp directory" ] && ok || bad "watch list not written: screen 2: $(d 2)"
+[ "$(d 3)" = "cg overview: could not write the list to the temp directory" ] && ok || bad "watch list not written: screen 3: $(d 3)"
 lacks "watch list not written: stdout" "$(cat "$T/watch8.out")" "PARTIAL"
-lacks "watch list not written: message on the screen" "$(cat "$T/watch8.out")" "could not write"
+[ ! -s "$T/watch8.err" ] && ok || bad "watch list not written: stderr: $(cat "$T/watch8.err")"
 set +m
 
 # --- no temp files left behind ---

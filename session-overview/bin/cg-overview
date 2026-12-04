@@ -358,35 +358,35 @@ canon_cwds() {
   done | jq -s 'add // {}' >"$tmp/canon.$draws" && mv "$tmp/canon.$draws" "$tmp/canon"
 }
 
-# One draw: prints the whole list (or the failure) to $tmp/out; returns 1 when the draw
-# failed (cg failed or timed out, the session data couldn't be read, or the list
-# couldn't be written). When $tmp/out itself couldn't be written, the message is in
-# $draw_err instead and $tmp/out, which may hold part of the list, isn't shown.
+# One draw: writes the whole list to $tmp/out and returns 0, or puts the failure's
+# message in $draw_err and returns 1 (cg failed or timed out, the session data couldn't
+# be read, or the list couldn't be written). The message is never written to a file,
+# so a full or unwritable temp directory can't lose it, and $tmp/out, which may then
+# hold part of the list, is never shown.
 draw() {
   # Each draw's files have their own names, so a job left behind by a time limit (already
   # sent SIGKILL with its whole group) can't truncate a file a later draw reads.
   draws=$((draws + 1))
   draw_err=""
-  : >"$tmp/out"
   # Under the time limit too: cg reads every badge file, which a stalled filesystem can block.
   run_limited "$AGENT_TIMEOUT" active_call
   local rc=$?
   if $timed_out; then
     rm -f "$tmp/active.$draws" "$tmp/active.err.$draws"
-    echo "cg overview: cg active --all --json timed out after ${AGENT_TIMEOUT} s" >"$tmp/out"
+    draw_err="cg overview: cg active --all --json timed out after ${AGENT_TIMEOUT} s"
     return 1
   fi
   mv "$tmp/active.$draws" "$tmp/active"
   mv "$tmp/active.err.$draws" "$tmp/active.err"
   if [ "$rc" -ne 0 ] || ! is_one_array "$tmp/active"; then
     if grep -q 'unknown flag: --all' "$tmp/active.err" 2>/dev/null; then
-      echo "cg overview needs cg $NEEDS_CG or later (cg active --all)" >"$tmp/out"
+      draw_err="cg overview needs cg $NEEDS_CG or later (cg active --all)"
     elif [ -s "$tmp/active.err" ]; then
       # cg's own message, with control characters replaced as for every other printed value (B11).
-      jq -Rr --arg inv "$INVISIBLE" 'gsub("[\\x{0000}-\\x{0008}\\x{000B}-\\x{001F}\\x{007F}-\\x{009F}" + $inv + "]"; "?")' <"$tmp/active.err" >"$tmp/out" 2>/dev/null \
-        || echo "cg overview: cg active --all --json failed" >"$tmp/out"
+      draw_err=$(jq -Rr --arg inv "$INVISIBLE" 'gsub("[\\x{0000}-\\x{0008}\\x{000B}-\\x{001F}\\x{007F}-\\x{009F}" + $inv + "]"; "?")' <"$tmp/active.err" 2>/dev/null) \
+        && [ -n "$draw_err" ] || draw_err="cg overview: cg active --all --json failed"
     else
-      echo "cg overview: cg active --all --json failed" >"$tmp/out"
+      draw_err="cg overview: cg active --all --json failed"
     fi
     return 1
   fi
@@ -432,11 +432,19 @@ draw() {
     --argjson watch "$watch" \
     '$active[0] as $active | $agents[0] as $agents | $checkouts[0] as $checkouts
      | $canon[0] as $canon | $waiting[0] as $waiting | '"$PROGRAM" >"$tmp/result" || {
-    echo "cg overview: could not read the session data" >"$tmp/out"
+    draw_err="cg overview: could not read the session data"
     return 1
   }
-  if ! jq -r '.text[]' "$tmp/result" >"$tmp/out" 2>/dev/null; then
-    draw_err="cg overview: could not write the list to $tmp"
+  # Every text line is one line (control characters are replaced), so a list cut short
+  # (a full disk, which jq before 1.7 doesn't report) has fewer lines than it should.
+  # (read doesn't count a last line without its newline.)
+  local want="" got=0 _line
+  if want=$(jq '.text | length' "$tmp/result" 2>/dev/null) \
+    && { jq -r '.text[]' "$tmp/result" >"$tmp/out"; } 2>/dev/null; then
+    while IFS= read -r _line; do got=$((got + 1)); done <"$tmp/out"
+  fi
+  if [ -z "$want" ] || [ "$got" != "$want" ]; then
+    draw_err="cg overview: could not write the list to the temp directory"
     return 1
   fi
   # The waiting record moves on only when the agent status was read: a draw without it
@@ -466,7 +474,7 @@ if ! $watch; then
     fi
     exit 0
   fi
-  if [ -n "$draw_err" ]; then echo "$draw_err" >&2; else cat "$tmp/out" >&2; fi
+  printf '%s\n' "$draw_err" >&2
   exit 1
 fi
 
@@ -475,27 +483,23 @@ trap 'exit 0' INT TERM HUP
 trap 'exit 131' QUIT
 while :; do
   draw
-  if [ -n "$draw_err" ]; then
-    # Nothing of $tmp/out is shown; the message goes below the last screen.
-    echo "$draw_err" >&2
+  # Home, clear the screen and the scrollback, then the list or the failed draw's
+  # message, written by one cat: the shell itself never writes to stdout, so a closed
+  # pipe can't kill it before the EXIT trap. The screen file is checked first, so a
+  # failing cat failed on stdout: a closed reader (cat killed by SIGPIPE, or a failed
+  # write to a pipe when SIGPIPE was ignored on entry, e.g. | head) ends quietly. Any
+  # other error is reported, and the next draw tries again (B16).
+  if ! { { printf '\033[H\033[2J\033[3J' && if [ -n "$draw_err" ]; then printf '%s\n' "$draw_err"; else cat "$tmp/out"; fi; } >"$tmp/screen"; } 2>/dev/null; then
+    [ -n "$draw_err" ] && printf '%s\n' "$draw_err" >&2
+    echo "cg overview: could not write the screen to the temp directory" >&2
+    rc=0
   else
-    # Home, clear the screen and the scrollback, then the draw, written by one cat:
-    # the shell itself never writes to stdout, so a closed pipe can't kill it before
-    # the EXIT trap. The screen file is checked first, so a failing cat failed on
-    # stdout: a closed reader (cat killed by SIGPIPE, or a failed write to a pipe when
-    # SIGPIPE was ignored on entry, e.g. | head) ends quietly. Any other error is
-    # reported, and the next draw tries again (B16).
-    if ! { { printf '\033[H\033[2J\033[3J' && cat "$tmp/out"; } >"$tmp/screen"; } 2>/dev/null; then
-      echo "cg overview: could not write the screen to $tmp" >&2
-      rc=0
-    else
-      cat "$tmp/screen" 2>/dev/null
-      rc=$?
-    fi
-    if [ "$rc" -ne 0 ]; then
-      { [ "$rc" -eq 141 ] || [ -p /dev/stdout ]; } && exit 141
-      echo "cg overview: could not write the output" >&2
-    fi
+    cat "$tmp/screen" 2>/dev/null
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    { [ "$rc" -eq 141 ] || [ -p /dev/stdout ]; } && exit 141
+    echo "cg overview: could not write the output" >&2
   fi
   sleep "$interval" &
   sleep_pid=$!
