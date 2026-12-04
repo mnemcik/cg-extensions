@@ -26,6 +26,8 @@ expect() {
   if [ "$got" -eq "$want" ]; then ok; else bad "$name: exit $got, want $want; stdout: $out; stderr: $err"; fi
 }
 contains() { case "$2" in *"$3"*) ok ;; *) bad "$1: lacks '$3' in: $2" ;; esac; }
+# A process that exists and isn't a zombie (kill -0 also succeeds for an unreaped one).
+alive() { kill -0 "$1" 2>/dev/null && ! ps -o stat= -p "$1" 2>/dev/null | grep -q Z; }
 lacks() { case "$2" in *"$3"*) bad "$1: has '$3' in: $2" ;; *) ok ;; esac; }
 # The lines of group $2 in output $1 (from its header to the next blank line).
 group() { printf '%s\n' "$1" | awk -v g="$2" '$0 == g {on = 1; next} on && $0 == "" {exit} on {print}'; }
@@ -52,6 +54,7 @@ fi
 case "${FAKE_CG_MODE:-ok}" in
   oldflag) printf 'Error: unknown flag: --all\nUsage:\n  cg active [flags]\n\nFlags:\n  -h, --help   help for active\n' >&2; exit 1 ;;
   fail) echo "Error: not in a Consigliere workspace (no .cg.json found)" >&2; exit 1 ;;
+  hang) sleep 30 & echo $! >"$FAKE_HANG_PID"; wait; exit 0 ;;
   failesc) printf 'Error: bad \033[31mname\342\200\256x\tend\n' >&2; exit 1 ;;
 esac
 cat "$FAKE_ACTIVE"
@@ -228,9 +231,22 @@ contains "unknown arg usage" "$err" "usage: cg overview"
 expect "-h is unknown" 2 "$OV" -h
 expect "help" 0 "$OV" --help
 contains "help usage" "$out" "usage: cg overview [--everywhere] [--stale] [--watch [SECONDS]]"
-expect "watch 1" 2 "$OV" --watch 1
-expect "watch 3601" 2 "$OV" --watch 3601
-expect "watch 0" 2 "$OV" --watch 0
+# A --watch argument error that regressed would start watching: limit each to 5 s.
+expect_quick() { # name, want, cg-overview args...
+  local name=$1 want=$2 i=0 epid rc
+  shift 2
+  "$OV" "$@" >/dev/null 2>"$T/stderr" &
+  epid=$!
+  while alive "$epid" && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  if alive "$epid"; then kill -TERM "$epid"; wait "$epid" 2>/dev/null; bad "$name: still running after 5 s"; return; fi
+  wait "$epid"; rc=$?
+  [ "$rc" -eq "$want" ] && ok || bad "$name: exit $rc, want $want"
+}
+expect_quick "watch 1" 2 --watch 1
+expect_quick "watch 3601" 2 --watch 3601
+expect_quick "watch 0" 2 --watch 0
+expect_quick "watch 1 then 5" 2 --watch 1 --watch 5
+expect_quick "watch 5 then 1" 2 --watch 5 --watch 1
 expect "positional" 2 "$OV" extra
 # Caller ID from CLAUDE_CODE_SESSION_ID when CG_SESSION_ID is unset.
 out=$(env -u CG_SESSION_ID CLAUDE_CODE_SESSION_ID=55555555-busy "$OV")
@@ -291,7 +307,7 @@ expect "claude timeout" 0 env FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang.pid" 
 contains "claude timeout" "$out" "agent status unavailable: claude agents timed out after 1 s"
 [ -z "$err" ] && ok || bad "claude timeout: stderr not empty: $err"
 sleep 0.5
-if [ -s "$T/hang.pid" ] && kill -0 "$(cat "$T/hang.pid")" 2>/dev/null; then
+if [ -s "$T/hang.pid" ] && alive "$(cat "$T/hang.pid")"; then
   bad "claude timeout: the agent call's child is still running"; kill "$(cat "$T/hang.pid")"
 else ok; fi
 # One that ignores SIGTERM is killed after the grace: the run still ends within the limit.
@@ -300,8 +316,8 @@ expect "claude ignores SIGTERM" 0 env FAKE_CLAUDE_MODE=stubborn FAKE_HANG_PID="$
 contains "claude ignores SIGTERM" "$out" "agent status unavailable: claude agents timed out after 1 s"
 [ $(($(date +%s) - s0)) -le 6 ] && ok || bad "claude ignores SIGTERM: took $(($(date +%s) - s0)) s"
 sleep 0.3
-[ -s "$T/hang2.pid" ] && kill -0 "$(cat "$T/hang2.pid")" 2>/dev/null && { bad "stubborn child still running"; kill -9 "$(cat "$T/hang2.pid")"; } || ok
-[ -s "$T/hang2.pid.self" ] && kill -0 "$(cat "$T/hang2.pid.self")" 2>/dev/null && { bad "stubborn claude still running"; kill -9 "$(cat "$T/hang2.pid.self")"; } || ok
+[ -s "$T/hang2.pid" ] && alive "$(cat "$T/hang2.pid")" && { bad "stubborn child still running"; kill -9 "$(cat "$T/hang2.pid")"; } || ok
+[ -s "$T/hang2.pid.self" ] && alive "$(cat "$T/hang2.pid.self")" && { bad "stubborn claude still running"; kill -9 "$(cat "$T/hang2.pid.self")"; } || ok
 # A leading zero is decimal, not octal.
 expect "timeout 08" 0 env FAKE_CLAUDE_MODE=fail CG_OVERVIEW_AGENT_TIMEOUT=08 "$OV"
 contains "timeout 08" "$out" "agent status unavailable: claude agents exited with status 3"
@@ -316,6 +332,11 @@ expect "cg fails" 1 env FAKE_CG_MODE=fail "$OV"
 [ "$err" = "Error: not in a Consigliere workspace (no .cg.json found)" ] && ok || bad "cg fails stderr: $err"
 expect "cg fails with an escape" 1 env FAKE_CG_MODE=failesc "$OV"
 [ "$err" = "Error: bad ?[31mname?x"$'\t'"end" ] && ok || bad "cg stderr escape: $err"
+# cg active has the same time limit (a stalled filesystem under the badges).
+expect "cg timeout" 1 env FAKE_CG_MODE=hang FAKE_HANG_PID="$T/hang5.pid" CG_OVERVIEW_AGENT_TIMEOUT=1 "$OV"
+[ "$err" = "cg overview: cg active --all --json timed out after 1 s" ] && ok || bad "cg timeout message: $err"
+sleep 0.5
+if [ -s "$T/hang5.pid" ] && alive "$(cat "$T/hang5.pid")"; then bad "cg timeout: cg's child still running"; kill "$(cat "$T/hang5.pid")"; else ok; fi
 # Badge fields go through the same filter: project, area, worktree.
 echo '[{"project":"p\u202eq","area":"a\u2069b","dirty":false,"mtime":"x","session_id":"r1234567","state":"live","mtime_rfc3339":"2026-12-04T10:00:00Z","worktree":"/w\u200bt"}]' >"$T/bidiactive.json"
 expect "bidi in badge fields" 0 env FAKE_ACTIVE="$T/bidiactive.json" "$OV"
@@ -335,10 +356,13 @@ contains "cg two values message" "$err" "cg active --all --json failed"
 echo '[{"project":"p","area":"","dirty":false,"mtime":"x","session_id":"n1234567","state":"live","mtime_rfc3339":5,"worktree":""}]' >"$T/numtime.json"
 # A malformed element of cg's array and an impossible date don't fail the draw.
 echo '[5, null, {"project":"p","area":"","dirty":false,"mtime":"x","session_id":"m1234567","state":"live","mtime_rfc3339":"2026-13-45T10:00:00Z","worktree":""}]' >"$T/badactive.json"
+echo '[]' >"$T/empty.json"
 expect "malformed badges" 0 env FAKE_ACTIVE="$T/badactive.json" FAKE_AGENTS="$T/empty.json" "$OV"
+lacks "malformed badges: agents read" "$out" "agent status unavailable"
 contains "malformed badges listed" "$out" "m1234567"
 lacks "impossible date no age" "$(printf '%s\n' "$out" | grep m1234567)" "ago"
 expect "numeric mtime_rfc3339" 0 env FAKE_ACTIVE="$T/numtime.json" FAKE_AGENTS="$T/empty.json" "$OV"
+lacks "numeric mtime_rfc3339: agents read" "$out" "agent status unavailable"
 contains "numeric mtime_rfc3339 listed" "$out" "n1234567"
 
 # --- B9: nothing listed ---
@@ -373,7 +397,17 @@ kill -INT "$wpid"
 wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "watch Ctrl-C exit $rc"
 # Split the output into draws at each clear-screen sequence.
-awk 'BEGIN{RS="\033\\[H\033\\[2J\033\\[3J"} NR>1 {f=sprintf("'"$T"'/draw.%d", NR-1); printf "%s", $0 > f; close(f)}' "$T/watch.out"
+# (In the shell, not awk: a multi-character RS isn't POSIX.)
+split_draws() {
+  local clr=$'\033[H\033[2J\033[3J' rest n=0
+  rest=$(cat "$1")
+  while case $rest in *"$clr"*) true ;; *) false ;; esac; do
+    rest=${rest#*"$clr"}
+    n=$((n + 1))
+    printf '%s\n' "${rest%%"$clr"*}" >"$T/draw.$n"
+  done
+}
+split_draws "$T/watch.out"
 d() { cat "$T/draw.$1" 2>/dev/null; }
 # Seconds of the "waiting <n>s" detail on the row matching $2 in draw $1, or "none".
 secs() { d "$1" | grep -- "$2" | sed -n 's/.*waiting \([0-9][0-9]*\)s.*/\1/p' | grep . || echo none; }
@@ -425,12 +459,13 @@ FAKE_CLAUDE_MODE=stubborn FAKE_HANG_PID="$T/hang4.pid" "$OV" --watch 2 >/dev/nul
 wpid=$!
 i=0
 while [ ! -s "$T/hang4.pid.self" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+[ -s "$T/hang4.pid.self" ] && ok || bad "double Ctrl-C: the stubborn claude never started"
 kill -INT "$wpid"; sleep 0.3; kill -INT "$wpid" 2>/dev/null
 wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "double Ctrl-C exit $rc"
 sleep 0.3
 for f in "$T/hang4.pid" "$T/hang4.pid.self"; do
-  if [ -s "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null; then bad "double Ctrl-C left $(basename "$f") running"; kill -9 "$(cat "$f")"; else ok; fi
+  if [ -s "$f" ] && alive "$(cat "$f")"; then bad "double Ctrl-C left $(basename "$f") running"; kill -9 "$(cat "$f")"; else ok; fi
 done
 [ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "double Ctrl-C left a temp directory"
 # Ctrl-\ (SIGQUIT) also removes the temp directory; bash skips the EXIT trap on an untrapped one.

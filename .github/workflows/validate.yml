@@ -283,6 +283,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # the tests use only local repositories
       - name: Run the cg overview test suite against fake cg and claude
         run: |
           git config --global init.defaultBranch main
