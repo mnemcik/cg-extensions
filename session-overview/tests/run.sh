@@ -463,13 +463,21 @@ contains "git fails: notice" "$out" "some paths could not be resolved (worktrees
 lacks "no notice normally" "$full" "could not be resolved"
 expect "git fails, --everywhere" 0 env FAKE_GIT_FAIL="$T/gitfail" "$OV" --everywhere
 lacks "git fails, --everywhere: no notice" "$out" "could not be resolved"
-# A workspace that isn't a git repository has no linked worktrees: no notice.
-mkdir -p "$P/nogit" && echo '{}' >"$P/nogit/.cg.json"
-expect "non-git workspace" 0 env CG_EXTENSION_WORKSPACE="$P/nogit" "$OV"
+# The agent status unavailable: the rows don't depend on paths, so no notice.
+expect "git fails, agents fail" 0 env FAKE_GIT_FAIL="$T/gitfail" FAKE_CLAUDE_MODE=fail "$OV"
+lacks "git fails, agents fail: no notice" "$out" "could not be resolved"
+# A workspace without its own .git has no linked worktrees and gets no notice, even when
+# git fails, and even inside another repository: here a subdirectory of W, so W's linked
+# worktree (and the session in it) isn't this workspace's.
+mkdir -p "$P/nogit" "$P/W/sub" && echo '{}' >"$P/nogit/.cg.json" && echo '{}' >"$P/W/sub/.cg.json"
+expect "non-git workspace" 0 env CG_EXTENSION_WORKSPACE="$P/nogit" FAKE_GIT_FAIL="$T/gitfail" "$OV"
 lacks "non-git workspace: no notice" "$out" "could not be resolved"
 cat >"$T/wtwait.json" <<J
 [{"kind": "interactive", "sessionId": "77777777-wtwait", "name": "wtwait", "status": "waiting", "waitingFor": "input needed", "cwd": "$P/W--wt"}]
 J
+expect "workspace inside another repo" 0 env CG_EXTENSION_WORKSPACE="$P/W/sub" FAKE_AGENTS="$T/wtwait.json" FAKE_ACTIVE="$T/empty.json" "$OV"
+lacks "workspace inside another repo: parent's worktree not kept" "$out" "wtwait"
+contains "workspace inside another repo: counted as not shown" "$out" "1 other Claude Code session not shown"
 : >"$T/watch7.out"
 FAKE_GIT_FAIL="$T/gitfail" FAKE_AGENTS="$T/wtwait.json" FAKE_ACTIVE="$T/empty.json" "$OV" --watch 2 >"$T/watch7.out" 2>&1 &
 wpid=$!

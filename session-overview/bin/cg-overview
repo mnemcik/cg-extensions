@@ -331,14 +331,14 @@ read_agents() {
 }
 
 # The workspace checkouts, canonicalised (B5), as a JSON array in $tmp/checkouts.
-# Fails when git fails, unless git says the workspace isn't a git repository (then it has
-# no linked worktrees). git missing or refusing the repository (safe.directory) is a failure.
+# A workspace with its own .git (a directory, or a file in a linked worktree) is a git
+# workspace: there git must list the worktrees, and any failure (git missing, the
+# repository refused or broken) fails the step. A workspace without one has no linked
+# worktrees, also when it sits inside another repository.
 list_checkouts() {
-  local wl="" rp
-  if rp=$(LC_ALL=C git_clean -C "$wsp" rev-parse --git-dir 2>&1); then
+  local wl=""
+  if [ -e "$wsp/.git" ]; then
     wl=$(git_clean -C "$wsp" worktree list --porcelain 2>/dev/null) || return 1
-  else
-    case "$rp" in *"not a git repository"*) ;; *) return 1 ;; esac
   fi
   {
     printf '%s\n' "$wsp"
