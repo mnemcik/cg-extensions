@@ -331,14 +331,17 @@ read_agents() {
 }
 
 # The workspace checkouts, canonicalised (B5), as a JSON array in $tmp/checkouts.
-# A workspace with its own .git (a directory, or a file in a linked worktree) is a git
-# workspace: there git must list the worktrees, and any failure (git missing, the
-# repository refused or broken) fails the step. A workspace without one has no linked
-# worktrees, also when it sits inside another repository.
+# The checkouts as `git worktree list` in the workspace prints them (spec, Terms). In a
+# workspace with its own .git (a directory, or a file in a linked worktree) git must
+# answer: any failure (git missing, the repository refused or broken) fails the step. A
+# workspace without one may not be in a repository at all: a git failure there means it
+# has no linked worktrees.
 list_checkouts() {
   local wl=""
   if [ -e "$wsp/.git" ]; then
     wl=$(git_clean -C "$wsp" worktree list --porcelain 2>/dev/null) || return 1
+  else
+    wl=$(git_clean -C "$wsp" worktree list --porcelain 2>/dev/null) || wl=""
   fi
   {
     printf '%s\n' "$wsp"
