@@ -247,6 +247,7 @@ expect_quick "watch 3601" 2 --watch 3601
 expect_quick "watch 0" 2 --watch 0
 expect_quick "watch 1 then 5" 2 --watch 1 --watch 5
 expect_quick "watch 5 then 1" 2 --watch 5 --watch 1
+expect_quick "help after a bad operand" 0 --watch 1 --help
 expect "positional" 2 "$OV" extra
 # Caller ID from CLAUDE_CODE_SESSION_ID when CG_SESSION_ID is unset.
 out=$(env -u CG_SESSION_ID CLAUDE_CODE_SESSION_ID=55555555-busy "$OV")
@@ -476,6 +477,18 @@ while ! grep -q 'Working' "$T/watch5.out" 2>/dev/null && [ $i -lt 100 ]; do slee
 kill -QUIT "$wpid"; wait "$wpid"; rc=$?
 [ $rc -eq 131 ] && ok || bad "SIGQUIT exit $rc"
 [ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "SIGQUIT left a temp directory"
+# One-shot SIGQUIT during a slow agent call: exit 131, temp directory removed.
+rm -f "$T/hang6.pid"
+FAKE_CLAUDE_MODE=hang FAKE_HANG_PID="$T/hang6.pid" CG_OVERVIEW_AGENT_TIMEOUT=30 "$OV" >/dev/null 2>&1 &
+opid=$!
+i=0
+while [ ! -s "$T/hang6.pid" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+[ -s "$T/hang6.pid" ] && ok || bad "one-shot SIGQUIT: the agent call never started"
+kill -QUIT "$opid"; wait "$opid"; rc=$?
+[ $rc -eq 131 ] && ok || bad "one-shot SIGQUIT exit $rc"
+sleep 0.5
+if [ -s "$T/hang6.pid" ] && alive "$(cat "$T/hang6.pid")"; then bad "one-shot SIGQUIT left the agent call running"; kill "$(cat "$T/hang6.pid")"; else ok; fi
+[ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "one-shot SIGQUIT left a temp directory"
 # A closed output pipe ends the run quietly and removes the temp directory: watch
 # mode at the next redraw, also with SIGPIPE ignored on entry, where the PIPE trap
 # can't fire. Each case runs in the background with a 10 s limit, so a regression
@@ -519,7 +532,7 @@ expect "unwritable stdout" 1 sh -c 'exec "$0" 1</dev/null' "$OV"
 wpid=$!
 i=0
 while [ "$(grep -c "could not write" "$T/watch6.err" 2>/dev/null)" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-kill -0 "$wpid" 2>/dev/null && ok || bad "watch ended on an unwritable stdout"
+alive "$wpid" && ok || bad "watch ended on an unwritable stdout"
 kill -INT "$wpid"; wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "watch unwritable stdout: Ctrl-C exit $rc"
 [ "$(grep -c "^cg overview: could not write the output$" "$T/watch6.err")" -ge 2 ] && ok || bad "watch unwritable stdout: write errors not reported: $(cat "$T/watch6.err")"

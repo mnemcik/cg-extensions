@@ -29,7 +29,7 @@ Each row shows the session's name (or the start of its ID), its project and area
 
 Sessions are listed when they hold one of this workspace's badges, or when their directory is in the workspace or one of its worktrees. The last line counts the others; `--everywhere` lists them too.
 
-It is read-only: no hooks, no CLAUDE.md section, no notes, and it writes no file of its own outside its temp directory, which it removes when it exits, also on Ctrl-C, TERM, HUP or a closed output pipe (`cg overview | head`, which ends it quietly); other fatal signals, SIGKILL among them, leave it.
+It is read-only: no hooks, no CLAUDE.md section, no notes, and it writes no file of its own outside its temp directory, which it removes when it exits, also on Ctrl-C, TERM, HUP, QUIT or a closed output pipe (`cg overview | head`, which ends it quietly); other fatal signals, SIGKILL among them, leave it.
 
 | Contribution | What |
 |---|---|
