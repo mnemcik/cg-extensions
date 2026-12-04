@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# cg overview: the workspace's sessions grouped by who acts next.
+#
+# Joins cg's session badges (cg active --all --json) with Claude Code's own
+# session status (claude agents --json --all) on the session ID. Read-only:
+# it writes no file outside its own temp directory, which it removes on exit.
+# Runs on bash 3.2 (macOS /bin/bash): no associative arrays, no `timeout`.
+set -u
+
+usage() {
+  cat <<'EOF'
+usage: cg overview [--everywhere] [--stale] [--watch [SECONDS]]
+
+Lists this workspace's sessions grouped by who acts next: Waiting on you,
+Turn ended, Working, Ended, Claim only, Paused.
+
+  --everywhere       also list Claude Code sessions outside this workspace
+  --stale            also list badges outside their window that no session holds
+  --watch [SECONDS]  redraw every SECONDS (2-3600, default 5) until Ctrl-C
+  --help             print this help
+EOF
+}
+
+NEEDS_CG="2.2.0"
+# Seconds to wait for `claude agents` (B12). Tests lower it; not meant for users.
+AGENT_TIMEOUT=${CG_OVERVIEW_AGENT_TIMEOUT:-10}
+case "$AGENT_TIMEOUT" in '' | *[!0-9]*) AGENT_TIMEOUT=10 ;; esac
+
+everywhere=false stale=false watch=false interval=5
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --everywhere) everywhere=true ;;
+    --stale) stale=true ;;
+    --watch)
+      watch=true
+      case "${2-}" in
+        '' | *[!0-9]*) ;;
+        *) interval=$2; shift ;;
+      esac
+      ;;
+    --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+if $watch; then
+  # Strip leading zeros so the comparison doesn't read the number as octal.
+  n=$(printf '%s' "$interval" | sed 's/^0*//')
+  if [ -z "$n" ] || [ "${#n}" -gt 4 ] || [ "$n" -lt 2 ] || [ "$n" -gt 3600 ]; then
+    echo "cg overview: --watch SECONDS must be between 2 and 3600" >&2
+    exit 2
+  fi
+  interval=$n
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "cg overview: jq is required (not found on PATH)" >&2
+  exit 1
+fi
+
+# git without the caller's repository overrides, as cg clears them for itself (B3).
+git_clean() { (unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; git "$@"); }
+# Physical path of an existing directory, or nothing.
+phys() { (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P); }
+
+# --- the workspace (Terms) ---
+ws=""
+if [ -n "${CG_EXTENSION_WORKSPACE-}" ]; then
+  ws=$CG_EXTENSION_WORKSPACE
+else
+  top=$(git_clean rev-parse --show-toplevel 2>/dev/null) || top=""
+  if [ -n "$top" ] && [ -f "$top/.cg.json" ]; then
+    ws=$top
+  elif [ -n "${CG_WORKSPACE-}" ]; then
+    case "$CG_WORKSPACE" in
+      /*) [ -d "$CG_WORKSPACE" ] && [ -f "$CG_WORKSPACE/.cg.json" ] && ws=$CG_WORKSPACE ;;
+    esac
+  fi
+fi
+if [ -z "$ws" ] || ! wsp=$(phys "$ws") || [ -z "$wsp" ]; then
+  echo "cg overview: not in a Consigliere workspace" >&2
+  exit 1
+fi
+
+umask 077
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cg-overview.XXXXXX") || exit 1
+agent_pid="" sleep_pid=""
+cleanup() {
+  [ -n "$agent_pid" ] && kill "$agent_pid" 2>/dev/null
+  [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+printf '{}' >"$tmp/waiting"
+
+caller=${CG_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}
+
+# The one jq program that joins, groups and formats a draw (B4-B11, B15).
+# Output: {"text": [lines], "waiting": {key: first-seen epoch}}.
+read -r -d '' PROGRAM <<'JQ'
+def ctl: tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; "?");
+def set: type == "string" and . != "";
+def tilde: if $home != "" and (. == $home or startswith($home + "/")) then "~" + .[($home | length):] else . end;
+def under($d): . == $d or startswith(if $d | endswith("/") then $d else $d + "/" end);
+def epoch:
+  if test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}") | not then null
+  else (.[0:19] + "Z" | fromdateiso8601) as $t
+    | (capture("(?<s>[+-])(?<h>[0-9]{2}):(?<m>[0-9]{2})$") // null) as $o
+    | if $o == null then $t
+      else (($o.h | tonumber) * 3600 + ($o.m | tonumber) * 60) as $off
+        | if $o.s == "+" then $t - $off else $t + $off end
+      end
+  end;
+def dur:
+  (if . < 0 then 0 else . end | floor) as $s
+  | if $s < 60 then "\($s)s"
+    elif $s < 3600 then "\($s / 60 | floor)m"
+    elif $s < 86400 then "\($s / 3600 | floor)h\($s % 3600 / 60 | floor)m"
+    else "\($s / 86400 | floor)d\($s % 86400 / 3600 | floor)h" end;
+def age: (.mtime_rfc3339 // "" | epoch) as $t | if $t == null then null else ($now - $t | dur) + " ago" end;
+def canon: if set then ($canon[.] // .) else . end;
+def kept_by_cwd: (.cwd | canon) as $c | $c | set and any($checkouts[]; . as $d | $c | under($d));
+
+($active | map(select(.session_id | set)) | map({key: .session_id, value: .}) | from_entries) as $badge
+| def entry_of: if .sessionId | set then $badge[.sessionId] else null end;
+  def group_of:
+    if .kind == "background" then
+      ({"blocked": "w", "done": "t", "working": "k", "failed": "e", "stopped": "e"}[.state | tostring] // "u")
+    else
+      ({"waiting": "w", "idle": "t", "busy": "k"}[.status | tostring] // "u")
+    end;
+  def wkey: if .sessionId | set then .sessionId elif .id | set then .id else null end;
+  def project_area($e):
+    if $e == null or ($e.project | set | not) then "no project"
+    else ($e.project | ctl) + (if $e.area | set then " (" + ($e.area | ctl) + ")" else "" end) end;
+  def this_mark($sid): if $caller != "" and $sid == $caller then ["this session"] else [] end;
+  def agent_row:
+    entry_of as $e
+    | group_of as $g
+    | {
+        group: (if $g == "u" then "k" else $g end),
+        label: (if .name | set then .name elif .sessionId | set then .sessionId[0:8]
+                elif .id | set then .id
+                elif .cwd | set then ((.cwd | sub("/+$"; "") | split("/") | last) as $l | if $l | set then $l else .cwd end)
+                else "?" end | ctl),
+        project: project_area($e),
+        where: (if $e != null and ($e.worktree | set) then $e.worktree elif .cwd | set then .cwd else "" end | ctl | tilde),
+        details: (
+          (if $g == "w" and (.waitingFor | set) then [.waitingFor | ctl] else [] end)
+          + (if $g == "w" and $watch and wkey != null then ["waiting " + ($now - ($waiting[wkey] // $now) | dur)] else [] end)
+          + (if $g == "u" then ["status unknown"] else [] end)
+          + (if .kind == "background" then ["background"] else [] end)
+          + (if $e != null and $e.state == "stale" then ["stale"] else [] end)
+          + (if $e != null and $e.state == "paused" then ["paused"] else [] end)
+          + this_mark(.sessionId)
+        ),
+        wkey: (if $g == "w" then wkey else null end)
+      };
+  def badge_row($grp; $state_detail):
+    {
+      group: $grp,
+      label: (if .session_id | set then .session_id[0:8] else (.project // "" | if set then . else "?" end) end | ctl),
+      project: (if (.session_id | set | not) and (.project | set) then
+                  (.project | ctl) + (if .area | set then " (" + (.area | ctl) + ")" else "" end)
+                else project_area(.) end),
+      where: (.worktree // "" | ctl | tilde),
+      details: ((if $state_detail then [.state | ctl] else [] end)
+                + (age as $a | if $a == null then [] else [$a] end)
+                + (if (.state == "stale") and ($state_detail | not) then ["stale"] else [] end)
+                + this_mark(.session_id)),
+      wkey: null
+    };
+
+  (if $agents == null then [] else $agents | map(select(type == "object")) end) as $all
+  | ($all | map(select(entry_of != null or $everywhere or kept_by_cwd))) as $kept
+  | (($all | length) - ($kept | length)) as $left
+  | ($kept | map(.sessionId | select(set))) as $joined
+  | ($active | map(select(.state == "live" or ($stale and .state == "stale"))
+                   | select((.session_id | set) and (.session_id as $s | any($joined[]; . == $s) | not))
+                  )) as $claims
+  | ($active | map(select(.state == "paused"))) as $paused
+  | (if $agents == null then
+       ($claims | map(badge_row("x"; true)))
+     else
+       ($kept | map(agent_row)) + ($claims | map(badge_row("c"; false)))
+     end
+     + ($paused | map(badge_row("p"; false)))) as $rows
+  | ($rows | map(.label | length) | max // 0) as $lw
+  | ($rows | map(.project | length) | max // 0) as $pw
+  | ($rows | map(.where | length) | max // 0) as $ww
+  | def pad($n): . + (" " * ($n - length));
+    def line: "  " + (.label | pad($lw)) + "  " + (.project | pad($pw))
+              + (if $ww > 0 then "  " + (.where | pad($ww)) else "" end)
+              + (if (.details | length) > 0 then "  " + (.details | join(", ")) else "" end)
+              | sub(" +$"; "");
+    [ ["w", "Waiting on you"], ["t", "Turn ended"], ["k", "Working"], ["e", "Ended"],
+      ["c", "Claim only"], ["x", "Agent status unknown"], ["p", "Paused"] ] as $order
+  | {
+      text: (
+        (if $agents == null then ["agent status unavailable: " + ($reason | ctl)] else [] end)
+        + (if ($rows | length) == 0 then ["No sessions."]
+           else [ $order[] as [$k, $title]
+                  | ($rows | map(select(.group == $k)) | sort_by(.project, .label)) as $g
+                  | select($g | length > 0)
+                  | ($title, ($g[] | line), "") ] | .[:-1]
+           end)
+        + (if $left > 0 then
+             ["", "\($left) session\(if $left == 1 then "" else "s" end) outside this workspace not shown (cg overview --everywhere lists \(if $left == 1 then "it" else "them" end))"]
+           else [] end)
+      ),
+      waiting: ($rows | map(select(.wkey != null) | {key: .wkey, value: ($waiting[.wkey] // $now)}) | from_entries)
+    }
+JQ
+
+# Runs `claude agents --json --all` into $tmp/agents with a time limit.
+# Sets $agent_reason (empty when the output is a JSON array).
+read_agents() {
+  agent_reason=""
+  if ! command -v claude >/dev/null 2>&1; then
+    agent_reason="claude not found on PATH"
+    return
+  fi
+  claude agents --json --all </dev/null >"$tmp/agents" 2>/dev/null &
+  agent_pid=$!
+  local ticks=$((AGENT_TIMEOUT * 10)) i=0
+  while kill -0 "$agent_pid" 2>/dev/null; do
+    if [ "$i" -ge "$ticks" ]; then
+      kill "$agent_pid" 2>/dev/null
+      wait "$agent_pid" 2>/dev/null
+      agent_pid=""
+      agent_reason="claude agents timed out after ${AGENT_TIMEOUT} s"
+      return
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  wait "$agent_pid"
+  local rc=$?
+  agent_pid=""
+  if [ "$rc" -ne 0 ]; then
+    agent_reason="claude agents exited with status $rc"
+  elif ! jq -e 'type == "array"' "$tmp/agents" >/dev/null 2>&1; then
+    agent_reason="claude agents output is not a JSON array"
+  fi
+}
+
+# One draw: prints the whole list (or the failure) to $tmp/out; returns 1 when cg failed.
+draw() {
+  : >"$tmp/out"
+  # B3, B13: cg reads this workspace's badges, whatever the caller's CG_WORKSPACE says.
+  if ! (cd -- "$wsp" && unset CG_WORKSPACE && exec cg active --all --json) >"$tmp/active" 2>"$tmp/active.err" \
+    || ! jq -e 'type == "array"' "$tmp/active" >/dev/null 2>&1; then
+    if grep -q 'unknown flag: --all' "$tmp/active.err" 2>/dev/null; then
+      echo "cg overview needs cg $NEEDS_CG or later (cg active --all)" >"$tmp/out"
+    elif [ -s "$tmp/active.err" ]; then
+      cat "$tmp/active.err" >"$tmp/out"
+    else
+      echo "cg overview: cg active --all --json failed" >"$tmp/out"
+    fi
+    return 1
+  fi
+
+  # Workspace checkouts, canonicalised (B5).
+  {
+    printf '%s\n' "$wsp"
+    git_clean -C "$wsp" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r p; do
+      phys "$p"
+    done
+  } | jq -R . | jq -s 'unique' >"$tmp/checkouts"
+
+  read_agents
+  if [ -z "$agent_reason" ]; then
+    cp "$tmp/agents" "$tmp/agents.json"
+    # Canonical form of each agent cwd that exists (symlinks resolved, B5).
+    jq -r '.[] | objects | .cwd | strings | select(test("\n") | not)' "$tmp/agents.json" | sort -u | while IFS= read -r c; do
+      p=$(phys "$c") && [ -n "$p" ] && jq -n --arg k "$c" --arg v "$p" '{($k): $v}'
+    done | jq -s 'add // {}' >"$tmp/canon"
+  else
+    printf 'null' >"$tmp/agents.json"
+    printf '{}' >"$tmp/canon"
+  fi
+
+  jq -n \
+    --slurpfile active "$tmp/active" \
+    --slurpfile agents "$tmp/agents.json" \
+    --slurpfile checkouts "$tmp/checkouts" \
+    --slurpfile canon "$tmp/canon" \
+    --slurpfile waiting "$tmp/waiting" \
+    --arg reason "$agent_reason" \
+    --arg home "${HOME:-}" \
+    --arg caller "$caller" \
+    --argjson now "$(date +%s)" \
+    --argjson everywhere "$everywhere" \
+    --argjson stale "$stale" \
+    --argjson watch "$watch" \
+    '$active[0] as $active | $agents[0] as $agents | $checkouts[0] as $checkouts
+     | $canon[0] as $canon | $waiting[0] as $waiting | '"$PROGRAM" >"$tmp/result" || {
+    echo "cg overview: could not read the session data" >"$tmp/out"
+    return 1
+  }
+  jq -r '.text[]' "$tmp/result" >"$tmp/out"
+  # The waiting record moves on only when the agent status was read: a draw without it
+  # keeps the record, so a passing failure doesn't restart every count.
+  if $watch && [ -z "$agent_reason" ]; then
+    jq -c '.waiting' "$tmp/result" >"$tmp/waiting.new" && mv "$tmp/waiting.new" "$tmp/waiting"
+  fi
+  return 0
+}
+
+if ! $watch; then
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  if draw; then
+    cat "$tmp/out"
+    exit 0
+  fi
+  cat "$tmp/out" >&2
+  exit 1
+fi
+
+# B14-B16: redraw until interrupted; a failed draw shows its message and the next one tries again.
+trap 'exit 0' INT TERM HUP
+while :; do
+  draw
+  printf '\033[H\033[2J'
+  cat "$tmp/out"
+  sleep "$interval" &
+  sleep_pid=$!
+  wait "$sleep_pid" 2>/dev/null
+  sleep_pid=""
+done

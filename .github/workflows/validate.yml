@@ -273,6 +273,21 @@ jobs:
       - name: Run the cg-tmux test suite
         run: tmux/tests/run.sh
 
+  session-overview-tests:
+    # macOS covers /bin/bash 3.2 and BSD tools; Ubuntu covers bash 5 and GNU tools.
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the cg overview test suite against fake cg and claude
+        run: |
+          git config --global init.defaultBranch main
+          session-overview/tests/run.sh
+
   github-digest-tests:
     # Offline unit tests for the fetcher; Windows covers the UTF-8 I/O path. Runners
     # no longer ship Python 3.9 (EOL), so the 3.9 floor is checked locally instead.

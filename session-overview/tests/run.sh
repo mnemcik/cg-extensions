@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# Test suite for bin/cg-overview (criteria 8-16 of the spec). Fake `cg` and
+# `claude` executables on PATH print fixture JSON chosen by environment
+# variables; a scratch git workspace with a linked worktree stands in for a
+# real one. Never calls the real cg or claude, never reads a real workspace.
+#
+#   tests/run.sh
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+OV="$here/../bin/cg-overview"
+MANIFEST="$here/../cg-extension.json"
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/cg-overview-test.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+P=$(cd -P "$T" && pwd -P) # physical path: on macOS $TMPDIR is under /var -> /private/var
+mkdir -p "$P/tmp"
+export TMPDIR="$P/tmp" # the script's own temp directories, checked at the end
+
+pass=0 fail=0
+ok() { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*" >&2; }
+expect() {
+  local name=$1 want=$2; shift 2
+  out=$("$@" 2>"$T/stderr"); local got=$?
+  err=$(cat "$T/stderr")
+  if [ "$got" -eq "$want" ]; then ok; else bad "$name: exit $got, want $want; stdout: $out; stderr: $err"; fi
+}
+contains() { case "$2" in *"$3"*) ok ;; *) bad "$1: lacks '$3' in: $2" ;; esac; }
+lacks() { case "$2" in *"$3"*) bad "$1: has '$3' in: $2" ;; *) ok ;; esac; }
+# The lines of group $2 in output $1 (from its header to the next blank line).
+group() { printf '%s\n' "$1" | awk -v g="$2" '$0 == g {on = 1; next} on && $0 == "" {exit} on {print}'; }
+# The group headers of output $1, in order, one per line.
+headers() { printf '%s\n' "$1" | grep -E '^(Waiting on you|Turn ended|Working|Ended|Claim only|Agent status unknown|Paused)$'; }
+# RFC 3339 time $1 seconds ago, in UTC (Z) or, with $2 = +01:00, at that offset.
+ago() {
+  local e=$(($(date +%s) - $1)) off=${2:-}
+  [ "$off" = "+01:00" ] && e=$((e + 3600))
+  local s
+  s=$(date -u -r "$e" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -d "@$e" +%Y-%m-%dT%H:%M:%S)
+  if [ -n "$off" ]; then printf '%s%s' "$s" "$off"; else printf '%sZ' "$s"; fi
+}
+
+# --- fakes ---
+mkdir -p "$T/bin"
+cat >"$T/bin/cg" <<'C'
+#!/usr/bin/env bash
+printf 'pwd=%s\nCG_WORKSPACE=%s\n' "$(pwd -P)" "${CG_WORKSPACE-unset}" >"$FAKE_CG_LOG"
+[ "$*" = "active --all --json" ] || { echo "fake cg: unexpected args: $*" >&2; exit 64; }
+case "${FAKE_CG_MODE:-ok}" in
+  oldflag) printf 'Error: unknown flag: --all\nUsage:\n  cg active [flags]\n\nFlags:\n  -h, --help   help for active\n' >&2; exit 1 ;;
+  fail) echo "Error: not in a Consigliere workspace (no .cg.json found)" >&2; exit 1 ;;
+esac
+cat "$FAKE_ACTIVE"
+C
+cat >"$T/bin/claude" <<'C'
+#!/usr/bin/env bash
+[ "$*" = "agents --json --all" ] || { echo "fake claude: unexpected args: $*" >&2; exit 64; }
+case "${FAKE_CLAUDE_MODE:-ok}" in
+  fail) echo boom >&2; exit 3 ;;
+  nonjson) echo 'not json'; exit 0 ;;
+  object) echo '{"a":1}'; exit 0 ;;
+  hang) sleep 30; exit 0 ;;
+  seq)
+    n=$(cat "$FAKE_SEQ/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$FAKE_SEQ/n"
+    f="$FAKE_SEQ/$n.json"; [ -f "$f" ] || f="$FAKE_SEQ/last.json"
+    cat "$f"; exit 0 ;;
+esac
+cat "$FAKE_AGENTS"
+C
+# A git wrapper that logs where each `worktree list` runs and whether GIT_DIR leaked in.
+real_git=$(command -v git)
+cat >"$T/bin/git" <<C
+#!/usr/bin/env bash
+case "\$*" in *"worktree list"*) printf 'git %s GIT_DIR=%s\n' "\$*" "\${GIT_DIR-unset}" >>"\$FAKE_GIT_LOG" ;; esac
+exec "$real_git" "\$@"
+C
+chmod +x "$T/bin/cg" "$T/bin/claude" "$T/bin/git"
+export PATH="$T/bin:$PATH" FAKE_CG_LOG="$T/cg.log" FAKE_GIT_LOG="$T/git.log"
+unset CG_EXTENSION_WORKSPACE CG_WORKSPACE CG_SESSION_ID CLAUDE_CODE_SESSION_ID GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+
+# --- a scratch workspace W with a linked worktree, a sibling and another repo ---
+mkworkspace() {
+  mkdir -p "$1" && (cd "$1" && git init -q && echo '{}' >.cg.json && git add .cg.json \
+    && git -c user.email=t@example.com -c user.name=T commit -qm init) || { echo "setup failed" >&2; exit 1; }
+}
+mkworkspace "$P/W"
+git -C "$P/W" worktree add -q "$P/W--wt" 2>/dev/null || git -C "$P/W" worktree add "$P/W--wt" >/dev/null
+mkdir -p "$P/W/sub/deep" "$P/W-other" "$P/elsewhere"
+mkworkspace "$P/X"
+ln -s "$P/W" "$P/W-link" # a symlink to the main checkout
+export CG_EXTENSION_WORKSPACE="$P/W" HOME="$P/home"
+mkdir -p "$HOME"
+
+# --- fixtures ---
+cat >"$T/active.json" <<EOF
+[
+  {"project": "alpha", "area": "home", "dirty": false, "mtime": "x", "session_id": "bbbbbbbb-claim-live", "state": "live", "mtime_rfc3339": "$(ago 330 +01:00)", "worktree": "$P/W--wt"},
+  {"project": "beta", "area": "", "dirty": false, "mtime": "x", "session_id": "cccccccc-claim-stale", "state": "stale", "mtime_rfc3339": "$(ago 90000)", "worktree": ""},
+  {"project": "gamma", "area": "work", "dirty": true, "mtime": "x", "session_id": "dddddddd-joined-stale", "state": "stale", "mtime_rfc3339": "$(ago 86400)", "worktree": ""},
+  {"project": "delta", "area": "home", "dirty": false, "mtime": "x", "session_id": "eeeeeeee-paused-joined", "state": "paused", "mtime_rfc3339": "$(ago 600)", "worktree": "$P/W--wt"},
+  {"project": "eps", "area": "", "dirty": false, "mtime": "x", "session_id": "", "state": "paused", "mtime_rfc3339": "$(ago 3690)", "worktree": ""},
+  {"project": "zeta", "area": "home", "dirty": false, "mtime": "x", "session_id": "ffffffff-me", "state": "live", "mtime_rfc3339": "$(ago 60)", "worktree": ""}
+]
+EOF
+export FAKE_ACTIVE="$T/active.json"
+
+cat >"$T/agents.json" <<EOF
+[
+  {"pid": 1, "kind": "interactive", "sessionId": "11111111-perm", "name": "perm", "status": "waiting", "waitingFor": "permission prompt", "cwd": "$P/W"},
+  {"pid": 2, "kind": "interactive", "sessionId": "22222222-input", "name": "input", "status": "waiting", "waitingFor": "input needed", "cwd": "$P/W"},
+  {"pid": 3, "kind": "interactive", "sessionId": "33333333-dialog", "name": "dialog", "status": "waiting", "waitingFor": "dialog open", "cwd": "$P/W"},
+  {"pid": 4, "kind": "interactive", "sessionId": "44444444-idle", "name": "idler", "status": "idle", "cwd": "$P/W"},
+  {"pid": 5, "kind": "interactive", "sessionId": "55555555-busy", "name": "busy", "status": "busy", "cwd": "$P/W"},
+  {"kind": "background", "id": "bg-blk", "sessionId": "66666666-blocked", "name": "bblocked", "state": "blocked", "cwd": "$P/W"},
+  {"kind": "background", "id": "bg-done", "sessionId": "77777777-done", "name": "bdone", "state": "done", "cwd": "$P/W"},
+  {"kind": "background", "id": "bg-work", "sessionId": "88888888-working", "name": "bworking", "state": "working", "status": "idle", "cwd": "$P/W"},
+  {"kind": "background", "id": "bg-fail", "sessionId": "99999999-failed", "name": "bfailed", "state": "failed", "cwd": "$P/W"},
+  {"kind": "background", "id": "bg-stop", "sessionId": "aaaaaaaa-stopped", "name": "bstopped", "state": "stopped", "cwd": "$P/W"},
+  {"kind": "interactive", "sessionId": "abcdef01-odd", "name": "odd", "status": "thinking", "cwd": "$P/W"},
+  {"kind": "interactive", "sessionId": "abcdef02-nostatus", "name": "nostatus", "cwd": "$P/W"},
+  {"kind": "interactive", "sessionId": "dddddddd-joined-stale", "status": "busy", "cwd": "/somewhere/not/here"},
+  {"kind": "interactive", "sessionId": "eeeeeeee-paused-joined", "name": "pj", "status": "idle", "cwd": "/somewhere/not/here"},
+  {"kind": "interactive", "sessionId": "ffffffff-me", "name": "me", "status": "busy", "cwd": "$P/W"},
+  {"kind": "background", "id": "bg-noid", "state": "working", "cwd": "$P/W/sub/deep"},
+  {"kind": "interactive", "sessionId": "12121212-wt", "status": "idle", "cwd": "$P/W--wt"},
+  {"kind": "interactive", "sessionId": "13131313-link", "status": "idle", "cwd": "$P/W-link/sub"},
+  {"kind": "interactive", "sessionId": "14141414-sibling", "name": "sibling", "status": "idle", "cwd": "$P/W-other"},
+  {"kind": "interactive", "sessionId": "15151515-other", "name": "otherrepo", "status": "busy", "cwd": "$P/X"},
+  {"kind": "interactive", "sessionId": "16161616-esc", "name": "e\u001b[31mvil", "status": "busy", "cwd": "$P/W"}
+]
+EOF
+export FAKE_AGENTS="$T/agents.json" CG_SESSION_ID="ffffffff-me"
+
+# --- 16: manifest ---
+[ "$(jq -r '.manifest' "$MANIFEST")" = 2 ] && ok || bad "manifest is not v2"
+[ "$(jq -c '[.contributes.commands[].command]' "$MANIFEST")" = '["overview"]' ] && ok || bad "manifest commands: $(jq -c .contributes.commands "$MANIFEST")"
+[ "$(jq -r '.requires.cg' "$MANIFEST")" = 2.2.0 ] && ok || bad "manifest requires.cg: $(jq -c .requires "$MANIFEST")"
+[ "$(jq -r '.contributes | keys | join(",")' "$MANIFEST")" = commands ] && ok || bad "manifest contributes more than commands"
+grep -q 'NEEDS_CG="2.2.0"' "$OV" && ok || bad "script's NEEDS_CG doesn't match requires.cg"
+
+# --- 8, 9: groups and order ---
+expect "full" 0 "$OV"
+full=$out
+[ "$(headers "$full" | tr '\n' '|')" = "Waiting on you|Turn ended|Working|Ended|Claim only|Paused|" ] && ok || bad "group order: $(headers "$full" | tr '\n' '|')"
+w=$(group "$full" "Waiting on you"); t=$(group "$full" "Turn ended"); k=$(group "$full" "Working")
+e=$(group "$full" "Ended"); c=$(group "$full" "Claim only"); p=$(group "$full" "Paused")
+contains "waiting perm" "$w" "perm"; contains "waiting perm reason" "$w" "permission prompt"
+contains "waiting input" "$w" "input needed"; contains "waiting dialog" "$w" "dialog open"
+contains "turn ended idle" "$t" "idler"; contains "working busy" "$k" "busy"
+contains "bg blocked" "$w" "bblocked"; contains "bg done" "$t" "bdone"; contains "bg working" "$k" "bworking"
+contains "bg failed" "$e" "bfailed"; contains "bg stopped" "$e" "bstopped"
+contains "bg detail" "$(printf '%s\n' "$e" | grep bfailed)" "background"
+# 9: background working + status idle -> Working; blocked without a status -> waiting, no reason.
+lacks "bg working not in turn ended" "$t" "bworking"
+line=$(printf '%s\n' "$w" | grep bblocked)
+lacks "bg blocked no reason" "$line" "prompt"; lacks "bg blocked no reason (input)" "$line" "input"
+contains "odd status working" "$(printf '%s\n' "$k" | grep ' odd ')" "status unknown"
+contains "missing status working" "$(printf '%s\n' "$k" | grep nostatus)" "status unknown"
+lacks "odd status not idle" "$t" "odd"
+# One-shot: no waiting duration.
+lacks "one-shot no duration" "$w" "waiting "
+
+# --- 10: claim only ---
+contains "claim live" "$c" "bbbbbbbb"
+contains "claim live project" "$(printf '%s\n' "$c" | grep bbbbbbbb)" "alpha (home)"
+contains "claim live worktree" "$(printf '%s\n' "$c" | grep bbbbbbbb)" "$P/W--wt"
+contains "claim live age" "$(printf '%s\n' "$c" | grep bbbbbbbb)" "5m ago"
+lacks "claim stale hidden" "$full" "cccccccc"
+contains "stale joined in working" "$(printf '%s\n' "$k" | grep dddddddd)" "stale"
+contains "stale joined project" "$(printf '%s\n' "$k" | grep dddddddd)" "gamma (work)"
+lacks "stale joined not in claim" "$c" "dddddddd"
+expect "stale flag" 0 "$OV" --stale
+contains "claim stale shown" "$(group "$out" "Claim only" | grep cccccccc)" "stale"
+contains "claim stale age" "$(group "$out" "Claim only" | grep cccccccc)" "1d1h ago"
+contains "claim stale empty area left out" "$(group "$out" "Claim only" | grep cccccccc)" "beta "
+lacks "claim stale empty area left out (no parens)" "$(group "$out" "Claim only" | grep cccccccc)" "beta ()"
+
+# --- 11: paused ---
+contains "paused joined badge" "$p" "eeeeeeee"
+contains "paused joined also in turn ended" "$(printf '%s\n' "$t" | grep ' pj ')" "paused"
+contains "paused joined worktree" "$(printf '%s\n' "$t" | grep ' pj ')" "$P/W--wt"
+contains "paused without badge labelled by project" "$(printf '%s\n' "$p" | grep '^  eps')" "eps"
+pe=$(printf '%s\n' "$p" | grep '^  eps')
+lacks "paused without badge empty area" "$pe" "()"
+lacks "paused without badge no project text" "$pe" "no project"
+contains "paused without badge age" "$pe" "1h1m ago"
+lacks "paused without badge not this session" "$pe" "this session"
+
+# --- 12: which sessions ---
+contains "subdir of main kept (bg, id label)" "$k" "bg-noid"
+contains "bg without sessionId labelled by id" "$(printf '%s\n' "$k" | grep bg-noid)" "background"
+contains "linked worktree kept" "$t" "12121212"
+contains "symlinked path kept" "$t" "13131313"
+lacks "sibling left out" "$full" "sibling"
+lacks "other repo left out" "$full" "otherrepo"
+contains "left-out count" "$full" "2 sessions outside this workspace not shown (cg overview --everywhere lists them)"
+expect "everywhere" 0 "$OV" --everywhere
+contains "everywhere sibling" "$out" "sibling"; contains "everywhere other" "$out" "otherrepo"
+lacks "everywhere no count" "$out" "not shown"
+# A joined session is kept even outside the workspace (dddddddd's cwd is elsewhere): checked above.
+
+# --- 14 (B11): control characters ---
+contains "escape replaced" "$k" "e?[31mvil"
+case "$full" in *$'\033'*) bad "escape sequence printed" ;; *) ok ;; esac
+
+# --- 15: this session, arguments ---
+contains "this session" "$(printf '%s\n' "$k" | grep ' me ')" "this session"
+lacks "this session only once" "$(printf '%s\n' "$full" | grep -v ' me ')" "this session"
+expect "unknown arg" 2 "$OV" --bogus
+contains "unknown arg usage" "$err" "usage: cg overview"
+expect "-h is unknown" 2 "$OV" -h
+expect "help" 0 "$OV" --help
+contains "help usage" "$out" "usage: cg overview [--everywhere] [--stale] [--watch [SECONDS]]"
+expect "watch 1" 2 "$OV" --watch 1
+expect "watch 3601" 2 "$OV" --watch 3601
+expect "watch 0" 2 "$OV" --watch 0
+expect "positional" 2 "$OV" extra
+# Caller ID from CLAUDE_CODE_SESSION_ID when CG_SESSION_ID is unset.
+out=$(env -u CG_SESSION_ID CLAUDE_CODE_SESSION_ID=55555555-busy "$OV")
+contains "claude code session id" "$(printf '%s\n' "$out" | grep ' busy ')" "this session"
+# No caller ID: nothing is marked, the paused entry without a badge included.
+out=$(env -u CG_SESSION_ID -u CLAUDE_CODE_SESSION_ID "$OV")
+lacks "no caller no mark" "$out" "this session"
+
+# 15: the workspace root (Terms, B3).
+mkdir -p "$P/X/inner" "$P/nowhere"
+rm -f "$T/git.log"
+(cd "$P/X/inner" && env -u CG_EXTENSION_WORKSPACE CG_WORKSPACE="$P/W" GIT_DIR=/nonexistent "$OV" >/dev/null 2>"$T/stderr")
+rc=$?
+[ $rc -eq 0 ] && ok || bad "inside X: exit $rc: $(cat "$T/stderr")"
+contains "inside X: cg ran in X" "$(cat "$T/cg.log")" "pwd=$P/X"
+contains "inside X: cg without CG_WORKSPACE" "$(cat "$T/cg.log")" "CG_WORKSPACE=unset"
+contains "inside X: worktree list in X" "$(cat "$T/git.log")" "-C $P/X worktree list"
+contains "inside X: GIT_DIR unset for git" "$(cat "$T/git.log")" "GIT_DIR=unset"
+expect "nowhere, no CG_WORKSPACE" 1 env -u CG_EXTENSION_WORKSPACE -u CG_WORKSPACE sh -c 'cd "$1" && exec "$2"' _ "$P/nowhere" "$OV"
+contains "nowhere message" "$err" "cg overview: not in a Consigliere workspace"
+expect "nowhere, relative CG_WORKSPACE" 1 env -u CG_EXTENSION_WORKSPACE CG_WORKSPACE=W sh -c 'cd "$1" && exec "$2"' _ "$P" "$OV"
+expect "nowhere, CG_WORKSPACE without .cg.json" 1 env -u CG_EXTENSION_WORKSPACE CG_WORKSPACE="$P/elsewhere" sh -c 'cd "$1" && exec "$2"' _ "$P/nowhere" "$OV"
+rm -f "$T/git.log"
+expect "nowhere, CG_WORKSPACE=W" 0 env -u CG_EXTENSION_WORKSPACE CG_WORKSPACE="$P/W" sh -c 'cd "$1" && exec "$2"' _ "$P/nowhere" "$OV"
+contains "CG_WORKSPACE=W: cg ran in W" "$(cat "$T/cg.log")" "pwd=$P/W"$'\n'
+contains "CG_WORKSPACE=W: cg without CG_WORKSPACE" "$(cat "$T/cg.log")" "CG_WORKSPACE=unset"
+contains "CG_WORKSPACE=W: worktree list in W" "$(cat "$T/git.log")" "-C $P/W worktree list"
+# CG_EXTENSION_WORKSPACE wins over the current directory and CG_WORKSPACE.
+expect "extension workspace wins" 0 env CG_WORKSPACE="$P/X" sh -c 'cd "$1" && exec "$2"' _ "$P/X" "$OV"
+contains "extension workspace: cg ran in W" "$(cat "$T/cg.log")" "pwd=$P/W"$'\n'
+
+# --- 13: agent status unavailable, cg failures ---
+for mode in fail nonjson object; do
+  expect "claude $mode" 0 env FAKE_CLAUDE_MODE=$mode "$OV"
+  [ "$(printf '%s\n' "$out" | head -1 | cut -c1-26)" = "agent status unavailable: " ] && ok || bad "claude $mode first line: $out"
+  [ "$(headers "$out" | tr '\n' '|')" = "Agent status unknown|Paused|" ] && ok || bad "claude $mode groups: $(headers "$out" | tr '\n' '|')"
+  u=$(group "$out" "Agent status unknown")
+  contains "claude $mode live badge" "$u" "bbbbbbbb"
+  contains "claude $mode state" "$(printf '%s\n' "$u" | grep bbbbbbbb)" "live"
+  contains "claude $mode age" "$(printf '%s\n' "$u" | grep bbbbbbbb)" "ago"
+  lacks "claude $mode stale hidden" "$u" "cccccccc"
+  lacks "claude $mode paused not here" "$u" "eeeeeeee"
+done
+# A PATH with cg, git and jq but no claude (the real one may be installed in a usual place).
+mkdir -p "$T/nocl"
+for b in cg git; do ln -sf "$T/bin/$b" "$T/nocl/$b"; done
+for b in jq bash env sh sed grep sort mktemp rm mv cp cat date sleep awk tr; do
+  src=$(command -v "$b") && [ ! -e "$T/nocl/$b" ] && ln -s "$src" "$T/nocl/$b"
+done
+expect "claude missing" 0 env PATH="$T/nocl" "$OV"
+contains "claude missing" "$out" "agent status unavailable: claude not found on PATH"
+expect "claude timeout" 0 env FAKE_CLAUDE_MODE=hang CG_OVERVIEW_AGENT_TIMEOUT=1 "$OV"
+contains "claude timeout" "$out" "agent status unavailable: claude agents timed out after 1 s"
+expect "claude fail with --stale" 0 env FAKE_CLAUDE_MODE=fail "$OV" --stale
+contains "unavailable stale shown" "$(group "$out" "Agent status unknown" | grep cccccccc)" "stale"
+expect "old cg" 1 env FAKE_CG_MODE=oldflag "$OV"
+[ "$err" = "cg overview needs cg 2.2.0 or later (cg active --all)" ] && ok || bad "old cg message: $err"
+[ -z "$out" ] && ok || bad "old cg stdout: $out"
+expect "cg fails" 1 env FAKE_CG_MODE=fail "$OV"
+[ "$err" = "Error: not in a Consigliere workspace (no .cg.json found)" ] && ok || bad "cg fails stderr: $err"
+
+# --- B9: nothing listed ---
+echo '[]' >"$T/empty.json"
+expect "no sessions" 0 env FAKE_ACTIVE="$T/empty.json" FAKE_AGENTS="$T/empty.json" "$OV"
+[ "$out" = "No sessions." ] && ok || bad "no sessions: $out"
+
+# --- 14: watch ---
+# Background jobs of a script ignore SIGINT unless job control is on; with it on, the
+# watch runs get SIGINT the way a Ctrl-C in a terminal delivers it.
+set -m
+mkdir -p "$T/seq"
+busy='[{"kind":"interactive","sessionId":"wwwwwwww-1","name":"watched","status":"busy","cwd":"'"$P/W"'"},
+        {"kind":"interactive","name":"anon","status":"waiting","waitingFor":"input needed","cwd":"'"$P/W"'"},
+        {"kind":"background","id":"bg-wait","state":"blocked","cwd":"'"$P/W"'"}]'
+waiting='[{"kind":"interactive","sessionId":"wwwwwwww-1","name":"watched","status":"waiting","waitingFor":"permission prompt","cwd":"'"$P/W"'"},
+           {"kind":"interactive","name":"anon","status":"waiting","waitingFor":"input needed","cwd":"'"$P/W"'"},
+        {"kind":"background","id":"bg-wait","state":"blocked","cwd":"'"$P/W"'"}]'
+printf '%s' "$busy" >"$T/seq/1.json"
+printf '%s' "$waiting" >"$T/seq/2.json"
+printf '%s' "$waiting" >"$T/seq/3.json"
+printf '%s' "$waiting" >"$T/seq/4.json"
+printf '%s' "$busy" >"$T/seq/5.json"
+printf '%s' "$waiting" >"$T/seq/6.json"
+printf '%s' "$waiting" >"$T/seq/last.json"
+FAKE_CLAUDE_MODE=seq FAKE_SEQ="$T/seq" FAKE_ACTIVE="$T/empty.json" "$OV" --watch 2 >"$T/watch.out" 2>&1 &
+wpid=$!
+# Six draws, two seconds apart: wait for the sixth, then interrupt.
+i=0
+while [ "$(cat "$T/seq/n" 2>/dev/null || echo 0)" -lt 6 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+sleep 1
+kill -INT "$wpid"
+wait "$wpid"; rc=$?
+[ $rc -eq 0 ] && ok || bad "watch Ctrl-C exit $rc"
+# Split the output into draws at each clear-screen sequence.
+awk 'BEGIN{RS="\033\\[H\033\\[2J"} NR>1 {f=sprintf("'"$T"'/draw.%d", NR-1); printf "%s", $0 > f; close(f)}' "$T/watch.out"
+d() { cat "$T/draw.$1" 2>/dev/null; }
+# Seconds of the "waiting <n>s" detail on the row matching $2 in draw $1, or "none".
+secs() { d "$1" | grep -- "$2" | sed -n 's/.*waiting \([0-9][0-9]*\)s.*/\1/p' | grep . || echo none; }
+lacks "watch draw1 busy" "$(group "$(d 1)" "Waiting on you")" "watched"
+[ "$(secs 2 ' watched ')" = 0 ] && ok || bad "watch draw2: want waiting 0s, got $(secs 2 ' watched ')"
+s3=$(secs 3 ' watched '); s4=$(secs 4 ' watched ')
+[ "$s3" != none ] && [ "$s3" -ge 2 ] && ok || bad "watch draw3: want waiting >= 2s, got $s3"
+[ "$s4" != none ] && [ "$s3" != none ] && [ "$s4" -gt "$s3" ] && ok || bad "watch draw4: want more than $s3 s, got $s4"
+contains "watch draw5 left group" "$(group "$(d 5)" "Working")" "watched"
+[ "$(secs 6 ' watched ')" = 0 ] && ok || bad "watch draw6: want the count restarted at 0s, got $(secs 6 ' watched ')"
+for n in 1 2 3 4 5 6; do [ "$(secs $n ' anon ')" = none ] && ok || bad "watch draw$n: anon shows a duration"; done
+contains "watch draw anon listed" "$(d 3)" "anon"
+# A background session without sessionId is keyed on its id: always waiting, so its count grows.
+[ "$(secs 1 bg-wait)" = 0 ] && ok || bad "watch bg id draw1: $(secs 1 bg-wait)"
+b3=$(secs 3 bg-wait)
+[ "$b3" != none ] && [ "$b3" -ge 4 ] && ok || bad "watch bg id draw3: want >= 4s, got $b3"
+# --watch --stale uses the default interval (5 s): only one draw within 3 s.
+rm -f "$T/seq/n"
+FAKE_CLAUDE_MODE=seq FAKE_SEQ="$T/seq" FAKE_ACTIVE="$T/empty.json" "$OV" --watch --stale >"$T/watch2.out" 2>&1 &
+wpid=$!
+sleep 3
+kill -INT "$wpid"; wait "$wpid"; rc=$?
+[ $rc -eq 0 ] && ok || bad "watch --stale exit $rc"
+[ "$(cat "$T/seq/n")" = 1 ] && ok || bad "watch --stale drew $(cat "$T/seq/n") times in 3 s, want 1 (default 5 s)"
+# B16: a failing draw doesn't end watch mode.
+FAKE_CG_MODE=fail "$OV" --watch 2 >"$T/watch3.out" 2>&1 &
+wpid=$!
+sleep 3
+kill -0 "$wpid" 2>/dev/null && ok || bad "watch exited on a failing draw"
+kill -INT "$wpid"; wait "$wpid"
+[ "$(grep -c 'not in a Consigliere workspace' "$T/watch3.out")" -ge 2 ] && ok || bad "watch didn't retry: $(cat "$T/watch3.out")"
+
+set +m
+
+# --- no temp files left behind ---
+leftover=$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')
+[ "$leftover" = 0 ] && ok || bad "temp dirs left behind: $leftover"
+
+printf '%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]

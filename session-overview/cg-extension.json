@@ -1,0 +1,12 @@
+{
+  "manifest": 2,
+  "name": "session-overview",
+  "version": "0.1.0",
+  "description": "One view of the workspace's sessions grouped by who acts next: cg overview joins cg's session badges with Claude Code's own session status and lists sessions waiting on you, whose turn ended, still working, ended, claims without a session, and paused projects; read-only, no hooks",
+  "requires": { "cg": "2.2.0" },
+  "contributes": {
+    "commands": [
+      { "command": "overview", "binary": "cg-overview" }
+    ]
+  }
+}
