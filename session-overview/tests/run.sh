@@ -441,7 +441,7 @@ kill -INT "$wpid"; wait "$wpid"; rc=$?
 FAKE_CG_MODE=fail "$OV" --watch 2 >"$T/watch3.out" 2>&1 &
 wpid=$!
 i=0
-while [ "$(grep -c 'not in a Consigliere workspace' "$T/watch3.out" 2>/dev/null)" -lt 2 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+while [ "$(cat "$T/watch3.out" 2>/dev/null | grep -c 'not in a Consigliere workspace')" -lt 2 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$wpid" 2>/dev/null && ok || bad "watch exited on a failing draw"
 kill -INT "$wpid"; wait "$wpid"
 [ "$(grep -c 'not in a Consigliere workspace' "$T/watch3.out")" -ge 2 ] && ok || bad "watch didn't retry: $(cat "$T/watch3.out")"
@@ -449,7 +449,7 @@ kill -INT "$wpid"; wait "$wpid"
 FAKE_CLAUDE_MODE=nonjson "$OV" --watch 2 >"$T/watch4.out" 2>&1 &
 wpid=$!
 i=0
-while [ "$(grep -c 'agent status unavailable' "$T/watch4.out" 2>/dev/null)" -lt 3 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+while [ "$(cat "$T/watch4.out" 2>/dev/null | grep -c 'agent status unavailable')" -lt 3 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
 n=$(ls "$TMPDIR"/cg-overview.*/ 2>/dev/null | grep -Ec '^(agents|checkouts|canon)\.[0-9]')
 kill -INT "$wpid"; wait "$wpid"
 [ "$n" -le 1 ] && ok || bad "failed agent calls left $n files behind (one may belong to the draw in progress)"
@@ -459,15 +459,22 @@ kill -INT "$wpid"; wait "$wpid"
 # from the first draw, not restarted.
 touch "$T/gitfail"
 expect "git worktree list fails" 0 env FAKE_GIT_FAIL="$T/gitfail" "$OV"
-contains "git fails: notice" "$out" "paths not resolved within 10 s: sessions in a worktree or a symlinked directory may be missing"
-lacks "no notice normally" "$full" "paths not resolved"
+contains "git fails: notice" "$out" "some paths could not be resolved (worktrees or session directories): sessions there may be missing"
+lacks "no notice normally" "$full" "could not be resolved"
+expect "git fails, --everywhere" 0 env FAKE_GIT_FAIL="$T/gitfail" "$OV" --everywhere
+lacks "git fails, --everywhere: no notice" "$out" "could not be resolved"
+# A workspace that isn't a git repository has no linked worktrees: no notice.
+mkdir -p "$P/nogit" && echo '{}' >"$P/nogit/.cg.json"
+expect "non-git workspace" 0 env CG_EXTENSION_WORKSPACE="$P/nogit" "$OV"
+lacks "non-git workspace: no notice" "$out" "could not be resolved"
 cat >"$T/wtwait.json" <<J
 [{"kind": "interactive", "sessionId": "77777777-wtwait", "name": "wtwait", "status": "waiting", "waitingFor": "input needed", "cwd": "$P/W--wt"}]
 J
+: >"$T/watch7.out"
 FAKE_GIT_FAIL="$T/gitfail" FAKE_AGENTS="$T/wtwait.json" FAKE_ACTIVE="$T/empty.json" "$OV" --watch 2 >"$T/watch7.out" 2>&1 &
 wpid=$!
 i=0
-while [ "$(grep -c 'paths not resolved' "$T/watch7.out" 2>/dev/null)" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ "$(grep -c 'could not be resolved' "$T/watch7.out")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 rm -f "$T/gitfail"
 i=0
 while ! grep -q 'wtwait' "$T/watch7.out" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
@@ -553,7 +560,7 @@ expect "unwritable stdout" 1 sh -c 'exec "$0" 1</dev/null' "$OV"
 "$OV" --watch 2 1</dev/null 2>"$T/watch6.err" &
 wpid=$!
 i=0
-while [ "$(grep -c "could not write" "$T/watch6.err" 2>/dev/null)" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ "$(cat "$T/watch6.err" 2>/dev/null | grep -c "could not write")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 alive "$wpid" && ok || bad "watch ended on an unwritable stdout"
 kill -INT "$wpid"; wait "$wpid"; rc=$?
 [ $rc -eq 0 ] && ok || bad "watch unwritable stdout: Ctrl-C exit $rc"

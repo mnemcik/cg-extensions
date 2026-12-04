@@ -230,7 +230,8 @@ def kept_by_cwd: (.cwd | canon) as $c | $c | set and any($checkouts[]; . as $d |
   | {
       text: (
         (if $agents == null then ["agent status unavailable: " + ($reason | ctl)] else [] end)
-        + (if $resolved then [] else ["paths not resolved within \($limit) s: sessions in a worktree or a symlinked directory may be missing"] end)
+        + (if $resolved or $agents == null or $everywhere then []
+           else ["some paths could not be resolved (worktrees or session directories): sessions there may be missing"] end)
         + (if ($rows | length) == 0 then ["No sessions."]
            else [ $order[] as [$k, $title]
                   | ($rows | map(select(.group == $k)) | sort_by(.project, .label)) as $g
@@ -330,12 +331,14 @@ read_agents() {
 }
 
 # The workspace checkouts, canonicalised (B5), as a JSON array in $tmp/checkouts.
-# Fails when git fails in a git workspace (a workspace that isn't a git repository has no
-# linked worktrees).
+# Fails when git fails, unless git says the workspace isn't a git repository (then it has
+# no linked worktrees). git missing or refusing the repository (safe.directory) is a failure.
 list_checkouts() {
-  local wl=""
-  if git_clean -C "$wsp" rev-parse --git-dir >/dev/null 2>&1; then
+  local wl="" rp
+  if rp=$(LC_ALL=C git_clean -C "$wsp" rev-parse --git-dir 2>&1); then
     wl=$(git_clean -C "$wsp" worktree list --porcelain 2>/dev/null) || return 1
+  else
+    case "$rp" in *"not a git repository"*) ;; *) return 1 ;; esac
   fi
   {
     printf '%s\n' "$wsp"
@@ -417,7 +420,6 @@ draw() {
     --arg home "${HOME:-}" \
     --arg inv "$INVISIBLE" \
     --argjson resolved "$resolved" \
-    --argjson limit "$AGENT_TIMEOUT" \
     --arg caller "$caller" \
     --argjson now "$(date +%s)" \
     --argjson everywhere "$everywhere" \
