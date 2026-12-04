@@ -608,29 +608,32 @@ for mode in fail short dir; do
 done
 rm -f "$T/jqfail"
 # In watch mode the failure starts after a good screen: the next screens show the
-# message, never the partial list or the old list as if it were current.
-PATH="$T/jqbin:$PATH" FAKE_JQ_FAIL="$T/jqfail" "$OV" --watch 2 >"$T/watch8.out" 2>"$T/watch8.err" &
-wpid=$!
-i=0
-while [ "$(cat "$T/watch8.out" 2>/dev/null | grep -c "Working")" -lt 1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-echo fail >"$T/jqfail"
-i=0
-while [ "$(cat "$T/watch8.out" 2>/dev/null | grep -c "could not write the list")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-alive "$wpid" && ok || bad "watch ended when the list couldn't be written"
-kill -INT "$wpid"; wait "$wpid"; rc=$?
-rm -f "$T/jqfail"
-[ $rc -eq 0 ] && ok || bad "watch list not written: Ctrl-C exit $rc"
-rm -f "$T"/draw.*
-split_draws "$T/watch8.out"
-# The screens before the flag was set are lists, every one after it the message.
-msg="cg overview: could not write the list to the temp directory"
-n=1
-while [ -e "$T/draw.$n" ] && [ "$(d $n)" != "$msg" ]; do n=$((n + 1)); done
-[ "$n" -ge 2 ] && contains "watch list not written: good screen first" "$(d 1)" "Working" || bad "watch list not written: no good screen first"
-m=$n; while [ -e "$T/draw.$m" ] && [ "$(d $m)" = "$msg" ]; do m=$((m + 1)); done
-[ $((m - n)) -ge 2 ] && [ ! -e "$T/draw.$m" ] && ok || bad "watch list not written: screens after the failure: $(cat "$T/watch8.out")"
-lacks "watch list not written: stdout" "$(cat "$T/watch8.out")" "PARTIAL"
-[ ! -s "$T/watch8.err" ] && ok || bad "watch list not written: stderr: $(cat "$T/watch8.err")"
+# message, never the partial list or the old list as if it were current (fail; short
+# and dir leave part of the list in the file).
+for mode in fail short dir; do
+  PATH="$T/jqbin:$PATH" FAKE_JQ_FAIL="$T/jqfail" "$OV" --watch 2 >"$T/watch8.out" 2>"$T/watch8.err" &
+  wpid=$!
+  i=0
+  while [ "$(cat "$T/watch8.out" 2>/dev/null | grep -c "Working")" -lt 1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  echo "$mode" >"$T/jqfail"
+  i=0
+  while [ "$(cat "$T/watch8.out" 2>/dev/null | grep -c "could not write the list")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  alive "$wpid" && ok || bad "watch ended when the list couldn't be written"
+  kill -INT "$wpid"; wait "$wpid"; rc=$?
+  rm -f "$T/jqfail"
+  [ $rc -eq 0 ] && ok || bad "watch list not written ($mode): Ctrl-C exit $rc"
+  rm -f "$T"/draw.*
+  split_draws "$T/watch8.out"
+  # The screens before the flag was set are lists, every one after it the message.
+  msg="cg overview: could not write the list to the temp directory"
+  n=1
+  while [ -e "$T/draw.$n" ] && [ "$(d $n)" != "$msg" ]; do n=$((n + 1)); done
+  [ "$n" -ge 2 ] && contains "watch list not written ($mode): good screen first" "$(d 1)" "Working" || bad "watch list not written ($mode): no good screen first"
+  m=$n; while [ -e "$T/draw.$m" ] && [ "$(d $m)" = "$msg" ]; do m=$((m + 1)); done
+  [ $((m - n)) -ge 2 ] && [ ! -e "$T/draw.$m" ] && ok || bad "watch list not written ($mode): screens after the failure: $(cat "$T/watch8.out")"
+  lacks "watch list not written ($mode): stdout" "$(cat "$T/watch8.out")" "PARTIAL"
+  [ ! -s "$T/watch8.err" ] && ok || bad "watch list not written ($mode): stderr: $(cat "$T/watch8.err")"
+done
 # A waiting record cut short isn't kept: the next draws still read theirs.
 echo wshort >"$T/jqfail"
 PATH="$T/jqbin:$PATH" FAKE_JQ_FAIL="$T/jqfail" "$OV" --watch 2 >"$T/watch9.out" 2>"$T/watch9.err" &
