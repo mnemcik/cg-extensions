@@ -88,10 +88,11 @@ umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cg-overview.XXXXXX") || exit 1
 bg_pid="" sleep_pid="" draws=0 afile="" timed_out=false
 cleanup() {
+  trap '' INT TERM HUP # a second Ctrl-C mustn't cut the cleanup short
   if [ -n "$bg_pid" ] && kill -TERM -- "-$bg_pid" 2>/dev/null; then
     local i=0 # the same 1 s grace as run_limited
     while kill -0 -- "-$bg_pid" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1; i=$((i + 1)); done
-    kill -KILL -- "-$bg_pid" 2>/dev/null
+    kill -0 -- "-$bg_pid" 2>/dev/null && kill -KILL -- "-$bg_pid" 2>/dev/null
   fi
   [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
   rm -rf "$tmp"
@@ -314,8 +315,8 @@ canon_cwds() {
 
 # One draw: prints the whole list (or the failure) to $tmp/out; returns 1 when cg failed.
 draw() {
-  # Each draw's files have their own names: a job left behind by a time limit keeps
-  # writing only to its own draw's file, which is never read again.
+  # Each draw's files have their own names, so a job left behind by a time limit (already
+  # sent SIGKILL with its whole group) can't truncate a file a later draw reads.
   draws=$((draws + 1))
   : >"$tmp/out"
   # B3, B13: cg reads this workspace's badges, whatever the caller's CG_WORKSPACE says.
@@ -335,14 +336,20 @@ draw() {
 
   # Workspace checkouts, canonicalised (B5).
   # Under the time limit too (a worktree on a stale mount); past it, the main checkout only.
-  run_limited "$AGENT_TIMEOUT" list_checkouts || jq -n --arg w "$wsp" '[$w]' >"$tmp/checkouts"
+  if ! run_limited "$AGENT_TIMEOUT" list_checkouts; then
+    rm -f "$tmp/checkouts.$draws"
+    jq -n --arg w "$wsp" '[$w]' >"$tmp/checkouts"
+  fi
 
   read_agents
   if [ -z "$agent_reason" ]; then
     mv "$afile" "$tmp/agents.json"
     # A directory that blocks (a stale network mount) mustn't hang the draw: past the
     # limit, cwds are compared as Claude Code reports them.
-    run_limited "$AGENT_TIMEOUT" canon_cwds || printf '{}' >"$tmp/canon"
+    if ! run_limited "$AGENT_TIMEOUT" canon_cwds; then
+      rm -f "$tmp/canon.$draws"
+      printf '{}' >"$tmp/canon"
+    fi
   else
     printf 'null' >"$tmp/agents.json"
     printf '{}' >"$tmp/canon"

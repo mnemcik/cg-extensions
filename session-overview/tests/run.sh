@@ -393,10 +393,25 @@ FAKE_CLAUDE_MODE=nonjson "$OV" --watch 2 >"$T/watch4.out" 2>&1 &
 wpid=$!
 i=0
 while [ "$(grep -c 'agent status unavailable' "$T/watch4.out" 2>/dev/null)" -lt 3 ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
-n=$(ls "$TMPDIR"/cg-overview.*/ 2>/dev/null | grep -c '^agents\.[0-9]')
+n=$(ls "$TMPDIR"/cg-overview.*/ 2>/dev/null | grep -Ec '^(agents|checkouts|canon)\.[0-9]')
 kill -INT "$wpid"; wait "$wpid"
 [ "$n" -le 1 ] && ok || bad "failed agent calls left $n files behind (one may belong to the draw in progress)"
 
+# Ctrl-C twice while a call that ignores SIGTERM runs: the cleanup still kills it and
+# removes the temp directory.
+rm -f "$T/hang4.pid" "$T/hang4.pid.self"
+FAKE_CLAUDE_MODE=stubborn FAKE_HANG_PID="$T/hang4.pid" "$OV" --watch 2 >/dev/null 2>&1 &
+wpid=$!
+i=0
+while [ ! -s "$T/hang4.pid.self" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+kill -INT "$wpid"; sleep 0.3; kill -INT "$wpid" 2>/dev/null
+wait "$wpid"; rc=$?
+[ $rc -eq 0 ] && ok || bad "double Ctrl-C exit $rc"
+sleep 0.3
+for f in "$T/hang4.pid" "$T/hang4.pid.self"; do
+  if [ -s "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null; then bad "double Ctrl-C left $(basename "$f") running"; kill -9 "$(cat "$f")"; else ok; fi
+done
+[ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "double Ctrl-C left a temp directory"
 set +m
 
 # --- no temp files left behind ---
