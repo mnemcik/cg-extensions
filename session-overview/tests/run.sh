@@ -46,6 +46,9 @@ cat >"$T/bin/cg" <<'C'
 #!/usr/bin/env bash
 printf 'pwd=%s\nCG_WORKSPACE=%s\n' "$(pwd -P)" "${CG_WORKSPACE-unset}" >"$FAKE_CG_LOG"
 [ "$*" = "active --all --json" ] || { echo "fake cg: unexpected args: $*" >&2; exit 64; }
+if [ -n "${FAKE_CG_WAIT:-}" ]; then # wait until this file exists (at most 5 s)
+  i=0; while [ ! -e "$FAKE_CG_WAIT" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+fi
 case "${FAKE_CG_MODE:-ok}" in
   oldflag) printf 'Error: unknown flag: --all\nUsage:\n  cg active [flags]\n\nFlags:\n  -h, --help   help for active\n' >&2; exit 1 ;;
   fail) echo "Error: not in a Consigliere workspace (no .cg.json found)" >&2; exit 1 ;;
@@ -438,27 +441,53 @@ while ! grep -q 'Working' "$T/watch5.out" 2>/dev/null && [ $i -lt 100 ]; do slee
 kill -QUIT "$wpid"; wait "$wpid"; rc=$?
 [ $rc -eq 131 ] && ok || bad "SIGQUIT exit $rc"
 [ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "SIGQUIT left a temp directory"
-# A closed output pipe ends watch mode at the next redraw and removes the temp directory.
-"$OV" --watch 2 2>"$T/pipe.err" | head -c 1 >/dev/null
-rc=${PIPESTATUS[0]}
-[ $rc -eq 141 ] && ok || bad "closed pipe exit $rc"
-[ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "closed pipe left a temp directory"
-[ ! -s "$T/pipe.err" ] && ok || bad "closed pipe printed: $(cat "$T/pipe.err")"
-# The same with SIGPIPE ignored on entry, where the PIPE trap can't fire: the failed write ends it.
-( trap '' PIPE; exec "$OV" --watch 2 2>"$T/pipe2.err" | head -c 1 >/dev/null ) &
-ppid2=$!
-i=0
-while kill -0 "$ppid2" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-if kill -0 "$ppid2" 2>/dev/null; then bad "closed pipe with SIGPIPE ignored: still running"; pkill -f "cg-overview --watch 2" ; kill "$ppid2"; else ok; fi
-wait "$ppid2" 2>/dev/null
-[ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "closed pipe with SIGPIPE ignored left a temp directory"
-[ ! -s "$T/pipe2.err" ] && ok || bad "closed pipe with SIGPIPE ignored printed: $(cat "$T/pipe2.err")"
-# One-shot: a closed pipe exits 141 too, without a message. The reader exits at
-# once; the draw takes long enough that the pipe is closed before the write.
-"$OV" 2>"$T/pipe3.err" | true
+# A closed output pipe ends the run quietly and removes the temp directory: watch
+# mode at the next redraw, also with SIGPIPE ignored on entry, where the PIPE trap
+# can't fire. Each case runs in the background with a 10 s limit, so a regression
+# fails instead of hanging the suite.
+pipe_case() { # name, ignore-SIGPIPE (0|1), cg-overview args...
+  local name=$1 ign=$2 i=0 bpid
+  shift 2
+  rm -f "$T/pipe.rc" "$T/pipe.err"
+  (
+    [ "$ign" = 1 ] && trap '' PIPE
+    "$OV" "$@" 2>"$T/pipe.err" | head -c 1 >/dev/null
+    echo "${PIPESTATUS[0]}" >"$T/pipe.rc"
+  ) &
+  bpid=$!
+  while [ ! -s "$T/pipe.rc" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  if [ -s "$T/pipe.rc" ]; then ok; else bad "$name: still running"; pkill -f "$OV $*"; fi
+  wait "$bpid" 2>/dev/null
+  [ "$(cat "$T/pipe.rc" 2>/dev/null)" = 141 ] && ok || bad "$name: exit $(cat "$T/pipe.rc" 2>/dev/null)"
+  [ "$(ls -d "$TMPDIR"/cg-overview.* 2>/dev/null | wc -l | tr -d ' ')" = 0 ] && ok || bad "$name: left a temp directory"
+  [ ! -s "$T/pipe.err" ] && ok || bad "$name: printed: $(cat "$T/pipe.err")"
+}
+pipe_case "watch closed pipe" 0 --watch 2
+pipe_case "watch closed pipe, SIGPIPE ignored" 1 --watch 2
+# One-shot: the reader closes the pipe before cg answers, so the write fails for sure.
+rm -f "$T/closed"
+FAKE_CG_WAIT="$T/closed" "$OV" 2>"$T/pipe3.err" | { exec 0<&-; touch "$T/closed"; }
 rc=${PIPESTATUS[0]}
 [ $rc -eq 141 ] && ok || bad "one-shot closed pipe exit $rc"
 [ ! -s "$T/pipe3.err" ] && ok || bad "one-shot closed pipe printed: $(cat "$T/pipe3.err")"
+rm -f "$T/closed"
+FAKE_CG_WAIT="$T/closed" bash -c 'trap "" PIPE; exec "$0"' "$OV" 2>"$T/pipe4.err" | { exec 0<&-; touch "$T/closed"; }
+rc=${PIPESTATUS[0]}
+[ $rc -eq 141 ] && ok || bad "one-shot closed pipe, SIGPIPE ignored: exit $rc"
+[ ! -s "$T/pipe4.err" ] && ok || bad "one-shot closed pipe, SIGPIPE ignored: printed: $(cat "$T/pipe4.err")"
+# Another write error (here stdout opened read-only, so writes fail; a closed fd 1
+# would be reused by the next file the script opens) is reported: one-shot exits 1,
+# watch mode goes on.
+expect "unwritable stdout" 1 sh -c 'exec "$0" 1</dev/null' "$OV"
+[ "$err" = "cg overview: could not write the output" ] && ok || bad "unwritable stdout: message: $err"
+"$OV" --watch 2 1</dev/null 2>"$T/watch6.err" &
+wpid=$!
+i=0
+while [ "$(grep -c "could not write" "$T/watch6.err" 2>/dev/null)" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+kill -0 "$wpid" 2>/dev/null && ok || bad "watch ended on an unwritable stdout"
+kill -INT "$wpid"; wait "$wpid"; rc=$?
+[ $rc -eq 0 ] && ok || bad "watch unwritable stdout: Ctrl-C exit $rc"
+[ "$(grep -c "^cg overview: could not write the output$" "$T/watch6.err")" -ge 2 ] && ok || bad "watch unwritable stdout: write errors not reported: $(cat "$T/watch6.err")"
 set +m
 
 # --- no temp files left behind ---

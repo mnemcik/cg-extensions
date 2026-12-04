@@ -3,9 +3,8 @@
 #
 # Joins cg's session badges (cg active --all --json) with Claude Code's own
 # session status (claude agents --json --all) on the session ID. Read-only:
-# it leaves no file behind: its temp directory is removed when it exits, also on
-# INT, TERM, HUP, QUIT and a closed output pipe (only a SIGKILL, which can't be
-# trapped, leaves it).
+# its own temp directory is removed when it exits, also on INT, TERM, HUP, QUIT
+# and a closed output pipe; other fatal signals, SIGKILL among them, leave it.
 # Runs on bash 3.2 (macOS /bin/bash): no associative arrays, no `timeout`.
 set -u
 
@@ -404,7 +403,13 @@ if ! $watch; then
   trap 'exit 129' HUP
   trap 'exit 131' QUIT
   if draw; then
-    cat "$tmp/out" 2>/dev/null || exit 141 # stdout closed early (e.g. | head)
+    if ! cat "$tmp/out" 2>/dev/null; then
+      # A closed pipe (e.g. | head) ends quietly, as SIGPIPE would; any other
+      # write error (a full disk, an unwritable stdout) is reported.
+      [ -p /dev/stdout ] && exit 141
+      echo "cg overview: could not write the output" >&2
+      exit 1
+    fi
     exit 0
   fi
   cat "$tmp/out" >&2
@@ -414,13 +419,18 @@ fi
 # B14-B16: redraw until interrupted; a failed draw shows its message and the next one tries again.
 trap 'exit 0' INT TERM HUP
 trap 'exit 131' QUIT
-trap 'exit 141' PIPE # bash would die of SIGPIPE without running the EXIT trap
 while :; do
   draw
-  # Home, clear the screen and the scrollback, then the draw. A failed write means
-  # stdout is closed (e.g. | head), also when SIGPIPE was ignored on entry, where
-  # the PIPE trap can't fire: end there.
-  { printf '\033[H\033[2J\033[3J' && cat "$tmp/out"; } 2>/dev/null || exit 141
+  # Home, clear the screen and the scrollback, then the draw, written by one cat:
+  # the shell itself never writes to stdout, so a closed pipe can't kill it
+  # before the EXIT trap. A failed write to a pipe means it was closed (e.g.
+  # | head): end quietly, also when SIGPIPE was ignored on entry. Any other write
+  # error is reported, and the next draw tries again (B16).
+  { printf '\033[H\033[2J\033[3J'; cat "$tmp/out"; } >"$tmp/screen"
+  if ! cat "$tmp/screen" 2>/dev/null; then
+    [ -p /dev/stdout ] && exit 141
+    echo "cg overview: could not write the output" >&2
+  fi
   sleep "$interval" &
   sleep_pid=$!
   wait "$sleep_pid" 2>/dev/null
