@@ -468,9 +468,10 @@ if ! $watch; then
     cat "$tmp/out" 2>/dev/null
     rc=$?
     if [ "$rc" -ne 0 ]; then
-      # $tmp/out was just written, so cat failed on stdout. A closed reader (cat killed
-      # by SIGPIPE, or a failed write to a pipe when SIGPIPE was ignored on entry, e.g.
-      # | head) ends quietly, as SIGPIPE would; any other write error (a full disk, an
+      # $tmp/out was just written, so cat failed on stdout. cat killed by SIGPIPE, or
+      # any failed write when stdout is a pipe (taken as a closed reader: with SIGPIPE
+      # ignored on entry, e.g. | head, the error isn't told apart from others) ends
+      # quietly, as SIGPIPE would; a write error on anything else (a full disk, an
       # unwritable stdout) is reported.
       { [ "$rc" -eq 141 ] || [ -p /dev/stdout ]; } && exit 141
       echo "cg overview: could not write the output" >&2
@@ -491,9 +492,9 @@ while :; do
   # Home, clear the screen and the scrollback, then the list or the failed draw's
   # message, written by one cat: the shell itself never writes to stdout, so a closed
   # pipe can't kill it before the EXIT trap. The screen file is checked first, so a
-  # failing cat failed on stdout: a closed reader (cat killed by SIGPIPE, or a failed
-  # write to a pipe when SIGPIPE was ignored on entry, e.g. | head) ends quietly. Any
-  # other error is reported, and the next draw tries again (B16).
+  # failing cat failed on stdout: cat killed by SIGPIPE, or any failed write when
+  # stdout is a pipe (taken as a closed reader, as above), ends quietly. A write error
+  # on anything else is reported, and the next draw tries again (B16).
   if ! { { printf '\033[H\033[2J\033[3J' && if [ -n "$draw_err" ]; then printf '%s\n' "$draw_err"; else cat "$tmp/out"; fi; } >"$tmp/screen"; } 2>/dev/null; then
     [ -n "$draw_err" ] && printf '%s\n' "$draw_err" >&2
     echo "cg overview: could not write the screen to the temp directory" >&2
