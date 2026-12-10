@@ -9,8 +9,8 @@ One milestone, one PR. Spec: [spec.md](spec.md).
 3. **Note and fragment** (N1–N5, F1): banner, *When to load*, the *Secrets inside commands* section, the hook
    bullet, sources; the fragment trigger. Commit.
 4. **Docs** (R1–R4): extension README, CHANGELOG 0.3.0 entry and *Planned*, root README row. Commit.
-5. **Checks**: A4 grep; A2/A3 install → update run with a released cg in a temp workspace and temp
-   `XDG_CONFIG_HOME` (in a container where possible; never the real config folders or workspaces); A5 private-data
+5. **Checks**: A4 grep; A2/A3 install → update run as A2 describes, with cg 2.0.0 in a container (never the
+   real config folders or workspaces); A5 private-data
    read of the diff. Record the results for the PR description.
 6. **Own review** with `independent-review` until a round is clean; push; CI green on the branch.
 7. **Open the PR** (`Fixes #109`, `Fixes #108`); after it merges, the registry PR (P2).

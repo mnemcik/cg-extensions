@@ -102,12 +102,14 @@ A secret that reaches a command can fail silently or leak. Every command or scri
   [ -n "$token" ] || { echo "empty secret" >&2; exit 1; }
   ```
 
+  Inside a function, use `return 1` instead of `exit 1`, and declare the variable on its own line first (`local token`): `local token=$(…)` returns the status of `local`, which hides a failed read.
+
   A 401 or 403 from a service right after a read means the read may have failed: check it before concluding anything, and never treat it as "not found" or "already gone".
-- **Keep secrets off the command line.** Arguments are visible to other processes (`ps`), `sudo` logs the full command line to the system log, shell tracing (`set -x`, `bash -x`) prints expanded values, and the command Claude runs is stored in the session transcript. Hand a secret over on stdin (`printf '%s' "$token" | tool --password-stdin`; `printf` is a shell builtin, so the value never becomes an argument), as an environment variable scoped to one process by `op run`, or in a file only the user can read (`op read --out-file <path>` writes it with mode `0600`; delete it afterwards). Never write a secret's value literally into a command, and don't trace a script that holds one.
+- **Keep secrets off the command line.** Arguments are visible to other processes (`ps`), `sudo` logs the full command line to the system log, shell tracing (`set -x`, `bash -x`) prints expanded values, and the command Claude runs is stored in the session transcript. Hand a secret over on stdin (`printf '%s' "$token" | tool --password-stdin`; `printf` is a shell builtin, so the value never becomes an argument), or as an environment variable scoped to one process by `op run`. A tool that reads a secret only from a file path gets bash process substitution, `<(printf '%s' "$token")`: a pipe, so nothing is written to disk (rule 2). Never write a secret's value literally into a command, and don't trace a script that holds one.
 - **`op read` ends its output with a newline.** Use `op read -n` (`--no-newline`) whenever the value is compared, hashed or written somewhere byte for byte; otherwise every comparison fails and looks like a wrong secret.
 - **Name the account when more than one is signed in.** An `op://` reference has no account part. Without `--account <shorthand, sign-in address or ID>` (or `OP_ACCOUNT`), `op` uses the most recently signed-in account or stops with "multiple accounts found". With several accounts, pass `--account` on every call.
-- **Don't print a secret to hide it afterwards.** Masking output with a pattern misses some format sooner or later. When inspecting a config or an environment that holds secrets, print the names only (keys, variable names); check a value inside the command and report only the result. `op run` masks the values it injected in its own output, nothing else.
-- **Expect auto mode to stop secret-store writes.** Claude Code's auto mode blocks writing to a secret manager (`op item create`, `op item edit`, …) and printing a live credential into the transcript or a file by default; an approval for other remote writes doesn't cover them. When one is blocked, don't retry it in another form: give the user the exact command to run themselves (with the `!` prefix in the prompt), or ask them to create or change the item (rule 5).
+- **Don't print a secret to hide it afterwards.** Masking output with a pattern misses some format sooner or later. When inspecting a config or an environment that holds secrets, print the names only (keys, variable names); check a value inside the command and report only the result. `op run` masks the values it injected in its subprocess's stdout and stderr, nothing else.
+- **Expect auto mode to stop secret-store writes.** Claude Code's auto mode blocks writing to a secret manager (`op item create`, `op item edit`, …) and printing a live credential into the transcript or a file by default; an approval for other remote writes doesn't cover them. When one is blocked, don't retry it in another form. Ask the user to create or change the item in the 1Password app (rule 5), or give them the command to run in a terminal outside Claude Code, or to approve that one action explicitly. Don't suggest running it through the `!` prefix when the command or its output holds a secret value: shell mode adds both to the session transcript.
 ~~~~
 
 Sources added to *Sources* (N5): [`op read`](https://www.1password.dev/cli/reference/commands/read/),
@@ -119,23 +121,28 @@ Sources added to *Sources* (N5): [`op read`](https://www.1password.dev/cli/refer
 
 - **A1** `tests/run.sh` passes on macOS `/bin/bash` 3.2, Ubuntu bash 5 and Windows Git Bash (the existing
   `onepassword-tests` CI job); the `manifests` job validates the v2 manifest.
-- **A2** In a temp workspace with a temp `XDG_CONFIG_HOME`, using a released cg ≥ 2.0: installing 0.2.0 from the
-  `main` tree, then updating to this branch's tree, leaves `.claude/hooks/1password-ssh-auth-hint.sh` only (no
+- **A2** In a container with cg **2.0.0** (the release binary) and a temp workspace (`cg init`): a local clone of
+  this repo serves as the source, its default branch at `main` @ `1fe901a`; `cg extension install <clone> --path
+  1password` installs 0.2.0; the clone's default branch is then moved to the PR head and `cg extension update
+  1password` runs. That leaves `.claude/hooks/1password-ssh-auth-hint.sh` only (no
   `-on-failure` file) and `settings.json` with exactly two 1password groups, `PostToolUse` and `PostToolUseFailure`,
   each matcher `Bash`, pointing at that wrapper. A fresh install of this branch gives the same result, and the notes
   index row carries D1.
 - **A3** In the same workspace, a note edited after installing 0.2.0 is not overwritten by the update and shows in
   `cg extension pending`.
-- **A4** `grep` over `1password/` finds no `on-failure`, no "exactly one event", no "without a matcher", no
-  "overwrites it" and no `subcommands` outside the CHANGELOG's past entries.
+- **A4** `grep` over `1password/` outside `CHANGELOG.md` finds no `on-failure`, no "exactly one event", no "without a
+  matcher", no "overwrites it" and no `subcommands`; in `CHANGELOG.md`, `subcommands` appears only in past entries.
 - **A5** Nothing in the diff names a private workspace, person, host or path.
 
 ## Questions (for the agreement)
 
 - **Q1** Manifest v2 means cg 1.x workspaces stay on 0.2.0. **Proposed:** accept (same as every v2 extension).
 - **Q2** Version **0.3.0** (minor: new manifest version and new guidance). **Proposed:** 0.3.0.
-- **Q3** Registry PR closing line. **Proposed:** `Fixes mnemcik/cg-extensions#109` per the registry README, merged
-  after the cg-extensions PR (as for #31); #108 is closed by the cg-extensions PR.
+- **Q3** Closing lines. The repo rule has the cg-extensions PR say `Fixes #NNN`, so #109 and #108 close when it
+  merges, before the registry offers 0.3.0 by name; the registry README has its PR say `Fixes
+  mnemcik/cg-extensions#NNN` too, which then closes nothing. **Proposed:** as agreed for #31: the cg-extensions PR
+  says `Fixes #109` and `Fixes #108`, the registry PR says `Fixes mnemcik/cg-extensions#109` and is merged right
+  after it.
 - **Q4** Registry description gains " (cg 2.0+)", as the other v2 entries. **Proposed:** yes.
 - **Q5** D3's auto-mode bullet uses the documented wording ("writing to a secret manager") rather than the issue's
   "Secret-Store Writes" label, which the Claude Code docs don't name. **Proposed:** documented wording.
