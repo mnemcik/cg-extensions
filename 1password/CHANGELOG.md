@@ -9,7 +9,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Planned
 
 - `cg 1password get|whoami|item` — a thin `cg-1password` binary wrapping the `op`
-  CLI, contributed as a `subcommands` entry.
+  CLI, declared under `commands` (manifest v2).
+
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- The note's new section *Secrets inside commands*: check an `op read` before using the value (a locked 1Password or an unanswered prompt gives an empty value, not an error, in a pipeline); keep secrets off the command line and out of the transcript (stdin, `op run`, process substitution); `op read -n` for byte-exact values; `--account` when several accounts are signed in; print names, never values to be masked; what to do when Claude Code's auto mode blocks a secret-store write.
+- The `CLAUDE.md` section's trigger also names running or writing a command that uses a secret.
+
+### Changed
+
+- Manifest version 2: needs cg 2.0 or later.
+- One hook wrapper, `hooks/ssh-auth-hint.sh`, registered for `PostToolUse` and `PostToolUseFailure` with matcher `Bash`, so Claude Code starts it only after Bash calls. `hooks/ssh-auth-hint-on-failure.sh` is gone.
+- The note's banner says what `cg extension update` does with a copy you edited (keeps it; raises it when the extension changed the note too) instead of saying update overwrites it.
+- The note's row in the workspace notes index carries a one-line description.
+
+### Upgrade note
+
+Update cg to 2.0 or later first, then run `cg extension update 1password`. It removes `.claude/hooks/1password-ssh-auth-hint-on-failure.sh` and its `settings.json` entry. If you edited your copy of the note, it is kept and, since this version changes the note, raised as pending at the next session start (`cg extension diff`, `cg extension resolve`). Restart running Claude sessions so they pick up the hook change.
 
 ## [0.2.0] - 2026-10-14
 
