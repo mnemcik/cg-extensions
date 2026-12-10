@@ -56,6 +56,8 @@ same wrapper, each with matcher `Bash`.
 
 ## Requirements
 
+cg 2.0 or later (manifest v2); a workspace on cg 1.x stays on 0.2.0.
+
 The 1Password app and CLI (`op`) installed and signed in. The extension assumes
 nothing — verify with `op whoami` before relying on it.
 
