@@ -594,11 +594,13 @@ view_records() {
   elif [ -n "$BASE" ]; then
     st=$(git -c core.quotePath=false diff --name-status --no-renames "$BASE" -- reminders/ 2>/dev/null) || return 1
     un=$(git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null) || return 1
-    # every path the session changed, deleted ones included: they hide the landed version (R3)
-    listing=$(set -o pipefail; { printf '%s\n' "$st" | cut -f2-; printf '%s\n' "$un"; } | awk 'length' | sort -u) || return 1
-    changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
+    # every path the session changed, deleted ones included: they hide the landed version (R3);
+    # a failure of any step fails the view (grep: 1 is no match, above it an error)
+    listing=$(set -o pipefail; { printf '%s\n' "$st" | cut -f2- || exit 1; printf '%s\n' "$un"; } | awk 'length' | sort -u) || return 1
+    changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE") || [ "$?" -eq 1 ] || return 1
     # quoted names the session tree still has
-    { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }'; printf '%s\n' "$un"; } | quoted_x S || return 1
+    ( set -o pipefail
+      { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }' || exit 1; printf '%s\n' "$un"; } | quoted_x S ) || return 1
   else
     changed=$(session_files)
   fi

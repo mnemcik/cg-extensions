@@ -1011,6 +1011,19 @@ cg remind start <id> opens a session for one"
     [ "$rc" -ne 0 ] && ok || bad "R3 $args: a failed sort of the changed paths must fail: rc $rc, $out"
     case "$out" in *"cannot read the reminders"*) ok ;; *) bad "R3 $args: names the failed read: $out" ;; esac
   done
+  # the same for the other steps that collect them: cut, grep -E, and the awk that drops deleted paths
+  mkdir -p "$T/badcut" "$T/badgrep" "$T/badawk2"; realgrep=$(command -v grep)
+  printf '#!/bin/sh\nexit 1\n' >"$T/badcut/cut"
+  printf '#!/bin/sh\n[ "$1" = -E ] && exit 2\nexec "%s" "$@"\n' "$realgrep" >"$T/badgrep/grep"
+  printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *"!= \\"D\\""*) exit 2 ;; esac; done\nexec "%s" "$@"\n' "$realawk" >"$T/badawk2/awk"
+  chmod +x "$T/badcut/cut" "$T/badgrep/grep" "$T/badawk2/awk"
+  for shim in badcut badgrep badawk2; do
+    for args in "list" "list --json"; do
+      out=$(PATH="$T/$shim:$PATH" "$REMIND" $args 2>&1); rc=$?
+      [ "$rc" -ne 0 ] && ok || bad "R3 $args, $shim: a failed step must fail: rc $rc, $out"
+      case "$out" in *"cannot read the reminders"*) ok ;; *) bad "R3 $args, $shim: names the failed read: $out" ;; esac
+    done
+  done
   # a reader that closes the pipe early is no sort failure (more output than a pipe holds)
   i=0; while [ "$i" -lt 12 ]; do add_r "Pipe $i" --due 2026-11-30 --area "$(printf 'c%.0s' $(seq 1 9000))" >/dev/null; i=$((i + 1)); done
   "$REMIND" list 2>"$T/pipe.err" | head -n 1 >/dev/null

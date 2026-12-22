@@ -2,7 +2,7 @@
 
 ## 0.3.1
 
-- **Fixed:** a failed read or sort in `cg remind list` (and `today --json`, which runs it) fails the command instead of printing `No reminders.`, an empty line or nothing with exit status 0; and a failed sort while the session's own changes are collected fails every command that reads the view instead of silently leaving those changes out.
+- **Fixed:** a failed read or sort in `cg remind list` (and `today --json`, which runs it) fails the command instead of printing `No reminders.`, an empty line or nothing with exit status 0; and a failure while the session's own changes are collected fails every command that reads the view instead of silently leaving those changes out.
 
 ## 0.3.0
 
