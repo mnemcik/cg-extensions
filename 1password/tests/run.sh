@@ -13,7 +13,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 hook="$here/../hooks/ssh-auth-hint.sh"
-hook2="$here/../hooks/ssh-auth-hint-on-failure.sh"
+manifest="$here/../cg-extension.json"
 
 shells=("$@")
 if [ ${#shells[@]} -eq 0 ]; then
@@ -202,11 +202,19 @@ $SSH_ERR" "")"
 	ok "huge output under 5 s" [ $((end - start)) -lt 5 ]
 done
 
-# --- the two registered wrappers must stay identical
-SH=files
-ok "wrappers are byte-identical" cmp -s "$hook" "$hook2"
+# --- the manifest registers one wrapper for both events, Bash only
+SH=manifest
+mf() { jq -r "$1" "$manifest" 2>/dev/null | tr -d '\r'; }
+ok "manifest version 2" [ "$(mf '.manifest')" = 2 ]
+ok "two hook entries" [ "$(mf '.contributes.hooks | length')" = 2 ]
+ok "events PostToolUse, PostToolUseFailure" \
+	[ "$(mf '[.contributes.hooks[].event] | join(",")')" = "PostToolUse,PostToolUseFailure" ]
+ok "every entry uses hooks/ssh-auth-hint.sh" \
+	[ "$(mf '[.contributes.hooks[] | select(.wrapper == "hooks/ssh-auth-hint.sh")] | length')" = 2 ]
+ok "every entry has matcher Bash" \
+	[ "$(mf '[.contributes.hooks[] | select(.matcher == "Bash")] | length')" = 2 ]
 ok "wrapper is executable" [ -x "$hook" ]
-ok "failure wrapper is executable" [ -x "$hook2" ]
+ok "no other file in hooks/" [ "$(ls "$here/../hooks")" = "ssh-auth-hint.sh" ]
 
 echo "passed: $pass  failed: $fail  (shells: ${shells[*]})"
 [ "$fail" -eq 0 ]

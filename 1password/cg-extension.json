@@ -1,18 +1,22 @@
 {
-  "manifest": 1,
+  "manifest": 2,
   "name": "1password",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "1Password as authoritative credential store",
   "contributes": {
     "claude-md-sections": [
       { "id": "credentials-1password", "path": "fragments/credentials-1password.md" }
     ],
     "notes": [
-      { "src": "notes/credentials-1password-policy.md", "dest": "notes/credentials-1password-policy.md" }
+      {
+        "src": "notes/credentials-1password-policy.md",
+        "dest": "notes/credentials-1password-policy.md",
+        "index": "how to handle credentials: 1Password retrieval, op:// references, secrets inside commands, SSH-agent failures"
+      }
     ],
     "hooks": [
-      { "event": "PostToolUse", "wrapper": "hooks/ssh-auth-hint.sh", "command": "1password ssh-auth-hint" },
-      { "event": "PostToolUseFailure", "wrapper": "hooks/ssh-auth-hint-on-failure.sh", "command": "1password ssh-auth-hint" }
+      { "event": "PostToolUse", "wrapper": "hooks/ssh-auth-hint.sh", "command": "1password ssh-auth-hint", "matcher": "Bash" },
+      { "event": "PostToolUseFailure", "wrapper": "hooks/ssh-auth-hint.sh", "command": "1password ssh-auth-hint", "matcher": "Bash" }
     ]
   }
 }

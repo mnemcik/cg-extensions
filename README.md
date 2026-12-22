@@ -9,7 +9,7 @@ independently.
 
 | Extension | What it does |
 |-----------|--------------|
-| [`1password`](1password/) | Makes 1Password the authoritative credential store — `op://` referencing, just-in-time `op` retrieval, item-creation requests, 1Password SSH-agent git auth, and a `PostToolUse` hook that adds the 1Password remedy when git or ssh fails to authenticate. |
+| [`1password`](1password/) | Makes 1Password the authoritative credential store — `op://` referencing, just-in-time `op` retrieval, item-creation requests, 1Password SSH-agent git auth, and how to handle a secret inside a command, plus a Bash-only `PostToolUse`/`PostToolUseFailure` hook that adds the 1Password remedy when git or ssh fails to authenticate. |
 | [`spec-driven`](spec-driven/) | Spec-driven development workflow for greenfield software builds — PRD → layered specs → milestone implementation, gated to exclude brownfield/research/analysis/doc work. |
 | [`voice`](voice/) | Drafts outbound messages (Slack, email, Jira, PR) in your own voice by loading a personal `VOICE.md` style guide; ships a skeleton, not anyone's content. |
 | [`gmail-digest`](gmail-digest/) | Turns "check / digest X updates" into a structured digest of unread Gmail for a label, with per-target tracking; ships the trigger rule + workflow + a target template (requires a Gmail MCP). |
@@ -20,7 +20,8 @@ independently.
 | [`live-runs`](live-runs/) | Watch headless `claude -p` runs live — `cg live run` logs every agent step and the live output of every shell command, `cg live watch` shows it (as a tmux split next to the session when run inside tmux); same result JSON as `--output-format json`. |
 | [`tmux`](tmux/) | Starts the workspace's AI session in its own session on cg's own tmux server (`tmux -L cg`) when you run `cg`, so it survives closing the terminal and tools can open panes next to it; your own tmux is left alone. Uses the `launcher` contribution point (cg 1.32+). |
 | [`github-digest`](github-digest/) | Digests a watched GitHub repo's activity since the last digest straight from the GitHub API, so you need no notification email: a skill (no CLAUDE.md section) and a read-only `gh` fetcher, with one target file and since-cursor per repo. Ships its skill as a cg-managed `skills` contribution (cg 2.0+). |
-| [`reminders`](reminders/) | Dated reminders, one-off or recurring, as one schema-checked file per reminder — `cg remind` adds, ticks, snoozes and lists them (filtered, sorted, grouped by project, area or week) from the landed state plus the session's own changes; an agenda of what is due shows when a session starts, and `cg remind start` opens a session for one reminder; a `pre-commit` lint keeps invalid files out. Uses the `git-hooks` and `hooks` (SessionStart) contribution points. |
+| [`reminders`](reminders/) | Dated reminders, one-off or recurring, as one schema-checked file per reminder — `cg remind` adds, ticks, snoozes and lists them (filtered, sorted, grouped by project, area or week) from the landed state plus the session's own changes; an agenda of what is due shows when a session starts, `cg remind start` opens a session for one reminder, and `cg remind notify` hands the day's due list to a notifier extension when one is installed; a `pre-commit` lint keeps invalid files out. Uses the `git-hooks` and `hooks` (SessionStart) contribution points. |
+| [`session-overview`](session-overview/) | One list of the workspace's sessions grouped by who acts next — `cg overview` joins cg's session badges with Claude Code's own session status and shows which sessions wait on you, whose turn ended, which still work, claims without a session, and paused projects; `--watch` redraws it. Read-only, no hooks. Requires cg 2.2+. |
 
 ## Install
 

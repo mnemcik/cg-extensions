@@ -4,20 +4,17 @@
 # 1Password-specific remedy no longer depends on Claude choosing to load the
 # credentials note.
 #
-# Registered twice, so it is shipped as two identical files (tests/run.sh
-# checks that they are byte-identical):
-#   hooks/ssh-auth-hint.sh             PostToolUse         (the command exited 0,
-#                                        e.g. `git fetch 2>&1 | tail`)
-#   hooks/ssh-auth-hint-on-failure.sh  PostToolUseFailure  (the command exited
-#                                        non-zero)
-# cg registers each wrapper under exactly one event and drops any earlier
-# registration of the same file, so one file cannot serve both events.
+# One file, registered for two events (two manifest entries with the same
+# wrapper, both with matcher `Bash`):
+#   PostToolUse         the command exited 0 (e.g. `git fetch 2>&1 | tail`)
+#   PostToolUseFailure  the command exited non-zero
 #
 # Input (https://code.claude.com/docs/en/hooks): JSON on stdin. PostToolUse
 # carries the result in `tool_response` (for Bash: `stdout`, `stderr`);
 # PostToolUseFailure carries it in `error` ("Exit code N" then the output).
-# cg registers hooks with an empty matcher, so this runs after every tool
-# call and filters on `tool_name` itself.
+# The matcher makes Claude Code start this only after Bash calls. The script
+# still checks `tool_name` itself: cg doesn't check the matcher, and a hand
+# edit to settings.json can drop it.
 #
 # Output: on a match, a JSON `hookSpecificOutput.additionalContext`, which
 # Claude Code adds next to the tool result. The text is fixed. Nothing from

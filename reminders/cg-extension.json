@@ -1,15 +1,15 @@
 {
   "manifest": 2,
   "name": "reminders",
-  "version": "0.2.0",
-  "description": "Dated reminders in the workspace, one-off or recurring: one schema-checked file per reminder (iCalendar VTODO field names), written only through cg remind, with filtered and grouped views of the landed state plus the session's own changes, an agenda of what is due shown when a session starts, and a command that opens a session for one reminder; a pre-commit lint keeps invalid files out",
+  "version": "0.3.0",
+  "description": "Dated reminders in the workspace, one-off or recurring: one schema-checked file per reminder (iCalendar VTODO field names), written only through cg remind, with filtered and grouped views of the landed state plus the session's own changes, an agenda of what is due shown when a session starts, a command that opens a session for one reminder, and the day's due list handed to a notifier extension when one is installed; a pre-commit lint keeps invalid files out",
   "contributes": {
     "claude-md-sections": [
       { "id": "reminders", "path": "fragments/reminders.md" }
     ],
     "notes": [
       { "src": "notes/reminders-workflow.md", "dest": "notes/reminders-workflow.md",
-        "index": "reminder fields, cg remind commands, recurrence and snooze rules, how views read the landed state, the session agenda and CG_REMIND_SESSION, cg remind start, and moving dated todo lines into reminders" }
+        "index": "reminder fields, cg remind commands, recurrence and snooze rules, how views read the landed state, the session agenda and CG_REMIND_SESSION, cg remind start, notifications through a notifier extension, and moving dated todo lines into reminders" }
     ],
     "hooks": [
       { "event": "SessionStart", "matcher": "startup", "wrapper": "hooks/reminders-session.sh", "command": "cg remind session-start" }
@@ -29,7 +29,8 @@
       { "command": "remind lint",   "binary": "cg-remind" },
       { "command": "remind today",  "binary": "cg-remind" },
       { "command": "remind start",  "binary": "cg-remind" },
-      { "command": "remind session-start", "binary": "cg-remind" }
+      { "command": "remind session-start", "binary": "cg-remind" },
+      { "command": "remind notify", "binary": "cg-remind" }
     ]
   }
 }

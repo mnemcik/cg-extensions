@@ -15,6 +15,7 @@ Each reminder is one markdown file, `reminders/<id>.md` at the root of the works
 - **Views are computed, not stored.** `cg remind list` reads the **landed state** (the landing branch from `.cg.json` `worktree`, read through git with one batch read, never checked out) with **this session's own changes on top**, so a reminder ticked in this session, or in another session that has landed, no longer shows as due. It never fetches.
 - **An agenda when a session starts.** A `SessionStart` hook shows what is due today and overdue (up to 10 lines) at the start of every new Claude Code session, and gives the same list to the agent as data it acts on only when asked. Nothing due, nothing shown. `CG_REMIND_SESSION=off` turns it off, for example for headless runs.
 - **A session per reminder.** `cg remind start <id>`, run in a terminal, opens a new agent session for one reminder through `cg start` (and the installed launcher, if any), in the workspace's main worktree, with a prompt built from the reminder.
+- **Notifications outside a session, through another extension.** `cg/reminders` has no phone, email or push delivery of its own. `cg remind notify` hands the day's due list to a **notifier extension** when one is installed (any extension declaring `cg notify send`) and does nothing when none is; the notifier brings its own daily trigger and delivery. The contract is the [Notify interface](#notify-interface) below.
 - **Recurring reminders** carry an `rrule` (a subset of iCalendar `RRULE`: daily, weekly on given days, monthly on given days or ordinal weekdays, yearly, with an interval). Done moves the due date to the next occurrence, counted from the schedule or from the day it was done.
 - **Platform-neutral:** one bash script with POSIX tools and integer date arithmetic; no scheduler, no network, no OS-specific paths.
 
@@ -22,11 +23,11 @@ The extension contributes:
 
 | Contribution | What | When it runs |
 |---|---|---|
-| `commands` | `cg remind`, `cg remind add`, `done`, `snooze`, `cancel`, `edit`, `list`, `show`, `today`, `start`, `lint`, `session-start` (`bin/cg-remind`, a bash script) | When typed (`session-start` by the hook below) |
+| `commands` | `cg remind`, `cg remind add`, `done`, `snooze`, `cancel`, `edit`, `list`, `show`, `today`, `start`, `notify`, `lint`, `session-start` (`bin/cg-remind`, a bash script) | When typed (`session-start` by the hook below; `notify` typically by a notifier's daily trigger) |
 | `hooks` | `SessionStart` with `matcher: startup` (a new session, not a resumed, cleared or compacted one): `hooks/reminders-session.sh` runs `cg remind session-start` and shows the agenda; it exits 0 whatever happens and does nothing when `cg` is missing or `CG_REMIND_SESSION=off` | At the start of every new Claude Code session in the workspace |
 | `git-hooks` | `pre-commit`: `git-hooks/lint.sh` runs `cg remind lint --staged` and refuses a commit that stages an invalid reminder; when `cg` is missing or `cg remind` can't run, the commit goes ahead with a warning | Every commit in the workspace (and its worktrees), once cg has approved the script |
 | `claude-md-sections` | A short rule: a date-bound follow-up is a reminder, never a dated line in `todo.md`; writes go through `cg remind`; lint before landing | Loaded with `CLAUDE.md` |
-| `notes` | `notes/reminders-workflow.md`: fields, commands, recurrence and snooze rules, how views are read, the session agenda and `cg remind start`, moving dated todo lines | When an agent loads it |
+| `notes` | `notes/reminders-workflow.md`: fields, commands, recurrence and snooze rules, how views are read, the session agenda and `cg remind start`, notifications through a notifier, moving dated todo lines | When an agent loads it |
 
 ## Usage
 
@@ -40,6 +41,7 @@ cg remind show <id>
 cg remind today                    # due today and overdue, overdue first
 cg remind start <id>               # a new agent session for one (in a terminal)
 cg remind start <id> --print       # only the prompt it would use
+cg remind notify                   # the day's due list to the installed notifier, if any
 cg remind done <id>
 cg remind snooze <id> --days 3
 cg remind cancel <id> --reason "no longer needed"
@@ -60,6 +62,10 @@ Headless runs (`claude -p`, orchestrated sessions) get the list in their context
 
 `cg remind start <id> [-- <agent args>…]` builds a prompt from the reminder (its id, due date, summary, project and areas, source and file, set off as data) asking the new session to work on it under the workspace's usual rules and to run `cg remind done <id>` when it is finished. With stdin and stdout on a terminal it changes to the main worktree (so a new session never inherits another session's worktree) and runs `cg start <agent args>… <prompt>`. Run without a terminal (from inside an agent session, for example) it starts nothing and prints `run in a terminal: cg remind start <id>` (with any agent arguments), so the agent can show the user the command. `--print` prints only the prompt. It refuses a reminder the main worktree's view doesn't have yet (one added in a session worktree and not landed, which the new session couldn't read), and a bare repository, which has no main worktree.
 
+### Notifications
+
+`cg remind notify [--date <date>] [--force] [--counts]` sends the due set of a day (default today; due that day or overdue), read from the **landed state only**, to the installed notifier extension, once a day per machine. `--force` sends again; `--counts` sends counts without titles, ids or projects. With no notifier installed it prints `no notifier installed` and exits 0. It is meant to be run by the notifier's own daily trigger; the [Notify interface](#notify-interface) section is the contract.
+
 ### Where reminders go
 
 `cg remind` uses the `reminders/` folder at the top level of the git work tree of the first of these that applies, the order of cg's [Writers: where to write](https://github.com/mnemcik/consigliere/blob/main/docs/extensions.md#writers-where-to-write):
@@ -77,6 +83,60 @@ Headless runs (`claude -p`, orchestrated sessions) get the list in their context
 
 The files use a flat subset of YAML: one `key: value` line per field; `summary` and `source` always double-quoted; `areas` a flow list (`[garden, car]`); no comments, block lists, multi-line values, single quotes or anchors. Every file in the subset is valid YAML; anything outside it is a lint error.
 
+## Notify interface
+
+The contract between `cg/reminders` (the sender) and a **notifier**: an extension that delivers the day's reminders somewhere outside an agent session, such as a phone. `cg/reminders` owns this contract; notifiers implement it. This section is the reference.
+
+**What a notifier is.** An installed extension (manifest v2) that declares the command `notify send`:
+
+```json
+{ "manifest": 2, "name": "my-notifier", "version": "0.1.0", "description": "…",
+  "contributes": { "commands": [ { "command": "notify send", "binary": "my-notify" } ] } }
+```
+
+`cg remind notify` looks for it in `cg extension list --json`: the extension with a command entry `notify send`. cg's ownership check refuses a second extension declaring the same command, so a workspace has at most one notifier. When none is installed, `cg remind notify` prints `no notifier installed` and exits 0. When the notifier is declared but can't run (its command entry has `unverified` or `shadowedByBuiltin` set, or its extension entry `requirementUnmet`), when any extension's entry has `ledgerError` (cg then dispatches no extension command), or when `cg extension list --json` fails, it exits 1 naming the reason, so the notifier's trigger sees it.
+
+**The call.** When something is due, `cg remind notify` runs `cg notify send` from the workspace root (the top level of the work tree `cg remind` reads, chosen as in [Where reminders go](#where-reminders-go)), with one JSON object and a newline on stdin. The notifier's stdout and stderr are passed on to `cg remind notify`'s stdout and stderr after it finishes, as data (control characters shown as `?`). It waits at most **60 seconds** for `cg notify send` to return; if it hasn't, its process group (cg and the notifier it started) gets `SIGTERM`, and `SIGKILL` if anything of it is still running 2 seconds later. A run that reached the limit is not a delivery, whatever the notifier exits with after `SIGTERM`, so a notifier that delivers right at the limit may deliver again on the next run. Processes a notifier leaves running after `cg notify send` returned before the limit are its own; when it returns right at the limit, what is left of its group is stopped the same way, and the run may or may not count as a delivery. Nothing due: no call, exit 0.
+
+**The payload, version 1:**
+
+```json
+{
+  "interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-07",
+  "title": "2 reminders for 2026-12-07 (1 overdue)",
+  "text": "overdue 2d  Delete the rollback copy  (project-a)\ndue today  Water the plants  (areas garden, home)",
+  "items": [
+    { "id": "2026-11-30-delete-the-rollback-copy-3fa91c", "summary": "Delete the rollback copy",
+      "due": "2026-12-05", "overdue_days": 2, "project": "project-a", "areas": [] },
+    { "id": "2026-12-01-water-the-plants-08b2e4", "summary": "Water the plants",
+      "due": "2026-12-07", "overdue_days": 0, "project": null, "areas": ["garden", "home"] }
+  ],
+  "detail": "titles"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `interface`, `version` | `"cg-notify"`, `1` |
+| `sender` | `"reminders"` |
+| `date` | The day the due set is for, `YYYY-MM-DD` |
+| `title` | One line: `N reminder(s) for <date>`, plus ` (K overdue)` when any are |
+| `text` | One line per item, overdue first and oldest first: `overdue Nd` or `due today`, two spaces, the summary, and, when it has any, two spaces and `(project; areas a, b)`. Lines are joined with `\n`. With `detail: counts`: `N due`, plus `, K overdue` |
+| `items` | Only with `detail: titles`, in the order of `text`: `id`, `summary`, `due`, `overdue_days` (0 when due on `date`), `project` (a slug, or `null`), `areas` (an array of slugs, possibly empty) |
+| `detail` | `"titles"`, or `"counts"` with `--counts`: then `title` and `text` give counts only and `items` is left out (ids carry a slug of the summary, and project names can be telling) |
+
+Every reminder with `status: needs-action` and `due` on or before `date` is in the payload, so an overdue reminder is in every later day's payload until it is done, snoozed or cancelled. Invalid reminder files are left out, and `cg remind notify` says so on stderr. A notifier ignores fields it doesn't know; adding a field keeps `version` 1, and removing a field or changing its meaning raises it.
+
+**The result.** Exit 0 from `cg notify send` means delivered. Any other exit, the time limit, or `cg notify send` being stopped before it finished (as when a notifier run from a terminal reads it, which stops a background job; its process group is then stopped as at the limit; with bash 5 this is seen at once; older bash, such as macOS's 3.2, may see it only at the time limit) means not delivered: `cg remind notify` exits 1 and records nothing, so the next run sends again.
+
+**Once a day.** A delivered day is recorded as `<git common dir>/cg-reminders/notified-<date>` (per machine and repository, shared by its worktrees, never in a work tree). The `cg-reminders` folder is created mode 700; an existing one is used only when it is the user's own, and is set to mode 700 (on a filesystem that can't set it, it is used only when neither group nor others can write to it). A later run for the same day prints `already sent for <date>` and sends nothing, unless `--force` is given. A run for a later day (`--date tomorrow`) is a delivery for that day too and is recorded as one; to look at a later day without sending, use `cg remind list --due-before`. Marks of days more than 31 days before the earlier of that day and today are removed. A run interrupted (Ctrl-C, `SIGHUP`, `SIGTERM`) stops the notifier the same way (`SIGTERM`, then `SIGKILL` after up to 2 seconds) and records nothing.
+
+**Landed state only.** The payload is built from the landed ref (the landing branch from `.cg.json` `worktree`, as for [views](#mechanism)), never from a session's unlanded changes. `cg remind notify` never fetches: a trigger that wants changes landed on another machine fetches first. With no landed ref at all it exits 1.
+
+**Not in the contract** (the notifier's own): when and where `cg remind notify` runs (its daily trigger, on a machine whose landed ref is current), the push service and its credentials, and telling the owner when the trigger or delivery has stopped.
+
+`cg remind notify` exits 0 when it sent, when nothing is due, when the day was already sent and when no notifier is installed; 1 when the notifier failed, timed out, was stopped or can't run; 2 on a usage error; 130, 129 or 143 when interrupted (`SIGINT`, `SIGHUP`, `SIGTERM`) while it waits for the notifier.
+
 ## Install
 
 ```sh
@@ -92,9 +152,10 @@ cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 ## Requirements and limits
 
 - **cg 2.0 or later** (manifest v2 `commands` and hook `matcher`). The `pre-commit` hook needs cg's git hooks: git 2.31 or later, and no `core.hooksPath` (with it set, cg installs no hooks and warns).
-- bash 3.2 or later, git, and POSIX `awk`, `sed`, `sort`, `od`, `cksum`. Tested on macOS (bash 3.2, BSD awk) and Linux (bash 5, GNU tools), and with mawk and gawk.
+- bash 3.2 or later, git, and POSIX `awk`, `sed`, `sort`, `od`, `cksum`, `find`. Tested on macOS (bash 3.2, BSD awk) and Linux (bash 5, GNU tools), and with mawk and gawk.
 - **Windows is not supported yet:** cg can't start extension binaries there ([consigliere#239](https://github.com/mnemcik/consigliere/issues/239)); once it can, `cg remind` runs under Git Bash.
 - Dates only: the unit is a day; there are no times of day or time zones.
+- `cg remind notify` needs `cg` on `PATH` (it asks cg for the installed extensions and runs the notifier through it).
 
 ## Tests
 
@@ -102,4 +163,4 @@ cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 reminders/tests/run.sh
 ```
 
-The schema agreement check needs `python3` with `jsonschema`, the agenda checks `python3`, and the terminal path of `cg remind start` `script(1)`; without them, those checks are skipped and say so.
+The schema agreement check needs `python3` with `jsonschema`, the agenda and payload checks `python3`, the terminal path of `cg remind start` `script(1)`, and the notify checks against a fake notifier extension cg 2.0 or later on `PATH` (they install it into a scratch workspace, with cg's configuration in a temporary directory); without them, those checks are skipped and say so. `CG_REMIND_NOTIFY_TIMEOUT` (seconds) shortens the 60-second limit for the timeout test.
