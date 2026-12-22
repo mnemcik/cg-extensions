@@ -87,6 +87,7 @@ mkdir -p "$HOME" "$TMPDIR" "$T/bin"
 cat >"$T/bin/curl" <<EOF
 #!/bin/sh
 printf '%s\n' "\$@" >>"$T/curl-args"
+env >"$T/curl-env"
 exec "$REAL_CURL" "\$@"
 EOF
 chmod +x "$T/bin/curl"
@@ -168,7 +169,6 @@ same "A1 one POST" "$(reqs) $(reqs /push)" "1 1"
 B=$(req /push)
 yes "A1 the payload" jq -e '.interface == "cg-notify" and .detail == "titles" and (.items | length) == 2 and .items[1].summary == "Water the \"tall\" plants"' "$B.body" >/dev/null
 same "A1 type" "$(header /push content-type)" application/json
-same "N7 no Expect header" "$(header /push expect)" none
 same "A1 no token" "$(header /push authorization)" none
 expect "A1 second run" 0 cg remind notify
 contains "A1 second run: says so" "already sent for 2026-12-02"
@@ -178,6 +178,12 @@ clear_log
 printf '{"interface":"cg-notify","version":1,"date":"d","title":"t","text":"a\177 \303\251 \\u0007"}  \n\n' >"$T/odd"
 expect "A1 bytes" 0 "$NOTIFY" send <"$T/odd"
 yes "A1 byte for byte" cmp -s "$T/odd" "$(req /push).body"
+
+# curl asks for a 100-continue only for a body over 1 MB
+clear_log; jq -nc '{interface: "cg-notify", version: 1, date: "d", title: "t", text: ("x" * 1100000)}' >"$T/big"
+expect "N7 a big payload" 0 "$NOTIFY" send <"$T/big"
+same "N7 no Expect header" "$(header /push expect)" none
+yes "N7 a big payload: byte for byte" cmp -s "$T/big" "$(req /push).body"
 
 # ================================================================ A9, A11 run
 fresh_day
@@ -399,7 +405,10 @@ yes "A17 another CG_WORKSPACE: its own list" grep -q rollback "$(req /push).body
 same "A17 another CG_WORKSPACE: its own count" "$(jq .due "$(req /alive).body")" 2
 set_file token "$TOKEN"; clear_log
 printf '#!/bin/sh\nenv >>"%s"\nexec "%s" "$@"\n' "$T/child-env" "$REAL_CG" >"$T/fake/cg"
-expect "A8 names the caller exports" 0 env URL=x TOKEN=x HEARTBEAT_URL=x FAILURE_URL=x PATH="$T/fake:$PATH" CG_EXTENSION_WORKSPACE="$WS" "$NOTIFY" run
+expect "A8 names the caller exports" 0 env payload=x title=x body=x URL=x TOKEN=x HEARTBEAT_URL=x FAILURE_URL=x PATH="$T/fake:$PATH" CG_EXTENSION_WORKSPACE="$WS" "$NOTIFY" run
+printf '%s' "$PAYLOAD" >"$T/p"
+expect "A8 names the caller exports: send" 0 env payload=x title=x body=x "$NOTIFY" send <"$T/p"
+no "A8 no payload in curl's environment" grep -q 'Water the' "$T/curl-env"
 no "A8 no setting in a child's environment" grep -q 's3cr3t\|t0k3n' "$T/child-env"
 fresh_day
 expect "A18 empty variables win" 0 env CG_NOTIFIER_TOKEN= CG_NOTIFIER_HEARTBEAT_URL= cg notify run
@@ -500,12 +509,14 @@ on_trig; fresh_day
 expect "A14 no commit" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; stays "no commit" "With version three"
 contains "A14 no commit: names it and the fix" "run cg extension update probe"
 cp "$DEV/.cg.json" "$T/unpinned.json"
-for e in 'del(.commit) | .name = ""' '.commit = ""' '.commit = "main"' '.commit = 1' 'with_entries(if .key == "commit" then .key = "COMMITS" else . end)'; do
+for e in 'del(.commit) | .name = ""' '.commit = ""' '.commit = "main"' '.commit = 1' '.commit = "'"$good"'0"' '.commit = "'"$good"'" | .Commit = "main"' '.commit += "\n"' '.Commit = "main"'; do
   on_dev; cp "$T/unpinned.json" .cg.json; set_commit "($e)"; land
   on_trig; clear_log; expect "A14 no commit: $e" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 no commit: $e: says so" "has no recorded commit"
 done
-on_dev; cp "$T/unpinned.json" .cg.json; jq 'with_entries(if .key == "extensions" then .key = "Extensions" else . end)' .cg.json >"$T/cg.json" && cp "$T/cg.json" .cg.json; land
-on_trig; clear_log; expect "A14 no commit: other letter case" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 other letter case: says so" "has no recorded commit"
+for k in Extensions exten$'\305\277'ions; do
+  on_dev; jq --arg k "$k" 'with_entries(if .key == "extensions" then .key = $k else . end)' "$T/unpinned.json" >.cg.json; land
+  on_trig; clear_log; expect "A14 no commit: key $k" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 key $k: says so" "has no recorded commit"
+done
 on_dev; cp "$T/unpinned.json" .cg.json; land; on_trig
 no "A14 no commit: cg init didn't run" [ -e "$T/init-ran" ]
 on_dev; set_commit "(.commit = \"$good\" | .version = \"0.0.3\")"; land
@@ -567,7 +578,7 @@ spy() { # NAME REAL PATTERN
   cat >"$T/spy/$1" <<EOF
 #!/bin/sh
 case " \$* " in $3)
-  printf '%s|stdin=%s|auto=%s|prompt=%s|ssh=%s|%s\n' "$1" "\$(wc -c | tr -d ' ')" "\$CONSIGLIERE_AUTO_UPDATE" "\$GIT_TERMINAL_PROMPT" "\${GIT_SSH_COMMAND-unset}" "\${GIT_SSH-unset}" >>"$T/spied" ;;
+  printf '%s|stdin=%s|auto=%s|prompt=%s|ssh=%s|%s\n' "$1" "\$(wc -c | tr -d ' ')" "\$CONSIGLIERE_AUTO_UPDATE" "\$GIT_TERMINAL_PROMPT\${SSH_ASKPASS-}" "\${GIT_SSH_COMMAND-unset}" "\${GIT_SSH-unset}" >>"$T/spied" ;;
 esac
 exec "$2" "\$@"
 EOF
@@ -580,7 +591,7 @@ spied() {
   same "A19 $1: calls" "$(cut -d'|' -f1 "$T/spied" | sort -u | tr '\n' ' ')" "cg git "
   same "A19 $1: stdin, update, prompt" "$(cut -d'|' -f2-4 "$T/spied" | sort -u)" "stdin=0|auto=0|prompt=0"
 }
-unset CONSIGLIERE_AUTO_UPDATE
+unset CONSIGLIERE_AUTO_UPDATE; export SSH_ASKPASS=/x/askpass
 expect "A19 plain" 0 env PATH="$T/spy:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; spied plain
 yes "A19 plain: batch mode" grep -q '^git.*ssh=ssh -o BatchMode=yes|unset$' "$T/spied"
 again; expect "A19 GIT_SSH_COMMAND" 0 env GIT_SSH_COMMAND="my ssh" PATH="$T/spy:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; spied GIT_SSH_COMMAND
@@ -655,7 +666,9 @@ same "A16 TERM in the notice: only the notice" "$(reqs /slow) $(reqs)" "1 1"; no
 use_webhook; again
 start env SLOW_FETCH=1 PATH="$T/slow-git:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
 until_ [ -e "$T/fetching" ] || bad "A16 the fetch didn't start: $(cat "$T/sig-out")"
-kill -TERM "$PID"; ended "TERM in the fetch" 143; same "A16 TERM in the fetch: no request" "$(reqs)" 0
+t0=$SECONDS; kill -TERM "$PID"; ended "TERM in the fetch" 143
+yes "A16 TERM in the fetch: stopped, not waited for" [ $((SECONDS - t0)) -lt 30 ]
+same "A16 TERM in the fetch: no request" "$(reqs)" 0
 again; rm -f "$T/merging"
 start env PATH="$T/slow-git:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
 until_ [ -e "$T/merging" ] || bad "A16 the fast-forward didn't start: $(cat "$T/sig-out")"

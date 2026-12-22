@@ -44,7 +44,7 @@ need() {
 
 # ---------------------------------------------------------------- settings
 # A name the caller exports would stay exported, and pass our value on to every child.
-unset DEST URL TOKEN DETAIL HEARTBEAT_URL FAILURE_URL CONF VAL
+unset DEST URL TOKEN DETAIL HEARTBEAT_URL FAILURE_URL CONF VAL payload title body
 DEST="" URL="" TOKEN="" DETAIL="" HEARTBEAT_URL="" FAILURE_URL=""
 CONF="" # the settings folder, once checked; empty: no files are read
 VAL=""
@@ -281,7 +281,8 @@ do_restore() {
     GIT_LFS_SKIP_SMUDGE=1 git -c core.hooksPath=/dev/null checkout --quiet --detach "$1" &&
     git ls-files --stage -z | while IFS= read -r -d '' entry; do
       case "$entry" in "120000 "*) rm -f -- "./${entry#*$'\t'}" || exit 1 ;; esac
-    done || return 1
+    done &&
+    git show "$1:.cg.json" | jq . >.cg.json || return 1
   quiet_ssh .
   cg init --force >"$TMP/init.log" 2>&1 || { plain <"$TMP/init.log" >&2; return 1; }
 }
@@ -291,12 +292,15 @@ do_forward() {
 }
 
 # The names of the extension entries without a full recorded commit. cg reads keys in
-# any letter case, so this does too.
+# any letter case (with U+017F as an s), so a key only cg would take is named too; and
+# cg init then gets the JSON as parsed here, so both read the same.
 # shellcheck disable=SC2016
-UNPINNED_PROG='[to_entries[] | select(.key | ascii_downcase == "extensions") | .value // [] | .[]
-    | with_entries(.key |= ascii_downcase)
-    | select(.commit | type != "string" or (test("^[0-9a-f]{40,64}$") | not))
-    | .name | if type == "string" and . != "" then . else "(without a name)" end] | .[]'
+UNPINNED_PROG='
+(keys[] | select(. != "extensions" and (gsub("\u017f"; "s") | ascii_downcase) == "extensions") | "(under the key \(.))"),
+(.extensions // [] | .[]
+  | select(any(keys[]; . != "commit" and ascii_downcase == "commit")
+      or (.commit | type != "string" or (test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z") | not)))
+  | .name | if type == "string" and . != "" then . else "(without a name)" end)'
 
 # pull: brings the checkout up to date. 0: done; 1: refused, or the fetch failed;
 # 2: failed after the fetch, so origin's branch is current but the checkout isn't.
@@ -401,7 +405,7 @@ cmd_run() {
   trap 'on_signal 130' INT; trap 'on_signal 129' HUP; trap 'on_signal 143' TERM
   # Only the workspace cg served this from answers the calls below, and nothing
   # in a run waits for input.
-  unset CG_WORKSPACE CG_SESSION_WORKTREE CG_SESSION_ID CLAUDE_CODE_SESSION_ID \
+  unset CG_WORKSPACE CG_SESSION_WORKTREE CG_SESSION_ID CLAUDE_CODE_SESSION_ID SSH_ASKPASS \
     GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
   export CONSIGLIERE_AUTO_UPDATE=0 GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
