@@ -409,6 +409,8 @@ expect "A8 names the caller exports" 0 env payload=x title=x body=x URL=x TOKEN=
 printf '%s' "$PAYLOAD" >"$T/p"
 expect "A8 names the caller exports: send" 0 env payload=x title=x body=x "$NOTIFY" send <"$T/p"
 no "A8 no payload in curl's environment" grep -q 'Water the' "$T/curl-env"
+expect "A8 names the caller exports: ntfy" 0 env payload=x title=x body=x CG_NOTIFIER_DESTINATION=ntfy "$NOTIFY" send <"$T/p"
+no "A8 no title or text in curl's environment" grep -q 'Water the\|1 reminder for' "$T/curl-env"
 no "A8 no setting in a child's environment" grep -q 's3cr3t\|t0k3n' "$T/child-env"
 fresh_day
 expect "A18 empty variables win" 0 env CG_NOTIFIER_TOKEN= CG_NOTIFIER_HEARTBEAT_URL= cg notify run
@@ -466,6 +468,13 @@ yes "A13 at the commit" at_origin; yes "A13 clean" clean; yes "A13 no temp folde
 same "A13 the new version runs" "$(cg probe)" "probe 0.0.2"
 same "A13 requests" "$(reqs /push) $(reqs /alive) $(reqs)" "1 1 2"
 
+# cg init gets .cg.json as the check parsed it: here without the doubled key
+mkdir "$T/seeinit"; printf '#!/bin/sh\n[ "$1" != init ] || cp .cg.json "%s"\nexec "%s" "$@"\n' "$T/seen.json" "$REAL_CG" >"$T/seeinit/cg"; chmod +x "$T/seeinit/cg"
+on_dev; cp .cg.json "$T/plain.json"; sed '1s/{/{"zz": 1, "zz": 2,/' "$T/plain.json" >.cg.json; land
+on_trig; expect "A13 a doubled key" 0 env PATH="$T/seeinit:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
+same "A13 a doubled key: once for cg init" "$(grep -o '"zz"' "$T/seen.json" | wc -l | tr -d ' ')" 1
+on_dev; cp "$T/plain.json" .cg.json; land; on_trig; expect "A13 a doubled key: undone" 0 cg notify run --pull
+
 # a linked folder: the restore doesn't write through it
 mkdir "$T/outside"
 on_dev; note=$(ls notes | head -1); mv notes/* "$T/outside/"; rmdir notes; ln -s "$T/outside" notes; land
@@ -515,7 +524,7 @@ for e in 'del(.commit) | .name = ""' '.commit = ""' '.commit = "main"' '.commit 
 done
 for k in Extensions exten$'\305\277'ions; do
   on_dev; jq --arg k "$k" 'with_entries(if .key == "extensions" then .key = $k else . end)' "$T/unpinned.json" >.cg.json; land
-  on_trig; clear_log; expect "A14 no commit: key $k" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 key $k: says so" "has no recorded commit"
+  on_trig; clear_log; expect "A14 no commit: key $k" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 key $k: says so" "rename it to extensions"
 done
 on_dev; cp "$T/unpinned.json" .cg.json; land; on_trig
 no "A14 no commit: cg init didn't run" [ -e "$T/init-ran" ]
@@ -578,7 +587,7 @@ spy() { # NAME REAL PATTERN
   cat >"$T/spy/$1" <<EOF
 #!/bin/sh
 case " \$* " in $3)
-  printf '%s|stdin=%s|auto=%s|prompt=%s|ssh=%s|%s\n' "$1" "\$(wc -c | tr -d ' ')" "\$CONSIGLIERE_AUTO_UPDATE" "\$GIT_TERMINAL_PROMPT\${SSH_ASKPASS-}" "\${GIT_SSH_COMMAND-unset}" "\${GIT_SSH-unset}" >>"$T/spied" ;;
+  printf '%s|stdin=%s|auto=%s|prompt=%s|ssh=%s|%s\n' "$1" "\$(wc -c | tr -d ' ')" "\$CONSIGLIERE_AUTO_UPDATE" "\$GIT_TERMINAL_PROMPT\${GIT_ASKPASS-unset}\${SSH_ASKPASS-},\${SSH_ASKPASS_REQUIRE-}" "\${GIT_SSH_COMMAND-unset}" "\${GIT_SSH-unset}" >>"$T/spied" ;;
 esac
 exec "$2" "\$@"
 EOF
@@ -589,7 +598,7 @@ spy git "$REAL_GIT" '*" fetch "*|*" clone "*|*" checkout "*|*" merge "*'
 # spied NAME: every recorded call had an empty stdin, no auto-update and no prompt
 spied() {
   same "A19 $1: calls" "$(cut -d'|' -f1 "$T/spied" | sort -u | tr '\n' ' ')" "cg git "
-  same "A19 $1: stdin, update, prompt" "$(cut -d'|' -f2-4 "$T/spied" | sort -u)" "stdin=0|auto=0|prompt=0"
+  same "A19 $1: stdin, update, prompt" "$(cut -d'|' -f2-4 "$T/spied" | sort -u)" "stdin=0|auto=0|prompt=0,never"
 }
 unset CONSIGLIERE_AUTO_UPDATE; export SSH_ASKPASS=/x/askpass
 expect "A19 plain" 0 env PATH="$T/spy:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; spied plain

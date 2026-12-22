@@ -296,7 +296,7 @@ do_forward() {
 # cg init then gets the JSON as parsed here, so both read the same.
 # shellcheck disable=SC2016
 UNPINNED_PROG='
-(keys[] | select(. != "extensions" and (gsub("\u017f"; "s") | ascii_downcase) == "extensions") | "(under the key \(.))"),
+(keys[] | select(. != "extensions" and (gsub("\u017f"; "s") | ascii_downcase) == "extensions") | "key \(.)"),
 (.extensions // [] | .[]
   | select(any(keys[]; . != "commit" and ascii_downcase == "commit")
       or (.commit | type != "string" or (test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z") | not)))
@@ -335,7 +335,10 @@ pull() {
       { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
     if [ -n "$unpinned" ]; then
       printf '%s\n' "$unpinned" | while IFS= read -r out; do
-        say "extension $out has no recorded commit, so its version can't be restored: run cg extension update $out in a normal session and land it"
+        case "$out" in
+          "key "*) say "extensions without a recorded commit may be under the $out of .cg.json: rename it to extensions" ;;
+          *) say "extension $out has no recorded commit, so its version can't be restored: run cg extension update $out in a normal session and land it" ;;
+        esac
       done
       return 2
     fi
@@ -409,7 +412,9 @@ cmd_run() {
     GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
   export CONSIGLIERE_AUTO_UPDATE=0 GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
-  export GIT_ASKPASS= # empty: git calls no askpass program, whichever way one is set
+  # No askpass program, whichever way one is set: empty stops git's, and "never"
+  # ssh's, which has a built-in one when SSH_ASKPASS is unset.
+  export GIT_ASKPASS='' SSH_ASKPASS_REQUIRE=never
   exec </dev/null
 
   if run_day "$pull"; then

@@ -132,13 +132,13 @@ For a server that is always on. The workspace needs a remote; the server only re
 
    ```sh
    cd ~/workspace
-   jq -e 'all(.extensions[]?; .commit // "" | test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))' .cg.json &&
+   git show HEAD:.cg.json | jq -e 'all(.extensions[]?; .commit // "" | test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))' &&
    ( t=$(mktemp -d) && git clone -q --shared -c core.symlinks=false . "$t/ws" && cd "$t/ws" &&
      git ls-files -s | awk -F'\t' '/^120000/ { print $2 }' | xargs -r -d '\n' rm -f -- &&
      cg init --force; rm -rf "$t" )
    ```
 
-   If the first line prints `false`, nothing is restored: an extension in `.cg.json` has no recorded `commit`, and `cg init` would install whatever its latest version is. Run `cg extension update <name>` in a normal session, land it, and pull. The clone leaves out the links the workspace tracks, because `cg init` would write through them.
+   If the first line prints anything but `true`, nothing is restored: an extension in `.cg.json` has no recorded `commit`, and `cg init` would install whatever its latest version is. Run `cg extension update <name>` in a normal session, land it, and pull. The clone leaves out the links the workspace tracks, because `cg init` would write through them.
 
    An extension from a private repository needs credentials here too. A run asks for none: over https they must come from a git credential helper, since askpass programs aren't called.
 
