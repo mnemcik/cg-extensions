@@ -633,7 +633,7 @@ EOF
 
 # load_view: VIEW holds the view's V/X lines.
 VIEW=""
-load_view() { VIEW=$(view_records) || die "cannot read the reminders (git or awk failed)"; }
+load_view() { VIEW=$(view_records) || die "cannot read the reminders (git or a text tool failed)"; }
 
 # report_invalid [ID]: the L3 line on stderr when the view holds invalid
 # files other than ID (show reports the one it shows in full instead).
