@@ -50,14 +50,14 @@ Each setting is a file in `~/.config/cg-notifier/` (or `$XDG_CONFIG_HOME/cg-noti
 | `failure-url` | `CG_NOTIFIER_FAILURE_URL` | Where a failed run is reported, on every failed run |
 
 ```sh
-( umask 077; mkdir -p ~/.config/cg-notifier; cd ~/.config/cg-notifier
-  echo ntfy >destination
+( umask 077; mkdir -p ~/.config/cg-notifier && cd ~/.config/cg-notifier &&
+  echo ntfy >destination &&
   echo 'https://ntfy.sh/<topic>' >url )
 ```
 
 - **Private files only.** A file must be your own, a regular file (no link), with no permission for group or others (`chmod 600`); the folder must be your own, no link, and not writable by group or others (`chmod 700`). Anything else is refused.
 - **Never from the workspace,** so a pulled commit can't redirect your notices.
-- A URL starts with `http://` or `https://`. A space, a control character, `"` or `\` in any value is refused.
+- A URL starts with `http://` or `https://`. Over `http://` the notice and the token travel unencrypted, so use it only within your own network. A space, a control character, `"` or `\` in any value is refused.
 - URLs and the token never appear in the process list or in a message.
 
 **Try it** without waiting for a reminder:
@@ -104,7 +104,7 @@ One POST of the payload, unchanged, as `application/json`: `title` and `text` ar
 
 ## What goes where
 
-- **The destination** gets, with `titles`, the summaries and project names of what is due; with `counts`, only the date and the numbers. With `counts` a payload with titles is refused, also when you run `cg remind notify` by hand.
+- **The destination** gets, with `titles`, the summaries and project names of what is due; with `counts`, only the date and the numbers. With `counts`, a payload that isn't marked `counts` is refused, also when you run `cg remind notify` by hand.
 - **ntfy.sh** is a public service: the list passes through it, and anyone who knows the topic's name can read it. On **your own server** the list stays there; to wake an iPhone, the server sends only a message ID and a hash of the topic's address to the upstream.
 - **The monitoring service** gets the day and the number due: `{"interface":"cg-notify-heartbeat","version":1,"date":"2026-01-01","due":3}`.
 - **The failure URL** gets an empty POST.
@@ -132,10 +132,15 @@ For a server that is always on. The workspace needs a remote; the server only re
 
    ```sh
    cd ~/workspace
-   ( t=$(mktemp -d) && git clone -q --shared . "$t/ws" && cd "$t/ws" && cg init --force; rm -rf "$t" )
+   jq -r '.extensions[]? | select(.commit == null) | .name' .cg.json   # must print nothing
+   ( t=$(mktemp -d) && git clone -q --shared -c core.symlinks=false . "$t/ws" && cd "$t/ws" &&
+     git ls-files -s | awk -F'\t' '/^120000/ { print $2 }' | xargs -r -d '\n' rm -f -- &&
+     cg init --force; rm -rf "$t" )
    ```
 
-   An extension from a private repository needs credentials here too.
+   An extension the first command prints has no recorded commit, and `cg init` would install whatever its latest version is: first run `cg extension update <name>` in a normal session, land it, and pull. The clone leaves out the links the workspace tracks, because `cg init` would write through them.
+
+   An extension from a private repository needs credentials here too. A run asks for none: over https they must come from a git credential helper, since askpass programs aren't called.
 
 4. **The settings,** as [above](#settings), then a first run by hand:
 
@@ -178,7 +183,8 @@ Copy [`examples/cg-notify.plist`](examples/cg-notify.plist) to `~/Library/Launch
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/cg-notify.plist
-launchctl kickstart gui/$(id -u)/cg-notify; cat ~/Library/Logs/cg-notify.log
+launchctl kickstart gui/$(id -u)/cg-notify
+tail -F ~/Library/Logs/cg-notify.log   # Ctrl-C when the run has reported
 ```
 
 - **Without `--pull`,** when you work in the workspace there: a run reads what has landed as this machine knows it (`origin/<branch>` as last fetched), and a checkout in use would be refused anyway.
@@ -202,7 +208,7 @@ Healthchecks answers 200 for an unknown check too: after the first run, look at 
 
 ### Home Assistant
 
-[`examples/home-assistant.yaml`](examples/home-assistant.yaml) makes Home Assistant both the destination and the monitor. One queued automation tells the requests apart: the notice and the sign of life by their `interface`, a failure by a webhook ID of its own. It pushes the notice and remembers the day, and warns once a day when something was due and nothing was pushed, or when a run failed. A second automation warns when the signs of life stay away.
+[`examples/home-assistant.yaml`](examples/home-assistant.yaml) makes Home Assistant both the destination and the monitor. One queued automation tells the requests apart: the notice and the sign of life by their `interface`, a failure by a webhook ID of its own. It pushes the notice and remembers the day, and warns once a day when something was due and nothing was pushed (in a checkout you work in, see [Limits](#limits)), or when a run failed. A second automation warns when the signs of life stay away.
 
 Home Assistant answers 200 **even for a wrong webhook ID**, so a delivery there proves nothing. The check for a due day without a push does. It can't see a wrong ID in `heartbeat-url` itself; the second automation does.
 
@@ -213,6 +219,7 @@ If Home Assistant is down, nothing warns you: use a monitor that runs elsewhere 
 - One destination at a time.
 - One notice a day. A reminder that lands after it was sent comes the next day.
 - A delivery is confirmed by the destination, not by the phone.
+- The number in the sign of life is what `cg remind today` shows in this checkout: what has landed, plus this checkout's own changes. The notice has only what has landed. So in a checkout you work in, a reminder you haven't landed (or ticked off without landing it) makes the two differ, and the Home Assistant example may warn that nothing was pushed. With `--pull` they are the same, since the checkout is clean.
 - Two runs at the same time can both send ([#96](https://github.com/mnemcik/cg-extensions/issues/96)). The examples never overlap.
 - Old extension versions stay in cg's store.
 

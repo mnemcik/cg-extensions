@@ -43,6 +43,8 @@ need() {
 }
 
 # ---------------------------------------------------------------- settings
+# A name the caller exports would stay exported, and pass our value on to every child.
+unset DEST URL TOKEN DETAIL HEARTBEAT_URL FAILURE_URL CONF VAL
 DEST="" URL="" TOKEN="" DETAIL="" HEARTBEAT_URL="" FAILURE_URL=""
 CONF="" # the settings folder, once checked; empty: no files are read
 VAL=""
@@ -268,14 +270,18 @@ do_fetch() {
   git -c gc.autoDetach=false -c maintenance.autoDetach=false fetch --quiet --no-tags origin \
     "+refs/heads/$1:refs/remotes/origin/$1"
 }
-# do_restore COMMIT PREFIX: cg init restores the extension versions COMMIT records
+# do_restore COMMIT: cg init restores the extension versions COMMIT records
 # into cg's store, which this machine's checkouts share. It runs in a throwaway
-# clone because it also writes to the workspace it runs in.
+# clone because it also writes to the workspace it runs in; without the links the
+# workspace tracks, which could lead those writes outside the clone.
 do_restore() {
-  git clone --quiet --shared --no-checkout --template= -- "$WS" "$TMP/clone" &&
+  local entry
+  git clone --quiet --shared --no-checkout --template= --config core.symlinks=false -- "$WS" "$TMP/clone" &&
     cd "$TMP/clone" &&
     GIT_LFS_SKIP_SMUDGE=1 git -c core.hooksPath=/dev/null checkout --quiet --detach "$1" &&
-    cd "./$2" || return 1
+    git ls-files --stage -z | while IFS= read -r -d '' entry; do
+      case "$entry" in "120000 "*) rm -f -- "./${entry#*$'\t'}" || exit 1 ;; esac
+    done || return 1
   quiet_ssh .
   cg init --force >"$TMP/init.log" 2>&1 || { plain <"$TMP/init.log" >&2; return 1; }
 }
@@ -284,10 +290,18 @@ do_forward() {
   git -c core.hooksPath=/dev/null -c gc.auto=0 -c maintenance.auto=false merge --quiet --ff-only "$1" >/dev/null
 }
 
+# The names of the extension entries without a full recorded commit. cg reads keys in
+# any letter case, so this does too.
+# shellcheck disable=SC2016
+UNPINNED_PROG='[to_entries[] | select(.key | ascii_downcase == "extensions") | .value // [] | .[]
+    | with_entries(.key |= ascii_downcase)
+    | select(.commit | type != "string" or (test("^[0-9a-f]{40,64}$") | not))
+    | .name | if type == "string" and . != "" then . else "(without a name)" end] | .[]'
+
 # pull: brings the checkout up to date. 0: done; 1: refused, or the fetch failed;
 # 2: failed after the fetch, so origin's branch is current but the checkout isn't.
 pull() {
-  local branch out prefix old new unpinned
+  local branch out old new unpinned
   branch=$(config .worktree.landingBranch) || { say "--pull refused: can't read worktree.landingBranch in .cg.json"; return 1; }
   [ -n "$branch" ] || branch=main
   case "$branch" in -* | *[!A-Za-z0-9._/-]*) branch="" ;; esac
@@ -305,15 +319,15 @@ pull() {
   fi
 
   step do_fetch "$branch" || { say "the fetch from origin failed"; return 1; }
-  if ! old=$(git rev-parse -q --verify 'HEAD^{commit}') || ! prefix=$(git rev-parse --show-prefix) ||
+  if ! old=$(git rev-parse -q --verify 'HEAD^{commit}') ||
     ! new=$(git rev-parse -q --verify "refs/remotes/origin/$branch^{commit}"); then
     say "can't read the fetched branch"; return 1
   fi
   [ "$old" != "$new" ] || return 0
   git merge-base --is-ancestor "$old" "$new" || { say "--pull refused: the checkout has commits that origin/$branch doesn't"; return 1; }
 
-  if [ "$(git rev-parse -q --verify "$old:$prefix.cg.json")" != "$(git rev-parse -q --verify "$new:$prefix.cg.json")" ]; then
-    unpinned=$(git show "$new:$prefix.cg.json" | jq -r '.extensions[]? | select((.commit // "") == "") | .name' 2>/dev/null) ||
+  if [ "$(git rev-parse -q --verify "$old:.cg.json")" != "$(git rev-parse -q --verify "$new:.cg.json")" ]; then
+    unpinned=$(git show "$new:.cg.json" | jq -r "$UNPINNED_PROG" 2>/dev/null) ||
       { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
     if [ -n "$unpinned" ]; then
       printf '%s\n' "$unpinned" | while IFS= read -r out; do
@@ -321,7 +335,7 @@ pull() {
       done
       return 2
     fi
-    step do_restore "$new" "$prefix" ||
+    step do_restore "$new" ||
       { say "restoring the extension versions of the fetched commit failed; the checkout stays where it is, and the next run tries again"; return 2; }
   fi
   MOVING=1
@@ -387,10 +401,11 @@ cmd_run() {
   trap 'on_signal 130' INT; trap 'on_signal 129' HUP; trap 'on_signal 143' TERM
   # Only the workspace cg served this from answers the calls below, and nothing
   # in a run waits for input.
-  unset CG_WORKSPACE CG_SESSION_WORKTREE CG_SESSION_ID CLAUDE_CODE_SESSION_ID SSH_ASKPASS \
+  unset CG_WORKSPACE CG_SESSION_WORKTREE CG_SESSION_ID CLAUDE_CODE_SESSION_ID \
     GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
   export CONSIGLIERE_AUTO_UPDATE=0 GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+  export GIT_ASKPASS= # empty: git calls no askpass program, whichever way one is set
   exec </dev/null
 
   if run_day "$pull"; then

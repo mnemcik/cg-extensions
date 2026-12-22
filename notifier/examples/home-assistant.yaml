@@ -89,14 +89,15 @@ automation:
               - action: notify.mobile_app_your_phone
                 data:
                   title: "Reminders: nothing was pushed"
-                  message: "{{ trigger.json.due }} due today, but no notice arrived here. Check the url setting."
+                  message: "{{ trigger.json.due }} due today, but no notice arrived here. Check the url setting, or land the reminders of the checkout the runs use."
               - action: input_text.set_value
                 target: { entity_id: input_text.cg_notifier_missing }
                 data: { value: "{{ trigger.json.date }}" }
 
   # Two hours without a sign of life within the day's window. For a laptop, which
-  # is often asleep, use a whole day: leave out the two today_at lines and
-  # compare with 86400.
+  # is often asleep, use a whole day instead:
+  #   {{ now().timestamp() - (state_attr('input_datetime.cg_notifier_alive', 'timestamp') | float(0)) > 86400 }}
+  # and change the message to match.
   - id: cg_notifier_silent
     alias: "cg notifier: silent"
     triggers:

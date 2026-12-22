@@ -168,6 +168,7 @@ same "A1 one POST" "$(reqs) $(reqs /push)" "1 1"
 B=$(req /push)
 yes "A1 the payload" jq -e '.interface == "cg-notify" and .detail == "titles" and (.items | length) == 2 and .items[1].summary == "Water the \"tall\" plants"' "$B.body" >/dev/null
 same "A1 type" "$(header /push content-type)" application/json
+same "N7 no Expect header" "$(header /push expect)" none
 same "A1 no token" "$(header /push authorization)" none
 expect "A1 second run" 0 cg remind notify
 contains "A1 second run: says so" "already sent for 2026-12-02"
@@ -396,7 +397,11 @@ fresh_day
 expect "A17 another CG_WORKSPACE" 0 env CG_WORKSPACE="$T/ws2" CG_EXTENSION_WORKSPACE="$WS" "$NOTIFY" run
 yes "A17 another CG_WORKSPACE: its own list" grep -q rollback "$(req /push).body"
 same "A17 another CG_WORKSPACE: its own count" "$(jq .due "$(req /alive).body")" 2
-set_file token "$TOKEN"; fresh_day
+set_file token "$TOKEN"; clear_log
+printf '#!/bin/sh\nenv >>"%s"\nexec "%s" "$@"\n' "$T/child-env" "$REAL_CG" >"$T/fake/cg"
+expect "A8 names the caller exports" 0 env URL=x TOKEN=x HEARTBEAT_URL=x FAILURE_URL=x PATH="$T/fake:$PATH" CG_EXTENSION_WORKSPACE="$WS" "$NOTIFY" run
+no "A8 no setting in a child's environment" grep -q 's3cr3t\|t0k3n' "$T/child-env"
+fresh_day
 expect "A18 empty variables win" 0 env CG_NOTIFIER_TOKEN= CG_NOTIFIER_HEARTBEAT_URL= cg notify run
 same "A18 no token, no heartbeat" "$(header /push authorization) $(reqs /alive)" "none 0"
 no_files; mkdir -p .config/cg-notifier cg-notifier; chmod 700 .config/cg-notifier cg-notifier
@@ -426,7 +431,7 @@ git clone -q "$ORIGIN" "$TRIG"
 git clone -q "$TRIG" "$T/restore" && ( cd "$T/restore" && cg init --force ) </dev/null >"$T/restore.log" 2>&1 || bad "setup: restore: $(cat "$T/restore.log")"
 rm -rf "$T/restore"
 }
-land() { git add -A && git commit -q -m land && git push -q origin main; }
+land() { git add -A && git commit -q --no-verify --allow-empty -m land && git push -q origin main; }
 on_dev() { machine dev; cd "$DEV" || exit 1; }
 on_trig() { machine trig; cd "$TRIG" || exit 1; }
 at_origin() { [ "$(git rev-parse HEAD)" = "$(git -C "$ORIGIN" rev-parse main)" ]; }
@@ -451,6 +456,16 @@ expect "A13 a newer extension" 0 cg notify run --pull
 yes "A13 at the commit" at_origin; yes "A13 clean" clean; yes "A13 no temp folder" no_temp
 same "A13 the new version runs" "$(cg probe)" "probe 0.0.2"
 same "A13 requests" "$(reqs /push) $(reqs /alive) $(reqs)" "1 1 2"
+
+# a linked folder: the restore doesn't write through it
+mkdir "$T/outside"
+on_dev; note=$(ls notes | head -1); mv notes/* "$T/outside/"; rmdir notes; ln -s "$T/outside" notes; land
+on_trig; expect "A13 linked folder: set-up" 0 cg notify run --pull; rm "$T/outside/$note"
+probe_version 0.0.21
+on_dev; cg extension update probe </dev/null >/dev/null 2>&1 || bad "setup: update probe"; rm -f "$T/outside/$note"; land
+on_trig; expect "A13 linked folder" 0 cg notify run --pull; yes "A13 linked folder: at the commit" at_origin
+no "A13 linked folder: nothing written through it" [ -e "$T/outside/$note" ]
+on_dev; rm notes; mkdir notes; cp "$T/outside"/* notes/; land; on_trig; expect "A13 linked folder: undone" 0 cg notify run --pull
 
 # ---------------------------------------------------------------- A14
 # stays NAME: the checkout didn't move, a notice went out once, and the run failed
@@ -478,12 +493,20 @@ on_dev; set_commit "(.commit = \"$needs_new\" | .version = \"0.0.4\")"; land
 on_trig; fresh_day; OLD=$(git rev-parse HEAD)
 expect "A14 needs a newer cg" 1 cg notify run --pull; stays "needs a newer cg" "With version three"
 contains "A14 needs a newer cg: says so" "99.0.0"
-# an entry without a commit: cg init must not run
+# an entry without a commit, or without a full one, in any form cg would read: cg init must not run
 mkdir "$T/noinit"; printf '#!/bin/sh\n[ "$1" != init ] || : >"%s"\nexec "%s" "$@"\n' "$T/init-ran" "$REAL_CG" >"$T/noinit/cg"; chmod +x "$T/noinit/cg"
 on_dev; set_commit "del(.commit)"; land
 on_trig; fresh_day
 expect "A14 no commit" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; stays "no commit" "With version three"
 contains "A14 no commit: names it and the fix" "run cg extension update probe"
+cp "$DEV/.cg.json" "$T/unpinned.json"
+for e in 'del(.commit) | .name = ""' '.commit = ""' '.commit = "main"' '.commit = 1' 'with_entries(if .key == "commit" then .key = "COMMITS" else . end)'; do
+  on_dev; cp "$T/unpinned.json" .cg.json; set_commit "($e)"; land
+  on_trig; clear_log; expect "A14 no commit: $e" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 no commit: $e: says so" "has no recorded commit"
+done
+on_dev; cp "$T/unpinned.json" .cg.json; jq 'with_entries(if .key == "extensions" then .key = "Extensions" else . end)' .cg.json >"$T/cg.json" && cp "$T/cg.json" .cg.json; land
+on_trig; clear_log; expect "A14 no commit: other letter case" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 other letter case: says so" "has no recorded commit"
+on_dev; cp "$T/unpinned.json" .cg.json; land; on_trig
 no "A14 no commit: cg init didn't run" [ -e "$T/init-ran" ]
 on_dev; set_commit "(.commit = \"$good\" | .version = \"0.0.3\")"; land
 on_trig; clear_log; expect "A14 back to good" 0 cg notify run --pull; yes "A14 back to good: at the commit" at_origin
@@ -568,6 +591,12 @@ again; printf '[core]\n\tsshCommand = my ssh\n' >"$T/gitconfig"
 expect "A19 core.sshCommand" 0 env GIT_CONFIG_GLOBAL="$T/gitconfig" PATH="$T/spy:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; spied core.sshCommand
 same "A19 core.sshCommand: kept" "$(cut -d'|' -f5- "$T/spied" | sort -u)" "ssh=unset|unset"
 export CONSIGLIERE_AUTO_UPDATE=0
+# a remote that wants a password: no askpass program is called, however it is set
+printf '#!/bin/sh\n: >"%s"\necho x\n' "$T/asked" >"$T/askpass"; chmod +x "$T/askpass"
+printf '[core]\n\taskPass = %s\n' "$T/askpass" >"$T/gitconfig"
+git remote set-url origin "$BASE/repo"; fresh_day
+expect "A19 askpass" 1 env GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_ASKPASS="$T/askpass" SSH_ASKPASS="$T/askpass" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
+contains "A19 askpass: the fetch fails" "the fetch from origin failed"; no "A19 askpass: not called" [ -e "$T/asked" ]
 fi
 
 if [ "$GROUP" = signals ]; then
@@ -596,16 +625,23 @@ exec "$REAL_CG" "\$@"
 EOF
 cat >"$T/slow-git/git" <<EOF
 #!/bin/sh
-case " \$* " in *" merge --quiet"*) : >"$T/merging"; sleep 2 ;; esac
+case " \$* " in
+  *" merge --quiet"*) : >"$T/merging"; sleep 2 ;;
+  *" fetch --quiet"*) [ -z "\${SLOW_FETCH-}" ] || { : >"$T/fetching"; sleep 60; } ;;
+esac
 exec "$REAL_GIT" "\$@"
 EOF
 chmod +x "$T/slow/cg" "$T/slow-git/git"
 gone() { local p; for p in $(cat "$T/init-pids"); do ! kill -0 "$p" 2>/dev/null || return 1; done; }
-for sig in TERM INT; do
+for sig in TERM INT HUP; do
   again; rm -f "$T/init-pids"
   start env PATH="$T/slow:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
   until_ [ -e "$T/init-pids" ] || bad "A16 $sig: the restore didn't start: $(cat "$T/sig-out")"
-  if [ "$sig" = TERM ]; then kill -TERM "$PID"; ended "TERM in the restore" 143; else kill -INT -- "-$PID"; ended "INT in the restore" 130; fi
+  case "$sig" in
+    TERM) kill -TERM "$PID"; ended "TERM in the restore" 143 ;;
+    INT) kill -INT -- "-$PID"; ended "INT in the restore" 130 ;;
+    HUP) kill -HUP "$PID"; ended "HUP in the restore" 129 ;;
+  esac
   until_ gone && ok || bad "A16 $sig: cg init still runs"
   same "A16 $sig in the restore: no request" "$(reqs)" 0
   same "A16 $sig in the restore: the checkout stays" "$(git rev-parse HEAD)" "$start"; yes "A16 $sig in the restore: clean" clean
@@ -616,7 +652,11 @@ arrived() { [ "$(reqs)" -gt 0 ]; }
 until_ arrived || bad "A16 the notice didn't start"
 kill -TERM "$PID"; ended "TERM in the notice" 143
 same "A16 TERM in the notice: only the notice" "$(reqs /slow) $(reqs)" "1 1"; no "A16 TERM in the notice: not recorded" sent_mark
-use_webhook; again; rm -f "$T/merging"
+use_webhook; again
+start env SLOW_FETCH=1 PATH="$T/slow-git:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
+until_ [ -e "$T/fetching" ] || bad "A16 the fetch didn't start: $(cat "$T/sig-out")"
+kill -TERM "$PID"; ended "TERM in the fetch" 143; same "A16 TERM in the fetch: no request" "$(reqs)" 0
+again; rm -f "$T/merging"
 start env PATH="$T/slow-git:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
 until_ [ -e "$T/merging" ] || bad "A16 the fast-forward didn't start: $(cat "$T/sig-out")"
 kill -TERM -- "-$PID"; ended "TERM in the fast-forward" 143

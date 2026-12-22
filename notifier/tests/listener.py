@@ -3,6 +3,7 @@
 Every request is kept as LOG_DIR/<n>.json (method, path, headers) and
 LOG_DIR/<n>.body. The path decides the answer: .../code/<status> gives that
 status, .../slow answers after 6 seconds, anything else 200.
+A GET is answered 401, as a git remote that wants a password.
 """
 import json
 import os
@@ -39,7 +40,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    do_GET = do_PUT = do_POST
+    def do_GET(self):  # git's first request: it wants a password
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="test"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, *args):
         pass
