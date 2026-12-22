@@ -1319,7 +1319,7 @@ cmd_today() {
   load_view
   report_invalid
   local rows
-  rows=$(due_rows) || die "cannot read the reminders (awk failed)"
+  rows=$(due_rows) || die "cannot read the reminders (a text tool failed)"
   if [ -z "$rows" ]; then echo "Nothing due today."; return 0; fi
   printf '%s\n' "$rows" | cut -d "$US" -f2-
   printf '\nStart a session for one: cg remind start <id>\n'
@@ -1341,7 +1341,7 @@ cmd_session_start() {
   [ "${CG_REMIND_SESSION:-}" = off ] && return 0
   load_view
   local rows n over shown more invalid head list msg ctx
-  rows=$(due_rows) || die "cannot read the reminders (awk failed)"
+  rows=$(due_rows) || die "cannot read the reminders (a text tool failed)"
   [ -n "$rows" ] || return 0
   n=$(printf '%s\n' "$rows" | grep -c .)
   over=$(printf '%s\n' "$rows" | T="$TODAY" awk -F"$US" '$1 < ENVIRON["T"] { n++ } END { print n + 0 }')
