@@ -16,7 +16,7 @@ set -u
 LC_ALL=C
 export LC_ALL
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 US=$'\037'
 
 # Messages can carry file names and values from the workspace: control bytes are shown as '?'.
@@ -594,11 +594,13 @@ view_records() {
   elif [ -n "$BASE" ]; then
     st=$(git -c core.quotePath=false diff --name-status --no-renames "$BASE" -- reminders/ 2>/dev/null) || return 1
     un=$(git -c core.quotePath=false ls-files -o --exclude-standard -- reminders/ 2>/dev/null) || return 1
-    # every path the session changed, deleted ones included: they hide the landed version (R3)
-    listing=$({ printf '%s\n' "$st" | cut -f2-; printf '%s\n' "$un"; } | grep . | sort -u)
-    changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE")
+    # every path the session changed, deleted ones included: they hide the landed version (R3);
+    # a failure of any step fails the view (grep: 1 is no match, above it an error)
+    listing=$(set -o pipefail; { printf '%s\n' "$st" | cut -f2- || exit 1; printf '%s\n' "$un"; } | awk 'length' | sort -u) || return 1
+    changed=$(printf '%s\n' "$listing" | grep -E "$NAME_RE") || [ "$?" -eq 1 ] || return 1
     # quoted names the session tree still has
-    { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }'; printf '%s\n' "$un"; } | quoted_x S || return 1
+    ( set -o pipefail
+      { printf '%s\n' "$st" | awk -F'\t' '$1 != "D" { print $2 }' || exit 1; printf '%s\n' "$un"; } | quoted_x S ) || return 1
   else
     changed=$(session_files)
   fi
@@ -631,7 +633,7 @@ EOF
 
 # load_view: VIEW holds the view's V/X lines.
 VIEW=""
-load_view() { VIEW=$(view_records) || die "cannot read the reminders (git or awk failed)"; }
+load_view() { VIEW=$(view_records) || die "cannot read the reminders (git or a text tool failed)"; }
 
 # report_invalid [ID]: the L3 line on stderr when the view holds invalid
 # files other than ID (show reports the one it shows in full instead).
@@ -1171,12 +1173,16 @@ cmd_list() {
   report_invalid
   local rows
   rows=$(printf '%s\n' "$VIEW" | TODAY="$TODAY" F_STATUS="$status" F_PROJECT="$project" F_AREA="$area" F_OVERDUE="$overdue" \
-    F_BEFORE="$before" F_AFTER="$after" F_KIND="$kind" F_BY="$by" F_FORMAT="$format" awk "$AWK_LIB$LIST_PROG")
+    F_BEFORE="$before" F_AFTER="$after" F_KIND="$kind" F_BY="$by" F_FORMAT="$format" awk "$AWK_LIB$LIST_PROG") ||
+    die "cannot read the reminders (awk failed)"
   if [ "$format" = json ]; then printf '%s\n' "$rows"; return 0; fi
   if [ -z "$rows" ]; then echo "No reminders."; return 0; fi
-  printf '%s\n' "$rows" | sort -t "$US" -k1,1 -k3,3 -k4,4 | awk -F"$US" -v by="$by" '
-    by != "" && $1 != cur { printf "%s%s\n", (n++ ? "\n" : ""), $2; cur = $1 }
-    { print $5 }'
+  # sorted in full before printing, so a reader that closes the pipe early (| head) is no sort failure
+  rows=$(set -o pipefail
+    printf '%s\n' "$rows" | sort -t "$US" -k1,1 -k3,3 -k4,4 | awk -F"$US" -v by="$by" '
+      by != "" && $1 != cur { printf "%s%s\n", (n++ ? "\n" : ""), $2; cur = $1 }
+      { print $5 }' ) || die "cannot sort the reminders"
+  printf '%s\n' "$rows"
 }
 
 cmd_show() {
@@ -1313,7 +1319,7 @@ cmd_today() {
   load_view
   report_invalid
   local rows
-  rows=$(due_rows) || die "cannot read the reminders (awk failed)"
+  rows=$(due_rows) || die "cannot read the reminders (a text tool failed)"
   if [ -z "$rows" ]; then echo "Nothing due today."; return 0; fi
   printf '%s\n' "$rows" | cut -d "$US" -f2-
   printf '\nStart a session for one: cg remind start <id>\n'
@@ -1335,7 +1341,7 @@ cmd_session_start() {
   [ "${CG_REMIND_SESSION:-}" = off ] && return 0
   load_view
   local rows n over shown more invalid head list msg ctx
-  rows=$(due_rows) || die "cannot read the reminders (awk failed)"
+  rows=$(due_rows) || die "cannot read the reminders (a text tool failed)"
   [ -n "$rows" ] || return 0
   n=$(printf '%s\n' "$rows" | grep -c .)
   over=$(printf '%s\n' "$rows" | T="$TODAY" awk -F"$US" '$1 < ENVIRON["T"] { n++ } END { print n + 0 }')
