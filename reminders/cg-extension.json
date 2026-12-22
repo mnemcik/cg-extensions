@@ -1,7 +1,7 @@
 {
   "manifest": 2,
   "name": "reminders",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Dated reminders in the workspace, one-off or recurring: one schema-checked file per reminder (iCalendar VTODO field names), written only through cg remind, with filtered and grouped views of the landed state plus the session's own changes, an agenda of what is due shown when a session starts, a command that opens a session for one reminder, and the day's due list handed to a notifier extension when one is installed; a pre-commit lint keeps invalid files out",
   "contributes": {
     "claude-md-sections": [

@@ -16,7 +16,7 @@ set -u
 LC_ALL=C
 export LC_ALL
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 US=$'\037'
 
 # Messages can carry file names and values from the workspace: control bytes are shown as '?'.
@@ -1175,10 +1175,12 @@ cmd_list() {
     die "cannot read the reminders (awk failed)"
   if [ "$format" = json ]; then printf '%s\n' "$rows"; return 0; fi
   if [ -z "$rows" ]; then echo "No reminders."; return 0; fi
-  ( set -o pipefail
+  # sorted in full before printing, so a reader that closes the pipe early (| head) is no sort failure
+  rows=$(set -o pipefail
     printf '%s\n' "$rows" | sort -t "$US" -k1,1 -k3,3 -k4,4 | awk -F"$US" -v by="$by" '
       by != "" && $1 != cur { printf "%s%s\n", (n++ ? "\n" : ""), $2; cur = $1 }
       { print $5 }' ) || die "cannot sort the reminders"
+  printf '%s\n' "$rows"
 }
 
 cmd_show() {

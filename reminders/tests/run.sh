@@ -1001,7 +1001,21 @@ cg remind start <id> opens a session for one"
     out=$(PATH="$T/badawk:$PATH" "$REMIND" $args 2>&1); rc=$?
     [ "$rc" -ne 0 ] && ok || bad "R4 $args: a failed read must fail: rc $rc, $out"
     case "$out" in *"No reminders."*) bad "R4 $args: a failed read read as no reminders" ;; *) ok ;; esac
-  done )
+  done
+  # a sort that fails only while the session's changed paths are collected (sort -u):
+  # every reading command fails, never a view without the session's own files
+  mkdir -p "$T/badsort3"
+  printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = -u ] && exit 1; done\nexec "%s" "$@"\n' "$realsort" >"$T/badsort3/sort"; chmod +x "$T/badsort3/sort"
+  for args in "list" "list --json" "today" "today --json" "session-start"; do
+    out=$(PATH="$T/badsort3:$PATH" "$REMIND" $args 2>&1); rc=$?
+    [ "$rc" -ne 0 ] && ok || bad "R3 $args: a failed sort of the changed paths must fail: rc $rc, $out"
+    case "$out" in *"cannot read the reminders"*) ok ;; *) bad "R3 $args: names the failed read: $out" ;; esac
+  done
+  # a reader that closes the pipe early is no sort failure (more output than a pipe holds)
+  i=0; while [ "$i" -lt 12 ]; do add_r "Pipe $i" --due 2026-11-30 --area "$(printf 'c%.0s' $(seq 1 9000))" >/dev/null; i=$((i + 1)); done
+  "$REMIND" list 2>"$T/pipe.err" | head -n 1 >/dev/null
+  # (bash itself may report the broken pipe when the caller ignores SIGPIPE)
+  file_lacks "R4 list | head" "$T/pipe.err" "cannot sort" )
 expect "R5 today lists all 18" 0 "$REMIND" today
 same "R5 all 18" "$(printf '%s\n' "$out" | grep -c overdue)" 18
 
