@@ -23,9 +23,7 @@ if [ "$#" -ne 1 ]; then
   D=$(mktemp -d "${TMPDIR:-/tmp}/cg-notify-tests.XXXXXX") || exit 1
   trap 'rm -rf "$D"' EXIT
   pids="" rc=0
-  set -m # a plain background job, and all it starts, would ignore SIGINT (A16)
   for g in "$@"; do "$0" "$g" </dev/null >"$D/$g" 2>&1 & pids="$pids $g:$!"; done
-  set +m
   for p in $pids; do wait "${p#*:}" || { rc=1; echo "group ${p%%:*} failed" >&2; }; cat "$D/${p%%:*}"; done
   exit "$rc"
 fi
@@ -575,8 +573,15 @@ fi
 if [ "$GROUP" = signals ]; then
 behind
 # ---------------------------------------------------------------- A16 signals
-# start CMD...: in a process group of its own (so SIGINT isn't ignored); pid in $PID
-start() { set -m; "$@" >"$T/sig-out" 2>&1 & PID=$!; set +m; }
+# start CMD...: in a process group of its own; pid in $PID. A background job, and all
+# it starts, may have inherited an ignored SIGINT, which bash can't undo: python does.
+start() {
+  set -m
+  python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+    "$@" >"$T/sig-out" 2>&1 &
+  PID=$!
+  set +m
+}
 # until_ CONDITION...: waits for it at most 15 seconds
 until_() { local i=0; until "$@"; do i=$((i + 1)); [ "$i" -lt 150 ] || return 1; sleep 0.1; done; }
 ended() { # NAME WANT_EXIT
