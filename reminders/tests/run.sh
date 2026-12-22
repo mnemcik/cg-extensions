@@ -987,12 +987,13 @@ cg remind start <id> opens a session for one"
   [ "$rc" -ne 0 ] && ok || bad "A3 a failed sort must fail: rc $rc, $out"
   out=$(PATH="$T/badsort:$PATH" "$REMIND" list 2>&1); rc=$?
   [ "$rc" -ne 0 ] && ok || bad "R4 list: a failed sort must fail: rc $rc, $out"
-  # a sort that fails only for list's own sort (not the view's sort -u)
+  # a sort that fails only for the command's own sort (not the view's sort -u, which fails first above)
   mkdir -p "$T/badsort2"; realsort=$(command -v sort)
   printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = -u ] && exec "%s" "$@"; done\nexit 1\n' "$realsort" >"$T/badsort2/sort"; chmod +x "$T/badsort2/sort"
-  for args in "list" "list --by area"; do
+  for args in "list" "list --by area" "today" "session-start"; do
     out=$(PATH="$T/badsort2:$PATH" "$REMIND" $args 2>&1); rc=$?
-    [ "$rc" -ne 0 ] && ok || bad "R4 $args: a failed list sort must fail: rc $rc, $out"
+    [ "$rc" -ne 0 ] && ok || bad "$args: a failure of its own sort must fail: rc $rc, $out"
+    case "$out" in *"Nothing due today."*) bad "$args: a failure of its own sort read as nothing due" ;; *) ok ;; esac
   done
   # a failed list read fails the command, never "No reminders."
   mkdir -p "$T/badawk"; realawk=$(command -v awk)
@@ -1011,13 +1012,15 @@ cg remind start <id> opens a session for one"
     [ "$rc" -ne 0 ] && ok || bad "R3 $args: a failed sort of the changed paths must fail: rc $rc, $out"
     case "$out" in *"cannot read the reminders"*) ok ;; *) bad "R3 $args: names the failed read: $out" ;; esac
   done
-  # the same for the other steps that collect them: cut, grep -E, and the awk that drops deleted paths
-  mkdir -p "$T/badcut" "$T/badgrep" "$T/badawk2"; realgrep=$(command -v grep)
+  # the same for the other steps that collect them: cut, grep -E, and the awks that drop empty lines and deleted paths
+  mkdir -p "$T/badcut" "$T/badgrep" "$T/badawk2" "$T/badawk3"; realgrep=$(command -v grep)
   printf '#!/bin/sh\nexit 1\n' >"$T/badcut/cut"
   printf '#!/bin/sh\n[ "$1" = -E ] && exit 2\nexec "%s" "$@"\n' "$realgrep" >"$T/badgrep/grep"
   printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *"!= \\"D\\""*) exit 2 ;; esac; done\nexec "%s" "$@"\n' "$realawk" >"$T/badawk2/awk"
-  chmod +x "$T/badcut/cut" "$T/badgrep/grep" "$T/badawk2/awk"
-  for shim in badcut badgrep badawk2; do
+  # reads its input first, so that only its own exit status can fail the step
+  printf '#!/bin/sh\n[ "$1" = length ] && { cat >/dev/null; exit 2; }\nexec "%s" "$@"\n' "$realawk" >"$T/badawk3/awk"
+  chmod +x "$T/badcut/cut" "$T/badgrep/grep" "$T/badawk2/awk" "$T/badawk3/awk"
+  for shim in badcut badgrep badawk2 badawk3; do
     for args in "list" "list --json"; do
       out=$(PATH="$T/$shim:$PATH" "$REMIND" $args 2>&1); rc=$?
       [ "$rc" -ne 0 ] && ok || bad "R3 $args, $shim: a failed step must fail: rc $rc, $out"
