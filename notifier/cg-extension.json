@@ -1,0 +1,12 @@
+{
+  "manifest": 2,
+  "name": "notifier",
+  "version": "0.1.0",
+  "description": "Sends the day's due reminders to a phone once a day, through ntfy or any webhook: the notifier side of cg/reminders' notify interface (cg notify send), and cg notify run for a scheduler you set up, which delivers once a day and then sends a sign of life, so a monitoring service can warn when the runs stop; no hooks, nothing runs by itself",
+  "contributes": {
+    "commands": [
+      { "command": "notify send", "binary": "cg-notify" },
+      { "command": "notify run",  "binary": "cg-notify" }
+    ]
+  }
+}
