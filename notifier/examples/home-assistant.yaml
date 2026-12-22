@@ -1,0 +1,111 @@
+# Home Assistant as destination and as monitor, as one package file:
+#   homeassistant:
+#     packages:
+#       cg_notifier: !include cg-notifier.yaml
+#
+# Replace the two webhook IDs, each with a long random value of its own
+# (openssl rand -hex 24), and notify.mobile_app_your_phone. The settings are then
+#   destination    webhook
+#   url            http://<home-assistant>:8123/api/webhook/<first ID>
+#   heartbeat-url  the same as url
+#   failure-url    http://<home-assistant>:8123/api/webhook/<second ID>
+#
+# Home Assistant answers 200 to a wrong webhook ID too, so an accepted request
+# proves nothing. "Due, but nothing pushed" below is the check that does.
+
+input_text:
+  cg_notifier_pushed: # the last day a notice was pushed
+    name: "cg notifier: last pushed day"
+  cg_notifier_missing: # the last day of the "nothing pushed" warning
+    name: "cg notifier: last missing-notice warning"
+  cg_notifier_failed: # the last day of the "run failed" warning
+    name: "cg notifier: last failed-run warning"
+
+input_datetime:
+  cg_notifier_alive:
+    name: "cg notifier: last sign of life"
+    has_date: true
+    has_time: true
+
+automation:
+  - id: cg_notifier_requests
+    alias: "cg notifier: requests"
+    mode: queued # a run's notice is finished before its sign of life is looked at
+    max: 20
+    triggers:
+      - trigger: webhook
+        id: message
+        webhook_id: REPLACE-WITH-THE-FIRST-ID
+        allowed_methods: [POST]
+        local_only: true
+      - trigger: webhook
+        id: failure
+        webhook_id: REPLACE-WITH-THE-SECOND-ID
+        allowed_methods: [POST]
+        local_only: true
+    actions:
+      - choose:
+          - alias: "A failed run: warn once a day"
+            conditions:
+              - condition: trigger
+                id: failure
+            sequence:
+              - condition: template
+                value_template: "{{ states('input_text.cg_notifier_failed') != now().date() | string }}"
+              - action: notify.mobile_app_your_phone
+                data:
+                  title: "Reminders: a run failed"
+                  message: "The next run tries again. Its log says why."
+              - action: input_text.set_value
+                target: { entity_id: input_text.cg_notifier_failed }
+                data: { value: "{{ now().date() }}" }
+
+          - alias: "The notice: push it, then remember the day"
+            conditions:
+              - condition: template
+                value_template: "{{ trigger.id == 'message' and trigger.json.interface == 'cg-notify' }}"
+            sequence:
+              - action: notify.mobile_app_your_phone
+                data:
+                  title: "{{ trigger.json.title }}"
+                  message: "{{ trigger.json.text }}"
+              - action: input_text.set_value
+                target: { entity_id: input_text.cg_notifier_pushed }
+                data: { value: "{{ trigger.json.date }}" }
+
+          - alias: "The sign of life: remember it, and check that a due day was pushed"
+            conditions:
+              - condition: template
+                value_template: "{{ trigger.id == 'message' and trigger.json.interface == 'cg-notify-heartbeat' }}"
+            sequence:
+              - action: input_datetime.set_datetime
+                target: { entity_id: input_datetime.cg_notifier_alive }
+                data: { timestamp: "{{ now().timestamp() }}" }
+              - condition: template
+                value_template: >-
+                  {{ trigger.json.due | int > 0
+                     and states('input_text.cg_notifier_pushed') != trigger.json.date
+                     and states('input_text.cg_notifier_missing') != trigger.json.date }}
+              - action: notify.mobile_app_your_phone
+                data:
+                  title: "Reminders: nothing was pushed"
+                  message: "{{ trigger.json.due }} due today, but no notice arrived here. Check the url setting."
+              - action: input_text.set_value
+                target: { entity_id: input_text.cg_notifier_missing }
+                data: { value: "{{ trigger.json.date }}" }
+
+  # Two hours without a sign of life within the day's window. For a laptop, which
+  # is often asleep, use a whole day: leave out the two today_at lines and
+  # compare with 86400.
+  - id: cg_notifier_silent
+    alias: "cg notifier: silent"
+    triggers:
+      - trigger: template
+        value_template: >-
+          {{ now() >= today_at('09:10') and now() <= today_at('21:10')
+             and now().timestamp() - (state_attr('input_datetime.cg_notifier_alive', 'timestamp') | float(0)) > 7500 }}
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Reminders: the runs stopped"
+          message: "No sign of life for two hours. Look at the machine that runs cg notify."

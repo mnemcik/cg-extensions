@@ -1,0 +1,221 @@
+# notifier
+
+A Consigliere extension that sends the day's due reminders to your phone once a day, through [ntfy](https://ntfy.sh) or any webhook. It is a notifier for [`reminders`](../reminders/).
+
+## Problem
+
+`reminders` shows what is due when you open a session. On a day you open none, nothing tells you. And a push that fails silently is worse than none: you believe nothing is due.
+
+## Mechanism
+
+A scheduler you set up runs `cg notify run` every hour from 07:00 to 21:00. Each run:
+
+1. checks the settings and tools, and with `--pull` updates the checkout from `origin`;
+2. counts what is due, and calls `cg remind notify`, which hands the day's list to `cg notify send` once a day: the first run that works sends the notice, and later ones find the day already sent;
+3. when all of it worked, sends a **sign of life**, so a monitoring service can warn you when the runs stop. When something failed it sends none, and calls the failure URL if you set one.
+
+| Contribution | What |
+|---|---|
+| `commands` | `cg notify send` and `cg notify run` (`bin/cg-notify`, bash) |
+
+No hook, no CLAUDE.md section, and no scheduler is installed: nothing runs unless you type it or schedule it.
+
+| Command | What | Exit codes |
+|---|---|---|
+| `cg notify run [--pull]` | One run, as above | 0: the run worked, and so did its sign of life; 1: something failed, and stderr says what; 2: usage; 130, 129, 143: stopped by Ctrl-C, `SIGHUP`, `SIGTERM` |
+| `cg notify send` | One [`cg-notify`](../reminders/README.md#notify-interface) payload on stdin, one request | 0: the destination answered 2xx; 1: anything else |
+
+A request takes at most 30 seconds, and redirects aren't followed. A run stopped while a request is under way may still have delivered it, and the notice then comes again with the next run.
+
+## Install
+
+```sh
+cg extension install cg/reminders   # 0.3.0 or later
+cg extension install cg/notifier
+```
+
+Needs cg 2.0 or later, `git`, `curl` and `jq`, on macOS or Linux. Windows can receive (see [ntfy](#ntfy)) but not run it.
+
+## Settings
+
+Each setting is a file in `~/.config/cg-notifier/` (or `$XDG_CONFIG_HOME/cg-notifier/`) with the value on one line, or an environment variable. A variable that is set wins over the file, also when it is empty; empty means not configured.
+
+| File | Variable | Value |
+|---|---|---|
+| `destination` | `CG_NOTIFIER_DESTINATION` | `ntfy` or `webhook`. Required |
+| `url` | `CG_NOTIFIER_URL` | `ntfy`: the topic's URL, `https://ntfy.sh/<topic>`. `webhook`: the address to call. Required |
+| `token` | `CG_NOTIFIER_TOKEN` | Sent to `url` as `Authorization: Bearer <token>` |
+| `detail` | `CG_NOTIFIER_DETAIL` | `titles` (default), or `counts`: only how many are due |
+| `heartbeat-url` | `CG_NOTIFIER_HEARTBEAT_URL` | Where the sign of life goes. Without it every run says that nobody will notice when the runs stop |
+| `failure-url` | `CG_NOTIFIER_FAILURE_URL` | Where a failed run is reported, on every failed run |
+
+```sh
+( umask 077; mkdir -p ~/.config/cg-notifier; cd ~/.config/cg-notifier
+  echo ntfy >destination
+  echo 'https://ntfy.sh/<topic>' >url )
+```
+
+- **Private files only.** A file must be your own, a regular file (no link), with no permission for group or others (`chmod 600`); the folder must be your own, no link, and not writable by group or others (`chmod 700`). Anything else is refused.
+- **Never from the workspace,** so a pulled commit can't redirect your notices.
+- A URL starts with `http://` or `https://`. A space, a control character, `"` or `\` in any value is refused.
+- URLs and the token never appear in the process list or in a message.
+
+**Try it** without waiting for a reminder:
+
+```sh
+echo '{"interface":"cg-notify","version":1,"date":"2026-01-01","title":"A test","text":"It works","detail":"counts"}' | cg notify send
+```
+
+`cg remind notify --force` sends today's list again, if anything is due.
+
+## Destinations
+
+### ntfy
+
+One POST to the topic: the title as `X-Title`, the list as the message. ntfy turns a message over 4,096 bytes into an attachment, so a longer list is cut at whole lines, overdue ones kept first, and ends with `+N more (cg remind today)`.
+
+**Subscribe** to the topic:
+- **Android, iPhone:** the ntfy app from the phone's store.
+- **macOS, Windows:** the web app, <https://ntfy.sh/app> or your own server's address. Turn on background notifications in its settings. Chrome, Edge and Firefox deliver them only while the browser runs.
+
+On ntfy.sh, a topic's name is its only protection: use a long random one (`openssl rand -hex 24`), or reserve it and set a `token`.
+
+**Your own server.** In `server.yml`:
+
+```yaml
+base-url: "https://ntfy.example.com"
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+upstream-base-url: "https://ntfy.sh"   # only for iPhones: they get no instant push without it
+```
+
+Then a user that can only publish to the topic, whose token goes into `token`, and one that can only read it, for the apps:
+
+```sh
+ntfy user add notifier && ntfy access notifier <topic> write-only && ntfy token add notifier
+ntfy user add phone    && ntfy access phone    <topic> read-only
+```
+
+A token can do whatever its user can, so don't use an admin's.
+
+### webhook
+
+One POST of the payload, unchanged, as `application/json`: `title` and `text` are ready to show, `items` has the reminders one by one (not with `counts`). The fields are in the [notify interface](../reminders/README.md#notify-interface). For Home Assistant, see [below](#home-assistant).
+
+## What goes where
+
+- **The destination** gets, with `titles`, the summaries and project names of what is due; with `counts`, only the date and the numbers. With `counts` a payload with titles is refused, also when you run `cg remind notify` by hand.
+- **ntfy.sh** is a public service: the list passes through it, and anyone who knows the topic's name can read it. On **your own server** the list stays there; to wake an iPhone, the server sends only a message ID and a hash of the topic's address to the upstream.
+- **The monitoring service** gets the day and the number due: `{"interface":"cg-notify-heartbeat","version":1,"date":"2026-01-01","due":3}`.
+- **The failure URL** gets an empty POST.
+
+## Set it up on a Linux server
+
+For a server that is always on. The workspace needs a remote; the server only reads it. Everything below runs as an ordinary user, except the last step.
+
+1. **cg.** Download the installer, read it, run it with its default folder. It checks the release's checksums. A cg somewhere else, `/usr/local` above all, isn't kept current by step 5.
+
+   ```sh
+   curl -fsSLo install.sh https://raw.githubusercontent.com/mnemcik/consigliere/main/install.sh
+   less install.sh
+   bash install.sh
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
+
+2. **The workspace.** Give the server a deploy key that can only read (`ssh-keygen -t ed25519`, no passphrase; add the public half to the repository without write access), then clone it, in full: a shallow clone is refused.
+
+   ```sh
+   git clone git@github.com:<you>/<workspace>.git ~/workspace
+   ```
+
+3. **Its extensions.** cg keeps them outside the workspace, in a store shared by the machine. Restore them in a throwaway clone, because `cg init --force` also writes to the workspace it runs in, and every later pull would then be refused:
+
+   ```sh
+   cd ~/workspace
+   ( t=$(mktemp -d) && git clone -q --shared . "$t/ws" && cd "$t/ws" && cg init --force; rm -rf "$t" )
+   ```
+
+   An extension from a private repository needs credentials here too.
+
+4. **The settings,** as [above](#settings), then a first run by hand:
+
+   ```sh
+   cd ~/workspace && cg notify run --pull
+   ```
+
+5. **The timers.** Copy [`examples/`](examples/)`cg-notify.service`, `cg-notify.timer`, `cg-upgrade.service` and `cg-upgrade.timer` to `/etc/systemd/system/`, replace the user and the paths in them, and:
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now cg-notify.timer cg-upgrade.timer
+   sudo systemctl start cg-notify.service; journalctl -u cg-notify.service
+   ```
+
+   The hours are in the server's time zone (`timedatectl`), and so is the day. The weekly upgrade also installs new major versions of cg; leave its timer out if you'd rather do that by hand (`cg update upgrade`).
+
+**`--pull`** refuses, and nothing is sent, when the checkout has local changes, untracked files or commits of its own, is on another branch than the landing branch, has no `origin`, or is shallow. When the new commit records other extension versions, they are restored first, in a throwaway clone, and only then does the checkout move. If that fails (a repository can't be reached, or a version needs a newer cg), the checkout stays where it was, the day's notice still goes out with the current list, and the run counts as failed, so you hear about it; the next run tries again. In a workspace that lands locally (`worktree.landingStrategy` `local`) nothing is sent then, because its list is the checkout's. The fast-forward runs no git hooks.
+
+**Who can push to the landing branch can run code on this server**, as on every machine that uses the workspace: the extensions the workspace names run there, unattended.
+
+**When something is wrong:**
+- **An extension needs a newer cg:** `cg update upgrade`.
+- **An extension has no recorded commit:** run `cg extension update <name>` in a normal session, and land it.
+- **You pulled by hand, or cg's store is lost** (`~/.config/consigliere/extensions`): repeat step 3. Better, never pull by hand: a run restores only what its own pull brings.
+- **"local changes" that nobody made:** a power loss, a reboot or the 10-minute limit hit in the middle of an update. In a checkout nobody works in, once no git runs there (`pgrep -a git`):
+
+  ```sh
+  cd ~/workspace
+  find .git -name '*.lock' -type f -delete
+  git reset --hard origin/main && git clean -fd   # deletes every local change
+  ```
+
+  Then repeat step 3.
+- **The runs end silently** after someone removed `notifier` from the workspace: the missing sign of life shows it.
+
+## Set it up on a Mac
+
+Copy [`examples/cg-notify.plist`](examples/cg-notify.plist) to `~/Library/LaunchAgents/`, replace the paths, and:
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/cg-notify.plist
+launchctl kickstart gui/$(id -u)/cg-notify; cat ~/Library/Logs/cg-notify.log
+```
+
+- **Without `--pull`,** when you work in the workspace there: a run reads what has landed as this machine knows it (`origin/<branch>` as last fetched), and a checkout in use would be refused anyway.
+- **On a laptop, set no failure URL.** It often wakes before the network is up, and the next run succeeds.
+- A Mac that sleeps misses runs, so give the monitoring service a whole day before it warns.
+
+## Notice when it stops
+
+"Nothing arrived" also means "nothing is due", so set `heartbeat-url`. How long to wait before a warning: on a server about 2 hours within the day's window, on a laptop a whole day.
+
+### Healthchecks
+
+With [Healthchecks](https://healthchecks.io) (hosted or your own), create a check with a **cron** schedule that matches the timer, `0 7-21 * * *` in the server's time zone, and a grace time of 2 hours. For a laptop, use a simple schedule with a period of 1 day instead. Then:
+
+| Setting | Value |
+|---|---|
+| `heartbeat-url` | the check's ping URL, `https://hc-ping.com/<uuid>` |
+| `failure-url` | the same with `/fail` |
+
+Healthchecks answers 200 for an unknown check too: after the first run, look at the check and see that the ping arrived.
+
+### Home Assistant
+
+[`examples/home-assistant.yaml`](examples/home-assistant.yaml) makes Home Assistant both the destination and the monitor. One queued automation tells the requests apart: the notice and the sign of life by their `interface`, a failure by a webhook ID of its own. It pushes the notice and remembers the day, and warns once a day when something was due and nothing was pushed, or when a run failed. A second automation warns when the signs of life stay away.
+
+Home Assistant answers 200 **even for a wrong webhook ID**, so a delivery there proves nothing. The check for a due day without a push does. It can't see a wrong ID in `heartbeat-url` itself; the second automation does.
+
+If Home Assistant is down, nothing warns you: use a monitor that runs elsewhere if that matters.
+
+## Limits
+
+- One destination at a time.
+- One notice a day. A reminder that lands after it was sent comes the next day.
+- A delivery is confirmed by the destination, not by the phone.
+- Two runs at the same time can both send ([#96](https://github.com/mnemcik/cg-extensions/issues/96)). The examples never overlap.
+- Old extension versions stay in cg's store.
+
+## Tests
+
+`tests/run.sh` runs both commands against a local HTTP listener, with scratch repositories, a real cg and a temporary configuration folder: both destinations and their exact requests, the cut at whole lines, failed answers, bad payloads, every settings refusal, the sign of life and the failure report, `--pull` between two "machines" (newer, unreachable and too new extension versions, every refusal), the environment cg and git run in, and signals in the middle of each long step. It needs `cg`, `git`, `curl`, `jq` and `python3`.
