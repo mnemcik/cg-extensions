@@ -1,0 +1,10 @@
+# Every hour from 07:00 to 21:00, in the server's time zone. The first run that
+# works sends the notice; the later ones only send the sign of life.
+[Unit]
+Description=Run cg notify every hour of the day
+
+[Timer]
+OnCalendar=*-*-* 07..21:00:00
+
+[Install]
+WantedBy=timers.target

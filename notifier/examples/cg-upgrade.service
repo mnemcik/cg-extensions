@@ -1,0 +1,15 @@
+# Keeps cg itself current: runs of cg notify never update it. Works only for a
+# cg that install.sh installed; for any other it prints a hint and does nothing.
+[Unit]
+Description=Upgrade cg
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=you
+WorkingDirectory=/home/you
+Environment=PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CONSIGLIERE_AUTO_UPDATE=0
+ExecStart=/home/you/.local/bin/cg update upgrade
+TimeoutStartSec=10min

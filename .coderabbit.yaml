@@ -44,7 +44,7 @@ reviews:
       instructions: |
         Rule notes installed into workspaces. Flag references to files, commands or
         flags the extension doesn't ship.
-    - path: ".github/workflows/**"
+    - path: ".github/{workflows,actions}/**"
       instructions: |
         Focus on secret handling and least-privilege permissions.
         Third-party actions pinned by major version are acceptable.

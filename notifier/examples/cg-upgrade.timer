@@ -1,0 +1,9 @@
+[Unit]
+Description=Upgrade cg every week
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+# Sends the day's due reminders. A system unit with User=, so nobody has to be
+# logged in. Replace "you" and the workspace's path; paths must be absolute
+# (~ isn't expanded, and %h is root's home here).
+[Unit]
+Description=Send the day's due reminders (cg notify run)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=you
+WorkingDirectory=/home/you/workspace
+Environment=PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CONSIGLIERE_AUTO_UPDATE=0
+ExecStart=/home/you/.local/bin/cg notify run --pull
+TimeoutStartSec=10min

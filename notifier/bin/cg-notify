@@ -1,0 +1,492 @@
+#!/usr/bin/env bash
+# cg notify: sends the day's due reminders to a phone, through ntfy or a webhook.
+#
+#   cg notify send          the notifier side of cg/reminders' notify interface:
+#                           one JSON payload on stdin, exit 0 when delivered
+#   cg notify run [--pull]  what a scheduler calls: cg remind notify, then a sign
+#                           of life when the run succeeded, or a failure report
+#
+# Settings come from the environment or from files in the user's own config
+# folder, never from the workspace. Settings and payload reach curl only through
+# pipes: never as arguments, and never through a here-document or here-string,
+# which bash 3.2 writes to a temp file. Runs on bash 3.2 (macOS /bin/bash).
+
+set -u
+set -o pipefail
+LC_ALL=C # lengths are bytes
+export LC_ALL
+
+ME="cg notify"
+MAX_BODY=4096 # ntfy turns a longer message into an attachment
+LIMIT=30      # seconds for one request; tests shorten it
+case "${CG_NOTIFIER_TEST_LIMIT:-}" in [1-9] | [12][0-9]) LIMIT=$CG_NOTIFIER_TEST_LIMIT ;; esac
+
+# Control characters in what other programs report are shown as '?'.
+plain() { tr '\000-\010\013-\037\177' '?'; }
+say()   { printf '%s: %s\n' "$ME" "$*" | plain >&2; }
+usage() {
+  printf '%s\n' \
+    'usage: cg notify send < payload.json' \
+    '       cg notify run [--pull]' \
+    '' \
+    'send delivers one cg-notify payload (cg remind notify calls it).' \
+    'run delivers what is due today, once a day, then sends a sign of life;' \
+    '--pull first updates this checkout from origin. Meant for a scheduler.' \
+    'Settings and set-up: the README of the notifier extension.'
+}
+
+# need TOOL...: every tool is on PATH; names each missing one.
+need() {
+  local t rc=0
+  for t in "$@"; do command -v "$t" >/dev/null 2>&1 || { say "$t not found on PATH"; rc=1; }; done
+  return "$rc"
+}
+
+# ---------------------------------------------------------------- settings
+# A name the caller exports would stay exported, and pass our value on to every child.
+unset DEST URL TOKEN DETAIL HEARTBEAT_URL FAILURE_URL CONF VAL payload title body
+DEST="" URL="" TOKEN="" DETAIL="" HEARTBEAT_URL="" FAILURE_URL=""
+CONF="" # "." once inside the checked settings folder; empty: no files are read
+VAL=""
+
+# is_private PATH TYPE BITS...: PATH is of find TYPE, the user's own, and has
+# none of the permission BITS. find doesn't follow a link named on its command line.
+is_private() {
+  local path=$1 type=$2 uid b found; shift 2
+  local tests=()
+  for b in "$@"; do tests+=(! -perm "-$b"); done
+  uid=$(id -u) || return 1
+  found=$(find "$path" -prune -type "$type" -user "$uid" "${tests[@]}" -print 2>/dev/null) || return 1
+  [ -n "$found" ]
+}
+
+refuse_folder() { say "the settings folder cg-notifier is refused: it must be a real folder (no link), your own, and not writable by group or others (chmod 700)"; }
+
+# check_folder: enters the settings folder when it exists and is safe to read, and
+# sets CONF: its files are then read from the folder that was checked. A folder
+# that can't be looked up or read is an error, never "no settings".
+check_folder() {
+  local base=${XDG_CONFIG_HOME:-}
+  # A relative XDG_CONFIG_HOME is ignored, as its specification says: it would
+  # name a folder in the workspace.
+  case "$base" in /*) ;; *) base=${HOME:-}; case "$base" in /*) base=$base/.config ;; *) return 0 ;; esac ;; esac
+  local dir=$base/cg-notifier up
+  up=$dir
+  while [ ! -e "$up" ] && [ ! -L "$up" ]; do up=${up%/*}; [ -n "$up" ] || up=/; done
+  if [ "$up" != "$dir" ]; then
+    # Not there, unless what is above it hides it: a folder that can't be
+    # searched, or a link that leads nowhere this user can see.
+    if [ -L "$up" ] && [ ! -e "$up" ]; then :
+    elif [ -d "$up" ] && [ ! -x "$up" ]; then :
+    else return 0; fi
+    say "the settings folder cg-notifier is refused: a folder above it can't be searched, or is a broken link"
+    return 1
+  fi
+  is_private "$dir" d g+w o+w || { refuse_folder; return 1; }
+  if ! cd -P "$dir" 2>/dev/null || [ ! -r . ] || [ ! -x . ]; then
+    say "the settings folder cg-notifier is refused: it can't be read (chmod 700)"
+    return 1
+  fi
+  is_private . d g+w o+w || { refuse_folder; return 1; }
+  CONF=.
+}
+
+# setting VARIABLE FILE: the value in VAL, from the variable when it is set (also
+# when empty), else from the file. An error names the setting, never its value.
+setting() {
+  local var=$1 file=$2 path
+  VAL=""
+  if [ -n "${!var+x}" ]; then
+    VAL=${!var}
+  elif [ -n "$CONF" ]; then
+    path=$CONF/$file
+    [ -e "$path" ] || [ -L "$path" ] || return 0
+    if ! is_private "$path" f g+r g+w g+x o+r o+w o+x; then
+      say "setting $file: the file is refused: it must be a regular file (no link), your own, with no permission for group or others (chmod 600)"
+      return 1
+    fi
+    [ -r "$path" ] || { say "setting $file: the file can't be read"; return 1; }
+    # read succeeds only when it meets a NUL byte
+    if IFS= read -r -d '' VAL <"$path"; then VAL=""; say "setting $file: the file is not text"; return 1; fi
+    case "$VAL" in *$'\n') VAL=${VAL%$'\n'}; VAL=${VAL%$'\r'} ;; esac
+    case "$VAL" in *$'\n'*) VAL=""; say "setting $file: the file must hold one line"; return 1 ;; esac
+  fi
+  case "$VAL" in
+    *[[:cntrl:]]* | *[[:space:]]* | *\"* | *\\*)
+      VAL=""; say "setting $file ($var): a space, a control character, \" and \\ are not allowed"; return 1 ;;
+  esac
+  case "$file" in *url)
+    case "$VAL" in '' | http://?* | https://?*) ;; *) VAL=""; say "setting $file ($var): must start with http:// or https://"; return 1 ;; esac ;;
+  esac
+}
+
+# load_settings: all six; fails when any is wrong, after reading them all, so a
+# run with one wrong setting can still report its failure.
+load_settings() {
+  local rc=0 folder_ok=1 back=$PWD
+  check_folder || { rc=1; folder_ok=""; }
+  setting CG_NOTIFIER_FAILURE_URL failure-url || rc=1; FAILURE_URL=$VAL
+  setting CG_NOTIFIER_HEARTBEAT_URL heartbeat-url || rc=1; HEARTBEAT_URL=$VAL
+  setting CG_NOTIFIER_TOKEN token || rc=1; TOKEN=$VAL
+  if setting CG_NOTIFIER_DETAIL detail; then
+    case "$VAL" in
+      '') DETAIL=titles ;;
+      titles | counts) DETAIL=$VAL ;;
+      *) say "setting detail (CG_NOTIFIER_DETAIL): must be titles or counts"; rc=1 ;;
+    esac
+  else rc=1; fi
+  if setting CG_NOTIFIER_DESTINATION destination; then
+    case "$VAL" in
+      ntfy | webhook) DEST=$VAL ;;
+      '') [ -z "$folder_ok" ] || say "setting destination (CG_NOTIFIER_DESTINATION) is missing: ntfy or webhook"; rc=1 ;;
+      *) say "setting destination (CG_NOTIFIER_DESTINATION): must be ntfy or webhook"; rc=1 ;;
+    esac
+  else rc=1; fi
+  if setting CG_NOTIFIER_URL url; then
+    URL=$VAL
+    if [ -z "$URL" ]; then [ -z "$folder_ok" ] || say "setting url (CG_NOTIFIER_URL) is missing"; rc=1; fi
+  else rc=1; fi
+  cd "$back" 2>/dev/null || cd /
+  return "$rc"
+}
+
+# ---------------------------------------------------------------- the one request
+curl_config() {
+  local url=$1 type=$2 token=$3 title=$4
+  title=${title//\\/\\\\}; title=${title//\"/\\\"}
+  printf 'url = "%s"\n' "$url"
+  printf 'header = "Content-Type:%s"\n' "${type:+ $type}" # empty: curl sends none
+  printf 'header = "Expect:"\n'
+  [ -z "$token" ] || printf 'header = "Authorization: Bearer %s"\n' "$token"
+  [ -z "$title" ] || printf 'header = "X-Title: %s"\n' "$title"
+}
+
+# request WHAT URL TYPE TOKEN TITLE: one POST of stdin; 0 only on a 2xx answer.
+# -q comes first: no .curlrc. Redirects aren't followed. curl's own message can
+# name the host, so only its exit code is reported.
+request() {
+  local what=$1 code rc=0 why; shift
+  code=$(curl -q --silent --globoff --proto '=http,https' --max-time "$LIMIT" \
+    --output /dev/null --write-out '%{http_code}' --data-binary @- \
+    --config <(curl_config "$@") 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    case "$code" in 2[0-9][0-9]) return 0 ;; esac
+    say "$what: HTTP $code"
+    return 1
+  fi
+  case "$rc" in
+    3) why="the URL is malformed" ;;
+    5 | 6) why="the host name can't be resolved" ;;
+    7) why="the connection failed" ;;
+    28) why="no finished answer within $LIMIT seconds" ;;
+    35) why="the TLS connection failed" ;;
+    52) why="the server sent no answer" ;;
+    56) why="the connection broke off" ;;
+    60) why="the server's certificate isn't trusted" ;;
+    *) why="curl failed" ;;
+  esac
+  say "$what: $why (curl exit $rc)"
+  return 1
+}
+
+# ---------------------------------------------------------------- cg notify send
+# shellcheck disable=SC2016 # jq programs
+CHECK_PROG='length == 1 and (.[0] | type == "object" and .interface == "cg-notify" and .version == 1
+  and ([.date, .title, .text] | all(type == "string")))'
+# shellcheck disable=SC2016
+TITLE_PROG='.title | explode | map(if . < 32 or (. >= 127 and . < 160) then 32 else . end) | implode'
+# The text, or as many whole lines of it as fit with a last line counting the
+# rest. The closing "." keeps $(...) from dropping final newlines.
+# shellcheck disable=SC2016
+BODY_PROG='
+def more($n): "+\($n) more (cg remind today)";
+(.text | explode | map(select(. != 0)) | implode) as $text
+| if ($text | utf8bytelength) <= $max then $text
+  else ($text | rtrimstr("\n") | split("\n")) as $lines | ($lines | length) as $n
+  | (reduce range(0; $n) as $i ({kept: 0, bytes: 0, full: false};
+      if .full then . else
+        (.bytes + ($lines[$i] | utf8bytelength) + 1) as $b
+        | if $b + (more($n - $i - 1) | utf8bytelength) <= $max then .kept += 1 | .bytes = $b else .full = true end
+      end)).kept as $kept
+  | $lines[0:$kept] + [more($n - $kept)] | join("\n")
+  end + "."'
+
+cmd_send() {
+  ME="cg notify send"
+  local payload title body
+  if IFS= read -r -d '' payload; then say "refused: stdin is not JSON (it holds a NUL byte)"; return 1; fi
+  need curl jq || return 1
+  load_settings || return 1
+  if ! printf '%s' "$payload" | jq -e -s "$CHECK_PROG" >/dev/null 2>&1; then
+    say "refused: stdin is not one cg-notify version 1 payload"
+    return 1
+  fi
+  if [ "$DETAIL" = counts ] && ! printf '%s' "$payload" | jq -e '.detail == "counts"' >/dev/null 2>&1; then
+    say "refused: the setting detail is counts, and this payload has titles (use cg remind notify --counts)"
+    return 1
+  fi
+  if [ "$DEST" = webhook ]; then
+    printf '%s' "$payload" | request "not delivered" "$URL" application/json "$TOKEN" ""
+    return
+  fi
+  if ! title=$(printf '%s' "$payload" | jq -r "$TITLE_PROG" 2>/dev/null) ||
+    ! body=$(printf '%s' "$payload" | jq -j --argjson max "$MAX_BODY" "$BODY_PROG" 2>/dev/null); then
+    say "can't build the message (jq failed)"; return 1
+  fi
+  printf '%s' "${body%.}" | request "not delivered" "$URL" "text/plain; charset=utf-8" "$TOKEN" "$title"
+}
+
+# ---------------------------------------------------------------- cg notify run
+WS="" TMP="" MOVING=""
+
+# step FUNCTION...: runs it as a job in a process group of its own, with empty
+# stdin, and waits: bash acts on a signal during wait, but not during a
+# foreground command, and the handler can then stop everything the step started.
+step() {
+  set -m
+  "$@" </dev/null &
+  set +m
+  wait "$!"
+}
+
+# on_signal CODE: starts nothing more. The step under way gets TERM, and KILL
+# after 10 seconds; the whole group must be gone, not only its first process (cg
+# ends before what it started). The fast-forward is left to finish instead.
+on_signal() {
+  trap '' INT HUP TERM
+  say "interrupted"
+  exec 2>/dev/null # bash would report the stopped job
+  local pg i=0
+  if [ -n "$MOVING" ]; then
+    wait
+  else
+    for pg in $(jobs -p); do
+      kill -TERM -- "-$pg" || continue
+      while kill -0 -- "-$pg"; do
+        if [ "$i" -ge 100 ]; then kill -KILL -- "-$pg"; break; fi
+        sleep 0.1; i=$((i + 1))
+      done
+    done
+  fi
+  exit "$1"
+}
+cleanup() { [ -z "$TMP" ] || rm -rf "$TMP"; }
+
+# quiet_ssh DIR: ssh asks nothing, unless the user chose their own ssh command.
+quiet_ssh() {
+  [ -z "${GIT_SSH_COMMAND+x}${GIT_SSH+x}" ] || return 0
+  git -C "$1" config core.sshCommand >/dev/null 2>&1 || export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+}
+
+# config FILTER [FILE]: one value of a .cg.json, FILE or stdin; fails unless a string or missing.
+config() {
+  local filter=$1; shift
+  jq -r "$filter"' // "" | if type == "string" then . else error("not a string") end' "$@" 2>/dev/null
+}
+
+# An update runs none of the user's or the system's git hooks: not those of a
+# hooks folder, and not those defined in the git config itself (git 2.54), which
+# core.hooksPath doesn't stop and which can only be turned off one by one.
+# no_hooks sets both for every git the run starts, cg init's too; git before 2.31
+# doesn't read these variables, so the calls below also name NO_HOOKS. A hook the
+# config includes only for cg's store or the temp folder (includeIf) isn't seen
+# from here. A file system monitor is a program of the user's too: also off.
+NO_HOOKS=core.hooksPath=/dev/null
+no_hooks() {
+  local key n=${GIT_CONFIG_COUNT:-0}
+  # read as git reads it: blanks and a plus sign before it, zeros as decimal
+  n=${n#"${n%%[![:space:]]*}"}; n=${n#+}
+  case "$n" in '' | *[!0-9]*) return 0 ;; esac # not a number: git refuses it
+  n=$((10#$n))
+  while IFS= read -r -d '' key; do
+    export "GIT_CONFIG_KEY_$n=${key%.*}.enabled" "GIT_CONFIG_VALUE_$n=false"
+    n=$((n + 1))
+  done < <(git config -z --name-only --get-regexp '^hook\..*\.' 2>/dev/null)
+  export "GIT_CONFIG_KEY_$n=core.fsmonitor" "GIT_CONFIG_VALUE_$n=false"
+  n=$((n + 1))
+  export "GIT_CONFIG_KEY_$n=${NO_HOOKS%%=*}" "GIT_CONFIG_VALUE_$n=${NO_HOOKS#*=}" GIT_CONFIG_COUNT=$((n + 1))
+}
+
+do_fetch() {
+  quiet_ssh "$WS"
+  # cleaning up belongs to this step: it must not go on in the background
+  git -c "$NO_HOOKS" -c gc.autoDetach=false -c maintenance.autoDetach=false fetch --quiet --no-tags origin \
+    "+refs/heads/$1:refs/remotes/origin/$1"
+}
+# do_restore COMMIT: cg init restores the extension versions COMMIT records
+# into cg's store, which this machine's checkouts share. It runs in a throwaway
+# clone because it also writes to the workspace it runs in; without the links the
+# workspace tracks, which could lead those writes outside the clone.
+do_restore() {
+  local entry
+  # the clone keeps both settings, for the git calls cg init makes in it
+  git -c "$NO_HOOKS" clone --quiet --shared --no-checkout --template= \
+    --config core.symlinks=false --config "$NO_HOOKS" -- "$WS" "$TMP/clone" &&
+    cd "$TMP/clone" &&
+    GIT_LFS_SKIP_SMUDGE=1 git -c "$NO_HOOKS" checkout --quiet --detach "$1" &&
+    git ls-files --stage -z | while IFS= read -r -d '' entry; do
+      case "$entry" in "120000 "*) rm -f -- "./${entry#*$'\t'}" || exit 1 ;; esac
+    done &&
+    git show "$1:.cg.json" | jq . >.cg.json || return 1
+  quiet_ssh .
+  cg init --force >"$TMP/init.log" 2>&1 || { plain <"$TMP/init.log" >&2; return 1; }
+}
+do_forward() {
+  trap '' INT HUP TERM # git inherits this: a service manager signals every process
+  git -c "$NO_HOOKS" -c gc.auto=0 -c maintenance.auto=false merge --quiet --ff-only "$1" >/dev/null
+}
+
+# The names of the extension entries without a full recorded commit. cg reads keys in
+# any letter case (with U+017F as an s), so a key only cg would take is named too; and
+# cg init then gets the JSON as parsed here, so both read the same. A name goes into
+# a command the user is told to run, so one cg wouldn't accept is only a "?".
+# shellcheck disable=SC2016
+UNPINNED_PROG='
+(keys[] | select(. != "extensions" and (gsub("\u017f"; "s") | ascii_downcase) == "extensions") | "key \(.)"),
+(.extensions // [] | .[]
+  | select(any(keys[]; . != "commit" and ascii_downcase == "commit")
+      or (.commit | type != "string" or (test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z") | not)))
+  | .name | if type == "string" and test("\\A[a-z0-9][a-z0-9-]*\\z") then . else "?" end)'
+
+# pull: brings the checkout up to date. 0: done; 1: refused, or the fetch failed;
+# 2: failed after the fetch, so origin's branch is current but the checkout isn't.
+pull() {
+  local branch out old new unpinned
+  branch=$(config .worktree.landingBranch "$WS/.cg.json") || { say "--pull refused: can't read worktree.landingBranch in .cg.json"; return 1; }
+  [ -n "$branch" ] || branch=main
+  case "$branch" in -* | *[!A-Za-z0-9._/-]*) branch="" ;; esac
+  if [ -z "$branch" ] || ! git check-ref-format "refs/heads/$branch"; then
+    say "--pull refused: worktree.landingBranch in .cg.json is not a plain branch name"; return 1
+  fi
+  if [ "$(git symbolic-ref -q HEAD)" != "refs/heads/$branch" ]; then
+    say "--pull refused: the checkout is not on the landing branch $branch"; return 1
+  fi
+  out=$(git --no-optional-locks status --porcelain --untracked-files=normal) || { say "--pull refused: git status failed"; return 1; }
+  if [ -n "$out" ]; then say "--pull refused: the checkout has local changes or untracked files"; return 1; fi
+  git remote get-url origin >/dev/null 2>&1 || { say "--pull refused: the checkout has no remote origin"; return 1; }
+  if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+    say "--pull refused: the checkout is a shallow clone (git fetch --unshallow)"; return 1
+  fi
+
+  step do_fetch "$branch" || { say "the fetch from origin failed"; return 1; }
+  if ! old=$(git rev-parse -q --verify 'HEAD^{commit}') ||
+    ! new=$(git rev-parse -q --verify "refs/remotes/origin/$branch^{commit}"); then
+    say "can't read the fetched branch"; return 1
+  fi
+  [ "$old" != "$new" ] || return 0
+  git merge-base --is-ancestor "$old" "$new" || { say "--pull refused: the checkout has commits that origin/$branch doesn't"; return 1; }
+
+  if [ "$(git rev-parse -q --verify "$old:.cg.json")" != "$(git rev-parse -q --verify "$new:.cg.json")" ]; then
+    out=$(git show "$new:.cg.json" | config .worktree.landingBranch) ||
+      { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
+    if [ "${out:-main}" != "$branch" ]; then
+      say "--pull refused: the fetched commit names another landing branch in .cg.json; switch this checkout to that branch (README, When something is wrong)"; return 1
+    fi
+    unpinned=$(git show "$new:.cg.json" | jq -r "$UNPINNED_PROG" 2>/dev/null) ||
+      { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
+    if [ -n "$unpinned" ]; then
+      printf '%s\n' "$unpinned" | while IFS= read -r out; do
+        case "$out" in
+          "key "*) say "extensions without a recorded commit may be under the $out of .cg.json: rename it to extensions" ;;
+          "?") say "an extension without a valid name in .cg.json has no recorded commit, so its version can't be restored: correct its entry and land it" ;;
+          *) say "extension $out has no recorded commit, so its version can't be restored: run cg extension update $out in a normal session and land it" ;;
+        esac
+      done
+      return 2
+    fi
+    step do_restore "$new" ||
+      { say "restoring the extension versions of the fetched commit failed; the checkout stays where it is, and the next run tries again"; return 2; }
+  fi
+  MOVING=1
+  step do_forward "$new" || { MOVING=""; say "the fast-forward to origin/$branch failed"; return 2; }
+  MOVING=""
+}
+
+do_count() {
+  cg remind today --json |
+    jq -s 'if length == 1 and (.[0] | type == "array") then .[0] | length else error("no list") end' >"$TMP/count" 2>/dev/null
+}
+do_notify() {
+  if [ "$DETAIL" = counts ]; then cg remind notify --counts; else cg remind notify; fi >"$TMP/notify.out"
+}
+do_heartbeat() {
+  printf '{"interface":"cg-notify-heartbeat","version":1,"date":"%s","due":%s}' "$CG_REMIND_TODAY" "$1" |
+    request "the sign of life failed" "$HEARTBEAT_URL" application/json "" ""
+}
+do_failure() { request "the failure report failed" "$FAILURE_URL" "" "" ""; }
+
+# run_day PULL: everything up to the notice; sets DUE. 0 when all of it worked.
+DUE=""
+run_day() {
+  local rc=0 strategy
+  WS=${CG_EXTENSION_WORKSPACE:-}
+  load_settings || rc=1
+  need cg git curl jq || rc=1
+  if [ -z "$WS" ]; then say "no workspace: run it as cg notify run"; rc=1
+  else cd "$WS" || { say "can't enter the workspace"; rc=1; }; fi
+  [ "$rc" -eq 0 ] || return 1
+  CG_REMIND_TODAY=${CG_REMIND_TODAY:-$(date +%Y-%m-%d)}
+  export CG_REMIND_TODAY
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/cg-notify.XXXXXX") || { say "can't create a temp folder"; return 1; }
+
+  if [ -n "$1" ]; then
+    no_hooks
+    strategy=$(config .worktree.landingStrategy "$WS/.cg.json") || { say "--pull refused: can't read worktree.landingStrategy in .cg.json"; return 1; }
+    pull || rc=$?
+    [ "$rc" -ne 1 ] || return 1
+    if [ "$rc" -eq 2 ] && [ "$strategy" = local ]; then
+      say "nothing is sent: this workspace lands locally, so its list is as old as the checkout"
+      return 1
+    fi
+  fi
+
+  if step do_count; then DUE=$(cat "$TMP/count"); else say "can't read how many reminders are due (cg remind today --json)"; rc=1; fi
+  step do_notify || { say "cg remind notify failed"; rc=1; }
+  cat "$TMP/notify.out" 2>/dev/null
+  if grep -qx 'no notifier installed' "$TMP/notify.out"; then say "nothing was sent: this workspace has no notifier installed"; rc=1; fi
+  [ "$rc" -eq 0 ]
+}
+
+cmd_run() {
+  ME="cg notify run"
+  local pull=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --pull) pull=1; shift ;;
+      -h | --help) usage; return 0 ;;
+      *) say "unknown argument $1"; usage >&2; return 2 ;;
+    esac
+  done
+  trap cleanup EXIT
+  trap 'on_signal 130' INT; trap 'on_signal 129' HUP; trap 'on_signal 143' TERM
+  # Only the workspace cg served this from answers the calls below, and nothing
+  # in a run waits for input.
+  unset CG_WORKSPACE CG_SESSION_WORKTREE CG_SESSION_ID CLAUDE_CODE_SESSION_ID SSH_ASKPASS \
+    GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX GIT_CONFIG_PARAMETERS
+  export CONSIGLIERE_AUTO_UPDATE=0 GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+  # No askpass program, whichever way one is set: empty stops git's, and "never"
+  # ssh's, which has a built-in one when SSH_ASKPASS is unset.
+  export GIT_ASKPASS='' SSH_ASKPASS_REQUIRE=never
+  exec </dev/null
+
+  if run_day "$pull"; then
+    if [ -z "$HEARTBEAT_URL" ]; then
+      say "no heartbeat-url is set, so nobody will notice when these runs stop"
+      return 0
+    fi
+    step do_heartbeat "$DUE"
+    return
+  fi
+  [ -z "$FAILURE_URL" ] || step do_failure
+  return 1
+}
+
+case "${1-}" in
+  send) shift
+    if [ "$#" -gt 0 ]; then ME="cg notify send"; say "takes no arguments"; usage >&2; exit 2; fi
+    cmd_send ;;
+  run) shift; cmd_run "$@" ;;
+  help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
