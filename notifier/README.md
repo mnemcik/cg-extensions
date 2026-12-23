@@ -55,7 +55,7 @@ Each setting is a file in `~/.config/cg-notifier/` (or `$XDG_CONFIG_HOME/cg-noti
   echo 'https://ntfy.sh/<topic>' >url )
 ```
 
-- **Private files only.** A file must be your own, a regular file (no link), with no permission for group or others (`chmod 600`); the folder must be your own, no link, and not writable by group or others (`chmod 700`). Anything else is refused.
+- **Private files only.** A file must be your own, a regular file (no link), with no permission for group or others (`chmod 600`); the folder must be your own, no link, and not writable by group or others (`chmod 700`). Anything else is refused, also a folder that can't be read.
 - **Never from the workspace,** so a pulled commit can't redirect your notices.
 - A URL starts with `http://` or `https://`. Over `http://` the notice and the token travel unencrypted, so use it only within your own network. A space, a control character, `"` or `\` in any value is refused.
 - URLs and the token never appear in the process list or in a message.
@@ -116,7 +116,7 @@ For a server that is always on. The workspace needs a remote; the server only re
 1. **cg.** Download the installer, read it, run it with its default folder. It checks the release's checksums. A cg somewhere else, `/usr/local` above all, isn't kept current by step 5.
 
    ```sh
-   curl -fsSLo install.sh https://raw.githubusercontent.com/mnemcik/consigliere/main/install.sh
+   curl -fsSL --proto '=https' --proto-redir '=https' -o install.sh https://raw.githubusercontent.com/mnemcik/consigliere/main/install.sh
    less install.sh
    bash install.sh
    export PATH="$HOME/.local/bin:$PATH"
@@ -158,7 +158,7 @@ For a server that is always on. The workspace needs a remote; the server only re
 
    The hours are in the server's time zone (`timedatectl`), and so is the day. The weekly upgrade also installs new major versions of cg; leave its timer out if you'd rather do that by hand (`cg update upgrade`).
 
-**`--pull`** refuses, and nothing is sent, when the checkout has local changes, untracked files or commits of its own, is on another branch than the landing branch, has no `origin`, or is shallow. When the new commit records other extension versions, they are restored first, in a throwaway clone, and only then does the checkout move. If that fails (a repository can't be reached, or a version needs a newer cg), the checkout stays where it was, the day's notice still goes out with the current list, and the run counts as failed, so you hear about it; the next run tries again. In a workspace that lands locally (`worktree.landingStrategy` `local`) nothing is sent then, because its list is the checkout's. The fast-forward runs no git hooks.
+**`--pull`** refuses, and nothing is sent, when the checkout has local changes, untracked files or commits of its own, is on another branch than the landing branch (also when the new commit names another one), has no `origin`, or is shallow. When the new commit records other extension versions, they are restored first, in a throwaway clone, and only then does the checkout move. If that fails (a repository can't be reached, or a version needs a newer cg), the checkout stays where it was, the day's notice still goes out with the current list, and the run counts as failed, so you hear about it; the next run tries again. In a workspace that lands locally (`worktree.landingStrategy` `local`) nothing is sent then, because its list is the checkout's. The fetch, the clone and the fast-forward run no git hooks.
 
 **Who can push to the landing branch can run code on this server**, as on every machine that uses the workspace: the extensions the workspace names run there, unattended.
 
@@ -171,15 +171,17 @@ For a server that is always on. The workspace needs a remote; the server only re
   ```sh
   cd ~/workspace
   find .git -name '*.lock' -type f -delete
-  git reset --hard origin/main && git clean -fd   # deletes every local change
+  git reset --hard origin/<branch> && git clean -fd   # deletes every local change
   ```
+
+  `<branch>` is the landing branch: `main`, unless `.cg.json` sets `worktree.landingBranch`.
 
   Then repeat step 3.
 - **The runs end silently** after someone removed `notifier` from the workspace: the missing sign of life shows it.
 
 ## Set it up on a Mac
 
-Copy [`examples/cg-notify.plist`](examples/cg-notify.plist) to `~/Library/LaunchAgents/`, replace the paths, and:
+Copy [`examples/cg-notify.plist`](examples/cg-notify.plist) to `~/Library/LaunchAgents/`, replace the paths (the first is what `command -v cg` prints; its folder also goes into `PATH`), and:
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/cg-notify.plist

@@ -337,6 +337,17 @@ rm "$CONFD"; rm -rf "$T/confd"; printf x >"$CONFD"; refused "folder a file" "the
 mkdir "$T/other-id"; printf '#!/bin/sh\necho 4242\n' >"$T/other-id/id"; chmod +x "$T/other-id/id"
 use_webhook; RUN=(env PATH="$T/other-id:$PATH" cg notify run)
 expect "A7 another user's folder" 1 "${RUN[@]}"; contains "A7 another user's folder: named" "the settings folder cg-notifier is refused"
+# a folder that can't be looked up or read is refused, also when variables give the
+# rest: detail must not fall back to titles without a word (root may read it all)
+if [ "$(id -u)" != 0 ]; then
+  RUN=(env CG_EXTENSION_WORKSPACE="$PWD" "$NOTIFY" run)
+  export CG_NOTIFIER_DESTINATION=webhook CG_NOTIFIER_URL="$BASE/push"
+  for m in 000 400 600 100; do
+    use_webhook; set_file detail counts; chmod "$m" "$CONFD"; refused "folder mode $m" "the settings folder cg-notifier is refused"; chmod 700 "$CONFD"
+  done
+  use_webhook; set_file detail counts; chmod 600 "$XDG_CONFIG_HOME"; refused "a folder above it" "a folder above it can't be searched"; chmod 700 "$XDG_CONFIG_HOME"
+  unset CG_NOTIFIER_DESTINATION CG_NOTIFIER_URL; RUN=(cg notify run)
+fi
 # without the folder the variables are enough, and with a file of CRLF one line
 no_files; fresh_day
 expect "S3 no folder, variables" 0 env CG_NOTIFIER_DESTINATION=webhook CG_NOTIFIER_URL="$BASE/var" cg notify run
@@ -475,6 +486,16 @@ on_trig; expect "A13 a doubled key" 0 env PATH="$T/seeinit:$PATH" CG_EXTENSION_W
 same "A13 a doubled key: once for cg init" "$(grep -o '"zz"' "$T/seen.json" | wc -l | tr -d ' ')" 1
 on_dev; cp "$T/plain.json" .cg.json; land; on_trig; expect "A13 a doubled key: undone" 0 cg notify run --pull
 
+# hooks from the user's own git config don't run in the checkout or in the clone
+mkdir "$T/hooks"; printf '#!/bin/sh\necho "$0 $(pwd) ${GIT_DIR-}" >>"%s"\n' "$T/hooks-ran" >"$T/hooks/post-checkout"; chmod +x "$T/hooks/post-checkout"
+for h in reference-transaction post-merge post-index-change; do cp "$T/hooks/post-checkout" "$T/hooks/$h"; done
+printf '[core]\n\thooksPath = %s\n' "$T/hooks" >"$T/hooks.conf"
+GIT_CONFIG_GLOBAL="$T/hooks.conf" git clone -q "$ORIGIN" "$T/hooked"; yes "A13 hooks: they work" [ -s "$T/hooks-ran" ]; rm -rf "$T/hooked" "$T/hooks-ran"
+probe_version 0.0.201
+on_dev; cg extension update probe </dev/null >/dev/null 2>&1 || bad "setup: update probe"; land
+on_trig; expect "A13 hooks" 0 env GIT_CONFIG_GLOBAL="$T/hooks.conf" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; yes "A13 hooks: at the commit" at_origin
+no "A13 hooks: none in the checkout or the clone" grep 'trig/ws\|cg-notify\.' "$T/hooks-ran"
+
 # a linked folder: the restore doesn't write through it
 mkdir "$T/outside"
 on_dev; note=$(ls notes | head -1); mv notes/* "$T/outside/"; rmdir notes; ln -s "$T/outside" notes; land
@@ -511,6 +532,9 @@ on_dev; set_commit "(.commit = \"$needs_new\" | .version = \"0.0.4\")"; land
 on_trig; fresh_day; OLD=$(git rev-parse HEAD)
 expect "A14 needs a newer cg" 1 cg notify run --pull; stays "needs a newer cg" "With version three"
 contains "A14 needs a newer cg: says so" "99.0.0"
+on_dev; set_commit "(.commit = \"$good\" | .version = \"0.0.3\")"; land
+on_trig; clear_log; expect "A14 no newer cg needed" 0 cg notify run --pull; yes "A14 no newer cg needed: at the commit" at_origin
+same "A14 no newer cg needed: heartbeat" "$(reqs /alive) $(reqs)" "1 1"; OLD=$(git rev-parse HEAD)
 # an entry without a commit, or without a full one, in any form cg would read: cg init must not run
 mkdir "$T/noinit"; printf '#!/bin/sh\n[ "$1" != init ] || : >"%s"\nexec "%s" "$@"\n' "$T/init-ran" "$REAL_CG" >"$T/noinit/cg"; chmod +x "$T/noinit/cg"
 on_dev; set_commit "del(.commit)"; land
@@ -518,6 +542,11 @@ on_trig; fresh_day
 expect "A14 no commit" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; stays "no commit" "With version three"
 contains "A14 no commit: names it and the fix" "run cg extension update probe"
 cp "$DEV/.cg.json" "$T/unpinned.json"
+for n in 'x; touch y' '--all' $'probe\nprobe'; do
+  on_dev; jq --arg n "$n" '(.extensions[] | select(.name == "probe")).name = $n' "$T/unpinned.json" >.cg.json; land
+  on_trig; clear_log; expect "A14 name $n" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 name $n: says so" "without a valid name"
+  case "$out" in *"cg extension update"*) bad "A14 name $n: in a command" ;; *) ok ;; esac
+done
 for e in 'del(.commit) | .name = ""' '.commit = ""' '.commit = "main"' '.commit = 1' '.commit = "'"$good"'0"' '.commit = "'"$good"'" | .Commit = "main"' '.commit += "\n"' '.Commit = "main"'; do
   on_dev; cp "$T/unpinned.json" .cg.json; set_commit "($e)"; land
   on_trig; clear_log; expect "A14 no commit: $e" 1 env PATH="$T/noinit:$PATH" cg notify run --pull; contains "A14 no commit: $e: says so" "has no recorded commit"
@@ -528,7 +557,10 @@ for k in Extensions exten$'\305\277'ions; do
 done
 on_dev; cp "$T/unpinned.json" .cg.json; land; on_trig
 no "A14 no commit: cg init didn't run" [ -e "$T/init-ran" ]
-on_dev; set_commit "(.commit = \"$good\" | .version = \"0.0.3\")"; land
+on_dev; set_commit "(.commit = \"$good\" | .version = \"0.0.3\")"; cp .cg.json "$T/good.json"; jq '.worktree.landingBranch = "other"' "$T/good.json" >.cg.json; land
+on_trig; fresh_day; OLD=$(git rev-parse HEAD); expect "A12 another landing branch" 1 cg notify run --pull; failed "another landing branch" 0
+contains "A12 another landing branch: says so" "names another landing branch"; same "A12 another landing branch: the checkout stays" "$(git rev-parse HEAD)" "$OLD"
+on_dev; cp "$T/good.json" .cg.json; land
 on_trig; clear_log; expect "A14 back to good" 0 cg notify run --pull; yes "A14 back to good: at the commit" at_origin
 # a workspace that lands locally: its list is the checkout's, so nothing is sent
 on_dev; jq '.worktree = {landingStrategy: "local"}' .cg.json >"$T/cg.json" && cp "$T/cg.json" .cg.json; land
@@ -646,7 +678,7 @@ EOF
 cat >"$T/slow-git/git" <<EOF
 #!/bin/sh
 case " \$* " in
-  *" merge --quiet"*) : >"$T/merging"; sleep 2 ;;
+  *" merge --quiet"*) echo "\$\$" >"$T/merging.tmp"; mv "$T/merging.tmp" "$T/merging"; sleep 2 ;;
   *" fetch --quiet"*) [ -z "\${SLOW_FETCH-}" ] || { : >"$T/fetching"; sleep 60; } ;;
 esac
 exec "$REAL_GIT" "\$@"
@@ -672,6 +704,12 @@ arrived() { [ "$(reqs)" -gt 0 ]; }
 until_ arrived || bad "A16 the notice didn't start"
 kill -TERM "$PID"; ended "TERM in the notice" 143
 same "A16 TERM in the notice: only the notice" "$(reqs /slow) $(reqs)" "1 1"; no "A16 TERM in the notice: not recorded" sent_mark
+use_webhook; again; set_file heartbeat-url "$BASE/alive/slow"
+start env CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run
+alive() { [ "$(reqs /slow)" -gt 0 ]; }
+until_ alive || bad "A16 the sign of life didn't start"
+kill -TERM "$PID"; ended "TERM in the sign of life" 143
+same "A16 TERM in the sign of life: nothing after it" "$(reqs /push) $(reqs /slow) $(reqs)" "1 1 2"; yes "A16 TERM in the sign of life: the notice is recorded" sent_mark
 use_webhook; again
 start env SLOW_FETCH=1 PATH="$T/slow-git:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
 until_ [ -e "$T/fetching" ] || bad "A16 the fetch didn't start: $(cat "$T/sig-out")"
@@ -681,7 +719,7 @@ same "A16 TERM in the fetch: no request" "$(reqs)" 0
 again; rm -f "$T/merging"
 start env PATH="$T/slow-git:$PATH" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
 until_ [ -e "$T/merging" ] || bad "A16 the fast-forward didn't start: $(cat "$T/sig-out")"
-kill -TERM -- "-$PID"; ended "TERM in the fast-forward" 143
+kill -TERM -- "-$PID" "$(cat "$T/merging")"; ended "TERM in the fast-forward" 143
 yes "A16 TERM in the fast-forward: completed" at_origin; yes "A16 TERM in the fast-forward: clean" clean
 same "A16 TERM in the fast-forward: no request" "$(reqs)" 0
 

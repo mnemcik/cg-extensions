@@ -12,6 +12,9 @@
 #
 # Home Assistant answers 200 to a wrong webhook ID too, so an accepted request
 # proves nothing. "Due, but nothing pushed" below is the check that does.
+#
+# local_only: true takes requests from the local network only. One from elsewhere
+# gets a 200 too, and nothing happens: for a server outside, set it to false.
 
 input_text:
   cg_notifier_pushed: # the last day a notice was pushed
@@ -97,7 +100,9 @@ automation:
   # Two hours without a sign of life within the day's window. For a laptop, which
   # is often asleep, use a whole day instead:
   #   {{ now().timestamp() - (state_attr('input_datetime.cg_notifier_alive', 'timestamp') | float(0)) > 86400 }}
-  # and change the message to match.
+  # and change the message to match. It warns when the condition becomes true, so
+  # when Home Assistant restarts while it is already true, the warning can wait
+  # until the next day.
   - id: cg_notifier_silent
     alias: "cg notifier: silent"
     triggers:

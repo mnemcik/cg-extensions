@@ -46,7 +46,7 @@ need() {
 # A name the caller exports would stay exported, and pass our value on to every child.
 unset DEST URL TOKEN DETAIL HEARTBEAT_URL FAILURE_URL CONF VAL payload title body
 DEST="" URL="" TOKEN="" DETAIL="" HEARTBEAT_URL="" FAILURE_URL=""
-CONF="" # the settings folder, once checked; empty: no files are read
+CONF="" # "." once inside the checked settings folder; empty: no files are read
 VAL=""
 
 # is_private PATH TYPE BITS...: PATH is of find TYPE, the user's own, and has
@@ -60,19 +60,31 @@ is_private() {
   [ -n "$found" ]
 }
 
-# check_folder: sets CONF when the settings folder exists and is safe to read.
+# check_folder: enters the settings folder when it exists and is safe to read, and
+# sets CONF: its files are then read from the folder that was checked. A folder
+# that can't be looked up or read is an error, never "no settings".
 check_folder() {
   local base=${XDG_CONFIG_HOME:-}
   # A relative XDG_CONFIG_HOME is ignored, as its specification says: it would
   # name a folder in the workspace.
   case "$base" in /*) ;; *) base=${HOME:-}; case "$base" in /*) base=$base/.config ;; *) return 0 ;; esac ;; esac
-  local dir=$base/cg-notifier
-  [ -e "$dir" ] || [ -L "$dir" ] || return 0
-  if ! is_private "$dir" d g+w o+w; then
+  local dir=$base/cg-notifier up
+  up=$dir
+  while [ ! -e "$up" ] && [ ! -L "$up" ]; do up=${up%/*}; [ -n "$up" ] || up=/; done
+  if [ "$up" != "$dir" ]; then
+    if [ ! -d "$up" ] || [ -x "$up" ]; then return 0; fi
+    say "the settings folder cg-notifier is refused: a folder above it can't be searched"
+    return 1
+  fi
+  if is_private "$dir" d g+w o+w && ! { cd -P "$dir" 2>/dev/null && [ -r . ] && [ -x . ]; }; then
+    say "the settings folder cg-notifier is refused: it can't be read (chmod 700)"
+    return 1
+  fi
+  if ! is_private "$dir" d g+w o+w || ! is_private . d g+w o+w; then
     say "the settings folder cg-notifier is refused: it must be a real folder (no link), your own, and not writable by group or others (chmod 700)"
     return 1
   fi
-  CONF=$dir
+  CONF=.
 }
 
 # setting VARIABLE FILE: the value in VAL, from the variable when it is set (also
@@ -107,7 +119,7 @@ setting() {
 # load_settings: all six; fails when any is wrong, after reading them all, so a
 # run with one wrong setting can still report its failure.
 load_settings() {
-  local rc=0 folder_ok=1
+  local rc=0 folder_ok=1 back=$PWD
   check_folder || { rc=1; folder_ok=""; }
   setting CG_NOTIFIER_FAILURE_URL failure-url || rc=1; FAILURE_URL=$VAL
   setting CG_NOTIFIER_HEARTBEAT_URL heartbeat-url || rc=1; HEARTBEAT_URL=$VAL
@@ -130,6 +142,7 @@ load_settings() {
     URL=$VAL
     if [ -z "$URL" ]; then [ -z "$folder_ok" ] || say "setting url (CG_NOTIFIER_URL) is missing"; rc=1; fi
   else rc=1; fi
+  cd "$back" 2>/dev/null || cd /
   return "$rc"
 }
 
@@ -261,13 +274,19 @@ quiet_ssh() {
   git -C "$1" config core.sshCommand >/dev/null 2>&1 || export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
 }
 
-# config FILTER: one value of the checkout's .cg.json; fails unless a string or missing.
-config() { jq -r "$1"' // "" | if type == "string" then . else error("not a string") end' "$WS/.cg.json" 2>/dev/null; }
+# config FILTER [FILE]: one value of a .cg.json, FILE or stdin; fails unless a string or missing.
+config() {
+  local filter=$1; shift
+  jq -r "$filter"' // "" | if type == "string" then . else error("not a string") end' "$@" 2>/dev/null
+}
+
+# No step runs the user's or the system's git hooks.
+NO_HOOKS=core.hooksPath=/dev/null
 
 do_fetch() {
   quiet_ssh "$WS"
   # cleaning up belongs to this step: it must not go on in the background
-  git -c gc.autoDetach=false -c maintenance.autoDetach=false fetch --quiet --no-tags origin \
+  git -c "$NO_HOOKS" -c gc.autoDetach=false -c maintenance.autoDetach=false fetch --quiet --no-tags origin \
     "+refs/heads/$1:refs/remotes/origin/$1"
 }
 # do_restore COMMIT: cg init restores the extension versions COMMIT records
@@ -276,9 +295,11 @@ do_fetch() {
 # workspace tracks, which could lead those writes outside the clone.
 do_restore() {
   local entry
-  git clone --quiet --shared --no-checkout --template= --config core.symlinks=false -- "$WS" "$TMP/clone" &&
+  # the clone keeps both settings, for the git calls cg init makes in it
+  git -c "$NO_HOOKS" clone --quiet --shared --no-checkout --template= \
+    --config core.symlinks=false --config "$NO_HOOKS" -- "$WS" "$TMP/clone" &&
     cd "$TMP/clone" &&
-    GIT_LFS_SKIP_SMUDGE=1 git -c core.hooksPath=/dev/null checkout --quiet --detach "$1" &&
+    GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --detach "$1" &&
     git ls-files --stage -z | while IFS= read -r -d '' entry; do
       case "$entry" in "120000 "*) rm -f -- "./${entry#*$'\t'}" || exit 1 ;; esac
     done &&
@@ -288,25 +309,26 @@ do_restore() {
 }
 do_forward() {
   trap '' INT HUP TERM # git inherits this: a service manager signals every process
-  git -c core.hooksPath=/dev/null -c gc.auto=0 -c maintenance.auto=false merge --quiet --ff-only "$1" >/dev/null
+  git -c "$NO_HOOKS" -c gc.auto=0 -c maintenance.auto=false merge --quiet --ff-only "$1" >/dev/null
 }
 
 # The names of the extension entries without a full recorded commit. cg reads keys in
 # any letter case (with U+017F as an s), so a key only cg would take is named too; and
-# cg init then gets the JSON as parsed here, so both read the same.
+# cg init then gets the JSON as parsed here, so both read the same. A name goes into
+# a command the user is told to run, so one cg wouldn't accept is only a "?".
 # shellcheck disable=SC2016
 UNPINNED_PROG='
 (keys[] | select(. != "extensions" and (gsub("\u017f"; "s") | ascii_downcase) == "extensions") | "key \(.)"),
 (.extensions // [] | .[]
   | select(any(keys[]; . != "commit" and ascii_downcase == "commit")
       or (.commit | type != "string" or (test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z") | not)))
-  | .name | if type == "string" and . != "" then . else "(without a name)" end)'
+  | .name | if type == "string" and test("\\A[a-z0-9][a-z0-9-]*\\z") then . else "?" end)'
 
 # pull: brings the checkout up to date. 0: done; 1: refused, or the fetch failed;
 # 2: failed after the fetch, so origin's branch is current but the checkout isn't.
 pull() {
   local branch out old new unpinned
-  branch=$(config .worktree.landingBranch) || { say "--pull refused: can't read worktree.landingBranch in .cg.json"; return 1; }
+  branch=$(config .worktree.landingBranch "$WS/.cg.json") || { say "--pull refused: can't read worktree.landingBranch in .cg.json"; return 1; }
   [ -n "$branch" ] || branch=main
   case "$branch" in -* | *[!A-Za-z0-9._/-]*) branch="" ;; esac
   if [ -z "$branch" ] || ! git check-ref-format "refs/heads/$branch"; then
@@ -331,12 +353,18 @@ pull() {
   git merge-base --is-ancestor "$old" "$new" || { say "--pull refused: the checkout has commits that origin/$branch doesn't"; return 1; }
 
   if [ "$(git rev-parse -q --verify "$old:.cg.json")" != "$(git rev-parse -q --verify "$new:.cg.json")" ]; then
+    out=$(git show "$new:.cg.json" | config .worktree.landingBranch) ||
+      { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
+    if [ "${out:-main}" != "$branch" ]; then
+      say "--pull refused: the fetched commit names another landing branch in .cg.json; switch this checkout to that branch"; return 1
+    fi
     unpinned=$(git show "$new:.cg.json" | jq -r "$UNPINNED_PROG" 2>/dev/null) ||
       { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
     if [ -n "$unpinned" ]; then
       printf '%s\n' "$unpinned" | while IFS= read -r out; do
         case "$out" in
           "key "*) say "extensions without a recorded commit may be under the $out of .cg.json: rename it to extensions" ;;
+          "?") say "an extension without a valid name in .cg.json has no recorded commit, so its version can't be restored: correct its entry and land it" ;;
           *) say "extension $out has no recorded commit, so its version can't be restored: run cg extension update $out in a normal session and land it" ;;
         esac
       done
@@ -378,7 +406,7 @@ run_day() {
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/cg-notify.XXXXXX") || { say "can't create a temp folder"; return 1; }
 
   if [ -n "$1" ]; then
-    strategy=$(config .worktree.landingStrategy) || { say "--pull refused: can't read worktree.landingStrategy in .cg.json"; return 1; }
+    strategy=$(config .worktree.landingStrategy "$WS/.cg.json") || { say "--pull refused: can't read worktree.landingStrategy in .cg.json"; return 1; }
     pull || rc=$?
     [ "$rc" -ne 1 ] || return 1
     if [ "$rc" -eq 2 ] && [ "$strategy" = local ]; then

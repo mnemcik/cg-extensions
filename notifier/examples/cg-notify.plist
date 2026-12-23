@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Sends the day's due reminders from a Mac, every hour from 07:00 to 21:00.
      Save it as ~/Library/LaunchAgents/cg-notify.plist and replace "you" and the
-     workspace's path (absolute: ~ isn't expanded here). Without the pull option,
+     workspace's path (absolute: ~ isn't expanded here), and cg's path with what
+     "command -v cg" prints; its folder also goes into PATH. Without the pull option,
      because the workspace is worked on here. -->
 <plist version="1.0">
 <dict>
