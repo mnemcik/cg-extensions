@@ -60,6 +60,8 @@ is_private() {
   [ -n "$found" ]
 }
 
+refuse_folder() { say "the settings folder cg-notifier is refused: it must be a real folder (no link), your own, and not writable by group or others (chmod 700)"; }
+
 # check_folder: enters the settings folder when it exists and is safe to read, and
 # sets CONF: its files are then read from the folder that was checked. A folder
 # that can't be looked up or read is an error, never "no settings".
@@ -72,18 +74,20 @@ check_folder() {
   up=$dir
   while [ ! -e "$up" ] && [ ! -L "$up" ]; do up=${up%/*}; [ -n "$up" ] || up=/; done
   if [ "$up" != "$dir" ]; then
-    if [ ! -d "$up" ] || [ -x "$up" ]; then return 0; fi
-    say "the settings folder cg-notifier is refused: a folder above it can't be searched"
+    # Not there, unless what is above it hides it: a folder that can't be
+    # searched, or a link that leads nowhere this user can see.
+    if [ -L "$up" ] && [ ! -e "$up" ]; then :
+    elif [ -d "$up" ] && [ ! -x "$up" ]; then :
+    else return 0; fi
+    say "the settings folder cg-notifier is refused: a folder above it can't be searched, or is a broken link"
     return 1
   fi
-  if is_private "$dir" d g+w o+w && ! { cd -P "$dir" 2>/dev/null && [ -r . ] && [ -x . ]; }; then
+  is_private "$dir" d g+w o+w || { refuse_folder; return 1; }
+  if ! cd -P "$dir" 2>/dev/null || [ ! -r . ] || [ ! -x . ]; then
     say "the settings folder cg-notifier is refused: it can't be read (chmod 700)"
     return 1
   fi
-  if ! is_private "$dir" d g+w o+w || ! is_private . d g+w o+w; then
-    say "the settings folder cg-notifier is refused: it must be a real folder (no link), your own, and not writable by group or others (chmod 700)"
-    return 1
-  fi
+  is_private . d g+w o+w || { refuse_folder; return 1; }
   CONF=.
 }
 
@@ -280,8 +284,21 @@ config() {
   jq -r "$filter"' // "" | if type == "string" then . else error("not a string") end' "$@" 2>/dev/null
 }
 
-# No step runs the user's or the system's git hooks.
+# An update runs none of the user's or the system's git hooks: not those of a
+# hooks folder, and not those defined in the git config itself (git 2.54), which
+# core.hooksPath doesn't stop and which can only be turned off one by one.
+# no_hooks sets both for every git the run starts, cg init's too; git before 2.31
+# doesn't read these variables, so the calls below also name NO_HOOKS.
 NO_HOOKS=core.hooksPath=/dev/null
+no_hooks() {
+  local key n=${GIT_CONFIG_COUNT:-0}
+  case "$n" in *[!0-9]*) return 0 ;; esac # git refuses it anyway
+  while IFS= read -r -d '' key; do
+    export "GIT_CONFIG_KEY_$n=${key%.*}.enabled" "GIT_CONFIG_VALUE_$n=false"
+    n=$((n + 1))
+  done < <(git config -z --name-only --get-regexp '^hook\..*\.' 2>/dev/null)
+  export "GIT_CONFIG_KEY_$n=${NO_HOOKS%%=*}" "GIT_CONFIG_VALUE_$n=${NO_HOOKS#*=}" GIT_CONFIG_COUNT=$((n + 1))
+}
 
 do_fetch() {
   quiet_ssh "$WS"
@@ -299,7 +316,7 @@ do_restore() {
   git -c "$NO_HOOKS" clone --quiet --shared --no-checkout --template= \
     --config core.symlinks=false --config "$NO_HOOKS" -- "$WS" "$TMP/clone" &&
     cd "$TMP/clone" &&
-    GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --detach "$1" &&
+    GIT_LFS_SKIP_SMUDGE=1 git -c "$NO_HOOKS" checkout --quiet --detach "$1" &&
     git ls-files --stage -z | while IFS= read -r -d '' entry; do
       case "$entry" in "120000 "*) rm -f -- "./${entry#*$'\t'}" || exit 1 ;; esac
     done &&
@@ -356,7 +373,7 @@ pull() {
     out=$(git show "$new:.cg.json" | config .worktree.landingBranch) ||
       { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
     if [ "${out:-main}" != "$branch" ]; then
-      say "--pull refused: the fetched commit names another landing branch in .cg.json; switch this checkout to that branch"; return 1
+      say "--pull refused: the fetched commit names another landing branch in .cg.json; switch this checkout to that branch, then restore the extensions (README, step 3 of the server set-up)"; return 1
     fi
     unpinned=$(git show "$new:.cg.json" | jq -r "$UNPINNED_PROG" 2>/dev/null) ||
       { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
@@ -406,6 +423,7 @@ run_day() {
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/cg-notify.XXXXXX") || { say "can't create a temp folder"; return 1; }
 
   if [ -n "$1" ]; then
+    no_hooks
     strategy=$(config .worktree.landingStrategy "$WS/.cg.json") || { say "--pull refused: can't read worktree.landingStrategy in .cg.json"; return 1; }
     pull || rc=$?
     [ "$rc" -ne 1 ] || return 1
@@ -438,7 +456,7 @@ cmd_run() {
   # in a run waits for input.
   unset CG_WORKSPACE CG_SESSION_WORKTREE CG_SESSION_ID CLAUDE_CODE_SESSION_ID SSH_ASKPASS \
     GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
-    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX GIT_CONFIG_PARAMETERS
   export CONSIGLIERE_AUTO_UPDATE=0 GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
   # No askpass program, whichever way one is set: empty stops git's, and "never"
   # ssh's, which has a built-in one when SSH_ASKPASS is unset.

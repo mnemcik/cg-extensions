@@ -14,7 +14,8 @@
 # proves nothing. "Due, but nothing pushed" below is the check that does.
 #
 # local_only: true takes requests from the local network only. One from elsewhere
-# gets a 200 too, and nothing happens: for a server outside, set it to false.
+# gets a 200 too, and nothing happens: for a server outside, set it to false
+# and use https:// in the URLs, since the webhook ID is then the only protection.
 
 input_text:
   cg_notifier_pushed: # the last day a notice was pushed

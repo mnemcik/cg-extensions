@@ -346,6 +346,9 @@ if [ "$(id -u)" != 0 ]; then
     use_webhook; set_file detail counts; chmod "$m" "$CONFD"; refused "folder mode $m" "the settings folder cg-notifier is refused"; chmod 700 "$CONFD"
   done
   use_webhook; set_file detail counts; chmod 600 "$XDG_CONFIG_HOME"; refused "a folder above it" "a folder above it can't be searched"; chmod 700 "$XDG_CONFIG_HOME"
+  mkdir "$T/shut"; mv "$XDG_CONFIG_HOME" "$T/shut/conf"; ln -s "$T/shut/conf" "$XDG_CONFIG_HOME"; chmod 600 "$T/shut"
+  refused "a link above it into a closed folder" "a folder above it can't be searched"
+  chmod 700 "$T/shut"; rm "$XDG_CONFIG_HOME"; mv "$T/shut/conf" "$XDG_CONFIG_HOME"
   unset CG_NOTIFIER_DESTINATION CG_NOTIFIER_URL; RUN=(cg notify run)
 fi
 # without the folder the variables are enough, and with a file of CRLF one line
@@ -493,8 +496,16 @@ printf '[core]\n\thooksPath = %s\n' "$T/hooks" >"$T/hooks.conf"
 GIT_CONFIG_GLOBAL="$T/hooks.conf" git clone -q "$ORIGIN" "$T/hooked"; yes "A13 hooks: they work" [ -s "$T/hooks-ran" ]; rm -rf "$T/hooked" "$T/hooks-ran"
 probe_version 0.0.201
 on_dev; cg extension update probe </dev/null >/dev/null 2>&1 || bad "setup: update probe"; land
-on_trig; expect "A13 hooks" 0 env GIT_CONFIG_GLOBAL="$T/hooks.conf" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; yes "A13 hooks: at the commit" at_origin
-no "A13 hooks: none in the checkout or the clone" grep 'trig/ws\|cg-notify\.' "$T/hooks-ran"
+on_trig; expect "A13 hooks" 0 env GIT_CONFIG_GLOBAL="$T/hooks.conf" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$T/hooks" CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; yes "A13 hooks: at the commit" at_origin
+no "A13 hooks: none ran" [ -e "$T/hooks-ran" ]
+# the same for hooks defined in the config itself, which git knows since 2.54
+rm -f "$T/hooks-ran"; { printf '[hook "my.own"]\n\tcommand = %s\n' "$T/hooks/post-checkout"; printf '\tevent = %s\n' post-checkout reference-transaction post-merge post-index-change; } >"$T/hooks.conf"
+GIT_CONFIG_GLOBAL="$T/hooks.conf" git clone -q "$ORIGIN" "$T/hooked"; rm -rf "$T/hooked"
+[ -s "$T/hooks-ran" ] || echo "note: this git has no hooks in its config" >&2
+rm -f "$T/hooks-ran"; probe_version 0.0.202
+on_dev; cg extension update probe </dev/null >/dev/null 2>&1 || bad "setup: update probe"; land
+on_trig; expect "A13 config hooks" 0 env GIT_CONFIG_GLOBAL="$T/hooks.conf" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; yes "A13 config hooks: at the commit" at_origin
+no "A13 config hooks: none ran" [ -e "$T/hooks-ran" ]
 
 # a linked folder: the restore doesn't write through it
 mkdir "$T/outside"
