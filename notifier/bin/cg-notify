@@ -288,11 +288,12 @@ config() {
 # hooks folder, and not those defined in the git config itself (git 2.54), which
 # core.hooksPath doesn't stop and which can only be turned off one by one.
 # no_hooks sets both for every git the run starts, cg init's too; git before 2.31
-# doesn't read these variables, so the calls below also name NO_HOOKS.
+# doesn't read these variables, so the calls below also name NO_HOOKS. A hook the
+# config includes only for cg's own folders (includeIf) isn't seen from here.
 NO_HOOKS=core.hooksPath=/dev/null
 no_hooks() {
   local key n=${GIT_CONFIG_COUNT:-0}
-  case "$n" in *[!0-9]*) return 0 ;; esac # git refuses it anyway
+  case "$n" in *[!0-9]*) return 0 ;; esac # not a plain number: left to git
   while IFS= read -r -d '' key; do
     export "GIT_CONFIG_KEY_$n=${key%.*}.enabled" "GIT_CONFIG_VALUE_$n=false"
     n=$((n + 1))
