@@ -117,7 +117,7 @@ Extensions run on users' machines, so every PR gets an **impact review** by the 
   - **Code**, an extension's `bin/` code above all, all `*.sh`, `*.py`, `*.js` and `*.go`, and any file an extension's code loads or runs as configuration (such as `tmux.conf`): file and directory creation modes; links and special files at the paths it checks, creates or writes; check-then-use races; paths taken from configuration, manifests or archives that can leave the intended directory; commands built from untrusted strings; trust in files a cloned repository can plant; secrets and transcripts on disk; untrusted content handed to an agent without a data notice.
   - **Hooks and git hooks** (`*/hooks/`, `*/git-hooks/`): when they run and on what input; tool-call input treated as data (no `eval`, quoted expansions); failing open or closed as the hook's purpose needs; no widened permissions (allow rules included); no network access or writes outside the workspace without saying so.
   - **Manifests** (`cg-extension.json`): contribution points that run without the user typing a command; changes that loosen what installs; any ref a manifest names (none today) pinned to a tag or commit.
-  - **Workflows** (`.github/workflows/`, `.github/actions/`): which triggers run with secrets or a write token, and on whose refs; no checkout of a PR's head under them; explicit, minimal `permissions:`; untrusted event fields never interpolated into `run:`; secrets kept out of logs, artifacts and shared caches. A workflow job named like a required check (`impact-review` above all) is rejected, since its result would satisfy that check without a review.
+  - **Workflows** (`.github/workflows/`, `.github/actions/`): which triggers run with secrets or a write token, and on whose refs; no checkout of a PR's head under them; explicit, minimal `permissions:`; untrusted event fields never interpolated into `run:`; secrets kept out of logs, artifacts and shared caches. A workflow job named like a required check (`impact-review` above all) is rejected: for a check pinned to GitHub Actions its result would satisfy the check, and for `impact-review`, which only the maintainer's App can set, it would mislead.
   - **Dependencies** (action pins today; any manifest or lockfile an extension adds): a new version comes from the same upstream owner; no new install-time or build-time scripts; a new dependency is named and justified. For actions, here and in workflows, a major-version tag is acceptable; a new third-party action, or a change of an action's owner, gets the closest look.
   - **Release config:** none today. Release config, when added, gets the release-config checks: what is published and signed; token and app scopes; who can trigger a release; install-time actions in anything it publishes (a cask, a package's install scripts).
 
@@ -125,12 +125,7 @@ The flow:
 
 1. **The outcome comes as a PR comment:** agreed, or changes requested. A plain agree on the maintainer's own PR may come without a comment.
 2. **The author carries it from there** (see [Author](#author)).
-3. **The `impact-review` check** (required) is a commit status on the PR's head commit. Until it is `success`, the PR can't merge. After the review (on a bot PR, after the bot-PR check and, where it applies, the security check described above), the maintainer sets it on that commit:
-
-   ```bash
-   gh api -X POST repos/mnemcik/cg-extensions/statuses/<head-sha> \
-     -f state=success -f context=impact-review -f description="Impact reviewed"
-   ```
+3. **The `impact-review` check** (required) is a commit status on the PR's head commit. Until it is `success`, the PR can't merge. After the review (on a bot PR, after the bot-PR check and, where it applies, the security check described above), the maintainer sets it on that commit, through a GitHub App of their own that does nothing else. Only the App's status counts: branch protection accepts `impact-review` from no other source.
 
    A status belongs to one commit, so **a push needs a new review** at the new head, including an update from `main`. Don't push changes to a bot's branch: a person's commit there fails the bot-PR check; open a separate PR.
 4. **One approving review** is required by branch protection. The approval is the maintainer's: the maintainer approves, or obtains an automated reviewer's approval.
