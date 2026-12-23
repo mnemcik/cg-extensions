@@ -506,6 +506,14 @@ rm -f "$T/hooks-ran"; probe_version 0.0.202
 on_dev; cg extension update probe </dev/null >/dev/null 2>&1 || bad "setup: update probe"; land
 on_trig; expect "A13 config hooks" 0 env GIT_CONFIG_GLOBAL="$T/hooks.conf" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull; yes "A13 config hooks: at the commit" at_origin
 no "A13 config hooks: none ran" [ -e "$T/hooks-ran" ]
+# a file system monitor doesn't run either; and a count written as git accepts it
+printf '#!/bin/sh\n: >"%s"\n' "$T/monitor-ran" >"$T/monitor"; chmod +x "$T/monitor"; printf '[core]\n\tfsmonitor = %s\n' "$T/monitor" >"$T/hooks.conf"
+GIT_CONFIG_GLOBAL="$T/hooks.conf" git status >/dev/null 2>&1; yes "A13 monitor: it works" [ -e "$T/monitor-ran" ]
+for n in 01 " 1" +1 008; do
+  rm -f "$T/monitor-ran" "$T/hooks-ran"
+  expect "A13 count '$n'" 0 env GIT_CONFIG_GLOBAL="$T/hooks.conf" GIT_CONFIG_COUNT="$n" $(for i in 0 1 2 3 4 5 6 7; do echo "GIT_CONFIG_KEY_$i=core.hooksPath GIT_CONFIG_VALUE_$i=$T/hooks"; done) CG_EXTENSION_WORKSPACE="$TRIG" "$NOTIFY" run --pull
+  no "A13 count '$n': no monitor" [ -e "$T/monitor-ran" ]; no "A13 count '$n': no hook" [ -e "$T/hooks-ran" ]
+done
 
 # a linked folder: the restore doesn't write through it
 mkdir "$T/outside"
@@ -571,6 +579,11 @@ no "A14 no commit: cg init didn't run" [ -e "$T/init-ran" ]
 on_dev; set_commit "(.commit = \"$good\" | .version = \"0.0.3\")"; cp .cg.json "$T/good.json"; jq '.worktree.landingBranch = "other"' "$T/good.json" >.cg.json; land
 on_trig; fresh_day; OLD=$(git rev-parse HEAD); expect "A12 another landing branch" 1 cg notify run --pull; failed "another landing branch" 0
 contains "A12 another landing branch: says so" "names another landing branch"; same "A12 another landing branch: the checkout stays" "$(git rev-parse HEAD)" "$OLD"
+# the README's way back, for a branch made after the clone; then back to main
+git -C "$ORIGIN" branch other main
+expect "A12 the way to the new branch" 0 sh -c 'git fetch -q origin && git switch -q other && git merge -q --ff-only origin/other'
+clear_log; expect "A12 on the new branch" 0 cg notify run --pull; same "A12 on the new branch: sent" "$(reqs /push) $(reqs /alive)" "1 1"
+git switch -q main; git branch -q -D other; git -C "$ORIGIN" branch -q -D other; git fetch -q --prune origin
 on_dev; cp "$T/good.json" .cg.json; land
 on_trig; clear_log; expect "A14 back to good" 0 cg notify run --pull; yes "A14 back to good: at the commit" at_origin
 # a workspace that lands locally: its list is the checkout's, so nothing is sent

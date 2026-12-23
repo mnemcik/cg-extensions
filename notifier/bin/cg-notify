@@ -289,15 +289,21 @@ config() {
 # core.hooksPath doesn't stop and which can only be turned off one by one.
 # no_hooks sets both for every git the run starts, cg init's too; git before 2.31
 # doesn't read these variables, so the calls below also name NO_HOOKS. A hook the
-# config includes only for cg's own folders (includeIf) isn't seen from here.
+# config includes only for cg's store or the temp folder (includeIf) isn't seen
+# from here. A file system monitor is a program of the user's too: also off.
 NO_HOOKS=core.hooksPath=/dev/null
 no_hooks() {
   local key n=${GIT_CONFIG_COUNT:-0}
-  case "$n" in *[!0-9]*) return 0 ;; esac # not a plain number: left to git
+  # read as git reads it: blanks and a plus sign before it, zeros as decimal
+  n=${n#"${n%%[![:space:]]*}"}; n=${n#+}
+  case "$n" in '' | *[!0-9]*) return 0 ;; esac # not a number: git refuses it
+  n=$((10#$n))
   while IFS= read -r -d '' key; do
     export "GIT_CONFIG_KEY_$n=${key%.*}.enabled" "GIT_CONFIG_VALUE_$n=false"
     n=$((n + 1))
   done < <(git config -z --name-only --get-regexp '^hook\..*\.' 2>/dev/null)
+  export "GIT_CONFIG_KEY_$n=core.fsmonitor" "GIT_CONFIG_VALUE_$n=false"
+  n=$((n + 1))
   export "GIT_CONFIG_KEY_$n=${NO_HOOKS%%=*}" "GIT_CONFIG_VALUE_$n=${NO_HOOKS#*=}" GIT_CONFIG_COUNT=$((n + 1))
 }
 
@@ -374,7 +380,7 @@ pull() {
     out=$(git show "$new:.cg.json" | config .worktree.landingBranch) ||
       { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
     if [ "${out:-main}" != "$branch" ]; then
-      say "--pull refused: the fetched commit names another landing branch in .cg.json; switch this checkout to that branch, then restore the extensions (README, step 3 of the server set-up)"; return 1
+      say "--pull refused: the fetched commit names another landing branch in .cg.json; switch this checkout to that branch (README, When something is wrong)"; return 1
     fi
     unpinned=$(git show "$new:.cg.json" | jq -r "$UNPINNED_PROG" 2>/dev/null) ||
       { say "can't read .cg.json in the fetched commit; the checkout stays where it is"; return 2; }
