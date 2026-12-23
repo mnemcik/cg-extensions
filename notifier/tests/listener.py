@@ -8,6 +8,7 @@ A GET is answered 401, as a git remote that wants a password.
 import json
 import os
 import re
+import socketserver
 import sys
 import threading
 import time
@@ -50,7 +51,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class Server(ThreadingHTTPServer):
+    def server_bind(self):  # HTTPServer's own looks up its host name, which can hang on macOS
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+server = Server(("127.0.0.1", 0), Handler)
 server.daemon_threads = True
 server.handle_error = lambda *a: None
 with open(port_file + ".tmp", "w") as f:

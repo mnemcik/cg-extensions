@@ -53,7 +53,7 @@ no()       { local name=$1; shift; if "$@"; then bad "$name"; else ok; fi; }
 # ---------------------------------------------------------------- the listener
 LOG=$T/requests; mkdir "$LOG"
 python3 "$here/listener.py" "$LOG" "$T/port" & LISTENER=$!
-for _ in $(seq 100); do [ -s "$T/port" ] && break; sleep 0.1; done
+for _ in $(seq 600); do [ -s "$T/port" ] || ! kill -0 "$LISTENER" 2>/dev/null && break; sleep 0.1; done
 [ -s "$T/port" ] || { echo "the listener didn't start" >&2; exit 1; }
 HOST=127.0.0.1:$(cat "$T/port")
 # s3cr3t and t0k3n must never show in an argument or in any output (A8)
