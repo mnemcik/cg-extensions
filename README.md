@@ -88,7 +88,7 @@ Every change starts as an issue, and the same rules apply to everyone, outside c
 - **Keeps the item's folder** `specs/<tracker>-<id>-<slug>/` (for an issue in this repository, `specs/gh-<number>-<slug>/`), one per item, with `analysis.md`, `spec.md` (acceptance criteria), and `plan.md` and `tasks.md` depending on the size. It is committed with the change and kept as history.
 - **Implements only after the agreement:** one comment on the issue naming the folder, the commit of the spec and the content hashes of `spec.md` and `plan.md` ("plan: none" for an S item); a later change to either needs a new agreement. The maintainer posts it, or it is posted on the maintainer's behalf and says so.
 - **Opens the PR when the work is done:** implemented and tested, never as a draft. The description follows the PR template.
-- **Carries the PR until it is ready to merge:** answers every review comment with a fix or a reply and updates the branch from `main` when it falls behind, until CI is green and every comment is answered.
+- **Carries the PR until it is ready to merge:** answers every review comment with a fix or a reply and updates the branch from `main` when it falls behind, until CI is green and every comment is answered. On a PR from a fork, CI can wait until the maintainer starts it, on opening and after each push. A waiting CI isn't a stalled PR, and the author doesn't have to do anything about it.
 
 ### Maintainer
 
