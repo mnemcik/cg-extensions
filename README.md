@@ -123,7 +123,7 @@ Extensions run on users' machines, so every PR gets an **impact review** by the 
 
 The flow:
 
-1. **The outcome comes as a PR comment:** agreed, or changes requested. A plain agree on the maintainer's own PR may come without a comment.
+1. **The outcome comes as a PR comment:** agreed, or changes requested. A plain agree on a PR opened under the maintainer's account may come without a comment.
 2. **The author carries it from there** (see [Author](#author)).
 3. **The `impact-review` check** (required) is a commit status on the PR's head commit. Until it is `success`, the PR can't merge. After the review (on a bot PR, after the bot-PR check and, where it applies, the security check described above), the maintainer sets it on that commit, through a GitHub App of their own that does nothing else. Only the App's status counts: branch protection accepts `impact-review` from no other source.
 
