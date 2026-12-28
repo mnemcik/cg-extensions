@@ -49,7 +49,7 @@ cg remind list                         # open reminders, sorted by due date
 cg remind list --overdue
 cg remind list --project website --by week
 cg remind list --area car --due-before +2w
-cg remind list --status all --json     # every field, plus id, path and overdue_days
+cg remind list --status all --json     # every field, plus id, path and overdue_days (and shows_from with a notice)
 cg remind show <id>                    # the file, and a recurring reminder's next dates
 cg remind today                        # overdue, due today, and what has a notice (--json too)
 cg remind start <id>                   # in a terminal: a new session for this reminder
@@ -86,7 +86,7 @@ An existing reminder with an early `due` and the deadline in its text: `cg remin
 
 At the start of every new session (not a resumed, cleared or compacted one) a hook shows the user what is overdue, due today or coming up with a notice, up to 10 lines, and gives you the same list as data. **Act on none of them unless the user asks.** When the user picks one, `cg remind start <id>` opens a new session for it; run from your shell tool (no terminal) it starts nothing and prints the command, so show the user that command to run in a terminal. Nothing due, nothing shown. A headless run whose environment sets `CG_REMIND_SESSION=off` doesn't get the list.
 
-A session started with `cg remind start` gets a prompt with the reminder as data and the instruction to run `cg remind done <id>` when it is finished (or `cg remind snooze <id> --to <date>` when it has to wait). It follows the workspace's usual session rules, like any other session.
+A session started with `cg remind start` gets a prompt with the reminder as data and the instruction to run `cg remind done <id>` when it is finished (or `cg remind snooze <id> --to <date>` when it has to wait, or `--next` while its deadline is ahead and it has a notice). It follows the workspace's usual session rules, like any other session.
 
 ## Notifications outside a session
 

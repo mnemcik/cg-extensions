@@ -1395,13 +1395,16 @@ fi
 newrepo
 at_day() { local d=$1; shift; env CG_REMIND_TODAY="$d" "$REMIND" "$@"; }
 # shows NAME DAY ID WANT: the state column of ID in today on DAY, or "-" when it isn't there; the
-# same reminders are in today --json.
+# same reminders are in today --json and in the agenda.
 shows() {
-  local text json
+  local text json agenda
   text=$(at_day "$2" today 2>&1 | grep -F -- "$3") || text=""
   json=$(at_day "$2" today --json 2>&1 | grep -c -F -- "\"id\":\"$3\"")
   same "$1 on $2" "$(printf '%s' "$text" | cut -c15- | sed 's/   *.*//')" "${4#-}"
   same "$1 on $2: --json" "$json" "$([ "$4" = - ] && echo 0 || echo 1)"
+  agenda=$(at_day "$2" session-start 2>&1 | sed 's/","hookSpecificOutput.*//; s/\\n/\
+/g' | grep -F -- "$3") || agenda=""
+  same "$1 on $2: agenda" "$agenda" "$text"
 }
 n=0
 for v in '' 7 m 0m 7M 1000d 7m, ,7m '7m, 1m' 7h -7m; do
@@ -1420,6 +1423,7 @@ expect "N15 list while it shows" 0 at_day 2031-05-01 list; contains "N15 state" 
 expect "N15 filters use the deadline" 0 at_day 2031-05-01 list --due-before 2031-11-30; same "N15 filters" "$out" "No reminders."
 expect "N7 not showing yet" 1 at_day 2031-04-01 snooze "$P" --next; contains "N7 not yet: from when" "doesn't show before 2031-04-30"
 expect "N8 before the first notice" 1 at_day 2031-04-01 snooze "$P" --to 2031-04-30; contains "N8 says so" "doesn't show before its first notice on 2031-04-30"
+for a in --to --days; do expect "N7 --next with an empty $a" 2 at_day 2031-05-01 snooze "$P" --next "$a" ""; done
 for a in '--next --days 1' '--next --to 2031-06-01' '--days 1 --to 2031-06-01' ''; do expect "N7 snooze $a" 2 at_day 2031-05-01 snooze "$P" $a; done
 [ -z "$(field "$P" snoozed-until)" ] && ok || bad "N7, N8: a refused snooze wrote the file"
 expect "N7 to the next notice" 0 at_day 2031-04-30 snooze "$P" --next; same "N6 output" "$out" "snoozed $P until 2031-10-30; due 2031-11-30"
@@ -1438,6 +1442,8 @@ shows "N12 back with the real count" 2031-12-06 "$P" "overdue 6d"
 expect "N15 list has it meanwhile" 0 at_day 2031-12-03 list --overdue; contains "N15 overdue and hidden" "overdue 3d   Passport  (docs)  [shows from 2031-12-06]"
 expect "N5 a new deadline" 0 at_day 2031-12-03 edit "$P" --due 2041-11-30; same "N5 the old snooze is gone" "$(field "$P" snoozed-until)" ""
 expect "N9 done early" 0 at_day 2041-05-02 done "$P"; same "N9 one-off" "$(field "$P" status) $(due_of "$P")" "completed 2041-11-30"
+add_r "Snoozed, then done" --due 2026-12-20 --project p --notice 1m; "$REMIND" snooze "$ID" --days 3 >/dev/null; "$REMIND" done "$ID" >/dev/null || bad "N9 done"
+same "N9 done drops the snooze" "$(field "$ID" status)$(field "$ID" snoozed-until)" "completed"
 add_r "Cancelled" --due 2026-12-20 --project p --notice 1m; "$REMIND" snooze "$ID" --days 3 >/dev/null; "$REMIND" cancel "$ID" >/dev/null || bad "N9 cancel"
 same "N9 cancel drops the snooze" "$(field "$ID" snoozed-until)" ""
 add_r "No notice" --due 2026-12-20 --project p; Q=$ID
@@ -1500,6 +1506,10 @@ expect "N5 done" 0 at_day 2026-12-10 done "$ID"; same "N5 the one after it" "$(d
 snoozed_series; expect "N5 with --due" 0 "$REMIND" edit "$ID" --notice 1w --due 2026-12-05
 same "N5 that date counts" "$(due_of "$ID") $(field "$ID" snoozed-until)$(field "$ID" recurrence-id)" "2026-12-05 "
 snoozed_series; expect "N5 when the snooze is over" 0 at_day 2026-12-11 edit "$ID" --notice 1w; same "N5 no old snooze" "$(due_of "$ID") $(field "$ID" snoozed-until)" "2026-12-01 "
+add_r "Snoozed to before its date" --due 2027-03-10 --project s --every month; "$REMIND" snooze "$ID" --to 2027-02-01 >/dev/null || bad "N5 snooze to before"
+expect "N5 snoozed to before its date" 0 at_day 2027-01-05 edit "$ID" --notice 1w; same "N5 only its own date counts" "$(due_of "$ID") $(field "$ID" snoozed-until)$(field "$ID" recurrence-id)" "2027-03-10 "
+snoozed_series; "$REMIND" cancel "$ID" >/dev/null || bad "N5 cancel"
+expect "N5 a cancelled series" 0 "$REMIND" edit "$ID" --notice 1w; same "N5 cancelled: no snooze" "$(field "$ID" status) $(due_of "$ID") $(field "$ID" snoozed-until)$(field "$ID" recurrence-id)" "cancelled 2026-12-01 "
 
 # N12-N16: the agenda, --json, start
 newrepo
@@ -1923,6 +1933,16 @@ PY
     case "$(cat "$NLOG/payload")" in *'"overdue_days":1,"project"'*) ok ;; *) bad "#117 no due_in_days on an overdue one: $(cat "$NLOG/payload")" ;; esac
     expect "#117 counts" 0 "$REMIND" notify --force --counts
     case "$(cat "$NLOG/payload")" in *'"text":"1 due, 1 overdue, 2 coming up","detail"'*) ok ;; *) bad "#117 counts: $(cat "$NLOG/payload")" ;; esac
+    # the payload has the reminders of today --json, day by day
+    add_r "Deadline" --due 2031-11-30 --project d --notice 7m,1m; D=$ID; landed
+    for d in 2031-04-29 2031-04-30 snooze 2031-10-29 2031-10-30 2031-11-30 2031-12-01; do
+      [ "$d" = snooze ] && { env CG_REMIND_TODAY=2031-04-30 "$REMIND" snooze "$D" --next >/dev/null || bad "#117 snooze --next"; landed; continue; }
+      rm -f "$NLOG/payload"; expect "#117 notify $d" 0 env CG_REMIND_TODAY="$d" "$REMIND" notify
+      same "#117 notify $d: the same as today" "$(grep -o '"id":"[^"]*"' "$NLOG/payload")" "$(env CG_REMIND_TODAY="$d" "$REMIND" today --json | grep -o '"id":"[^"]*"')"
+      case "$d" in *-29) lacks_d=1 ;; *) lacks_d="" ;; esac
+      if grep -qF "\"$D\"" "$NLOG/payload"; then [ -z "$lacks_d" ] && ok || bad "#117 notify $d: too early"; else [ -n "$lacks_d" ] && ok || bad "#117 notify $d: missing"; fi
+    done
+    "$REMIND" cancel "$D" >/dev/null; landed
     # prompts: on the deadline, and on the day a snooze past it ends
     day_at() { env CG_REMIND_TODAY="$1" CG_REMIND_NOW="$2" "$REMIND" notify; }
     expect "#117 the deadline" 0 day_at 2027-06-30 08:00; expect "#117 its prompt" 0 day_at 2027-06-30 09:00; contains "#117 its prompt: sent" "sent a prompt for 2027-06-30 to phone (1 reminder at 09:00)"

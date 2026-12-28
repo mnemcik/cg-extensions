@@ -70,7 +70,7 @@ cg remind snooze <id> --days 5     # or for some days; the due date stays 2031-1
 cg remind done <id>                # finished, whenever that is; no later notice comes
 ```
 
-`cg remind list` shows every open reminder at its deadline, with `[shows from <date>]` while it is quiet. `cg remind edit <id> --notice <periods>` sets or changes the notice, and `--notice ""` removes it; a new notice or due date ends a snooze. A notice longer than the time between two occurrences of a series means that the next one can show as soon as this one is done.
+`cg remind list` shows every open reminder at its deadline, with `[shows from <date>]` while it is quiet; `--json` gives that day as `shows_from`. `cg remind edit <id> --notice <periods>` sets or changes the notice, and `--notice ""` removes it; a new notice or due date ends a snooze. A notice longer than the time between two occurrences of a series means that the next one can show as soon as this one is done.
 
 **A reminder whose `due` was set early by hand** gets its real deadline back with one command: `cg remind edit <id> --due <deadline> --notice 7m`. For a recurring one, cancel it and add it again with the deadline and the notice, because its rule, its start and its end all hold the early dates.
 

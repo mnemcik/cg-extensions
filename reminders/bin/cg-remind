@@ -1173,18 +1173,18 @@ cmd_done() {
 }
 
 cmd_snooze() {
-  local want="" to="" days="" next=""
+  local want="" to="" days="" next="" day=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --to)   [ "$#" -ge 2 ] || usage_die "--to needs a value"; to=$2; shift 2 ;;
-      --days) [ "$#" -ge 2 ] || usage_die "--days needs a value"; days=$2; shift 2 ;;
+      --to)   [ "$#" -ge 2 ] || usage_die "--to needs a value"; to=$2; day=1; shift 2 ;;
+      --days) [ "$#" -ge 2 ] || usage_die "--days needs a value"; days=$2; day=1; shift 2 ;;
       --next) next=1; shift ;;
       -*) usage_die "snooze: unknown option $1" ;;
       *) [ -z "$want" ] || usage_die "snooze: give one reminder id"; want=$1; shift ;;
     esac
   done
   [ -n "$want" ] || usage_die "snooze: give the reminder's id"
-  case "${to:+x}${days:+x}${next:+x}" in x) ;; *) usage_die "snooze: give --to <date>, --days N or --next" ;; esac
+  case "${to:+x}${days:+x}${next:+x${day:+x}}" in x) ;; *) usage_die "snooze: give --to <date>, --days N or --next" ;; esac
   local new="" first
   if [ -n "$next" ]; then :
   elif [ -n "$to" ]; then new=$(resolve_date --to "$to") || exit $?
