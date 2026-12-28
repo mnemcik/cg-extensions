@@ -32,9 +32,11 @@ the logs are gone, and shows where the tokens went.
 - **R5** An **idle rewrite** is a request of the main session, more than 55 minutes after the one before, that writes over
   40,000 tokens and reads less than 30% of its size from the cache. It costs what its cache write costs. This is
   `pr-usage`'s rule with one difference: a request right after a compaction doesn't count.
-- **R6** A turn starts at a user line that isn't a tool result, skill text or marked as meta. It is a **wake** when it
-  starts with a task notification or carries a message from another session or agent; the markers are those in `pr-usage`. A
-  **short wake** has at most five requests of the main session. It costs those, without the subagents it started.
+- **R6** A turn starts at a user line that isn't a tool result, skill text or marked as meta. A user line that Claude Code
+  marks as a compaction summary (`isCompactSummary` is `true`) doesn't start a turn either. The requests after it belong to
+  the turn before. A turn is a **wake** when it starts with a task notification or carries a message from another session or
+  agent; the markers are those in `pr-usage`. A **short wake** has at most five requests of the main session. It costs
+  those, without the subagents it started.
 - **R7** Project and area come from the `cg session set-context` calls in the log that succeeded. A call counts only when
   the command stands at the start of a shell command (not inside quotes or a here-document) and its values are valid cg
   names. A request belongs to the latest call before it; requests before the first call belong to the first. Subagents

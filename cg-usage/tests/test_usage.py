@@ -127,6 +127,15 @@ class Requests(Case):
         log.request("m1", [{"type": "text", "text": "x" * 18}], out=36)
         self.assertEqual(self.json(log)["tokens"]["tool_calls"], 18)
 
+    def test_thinking_without_a_count(self):
+        parts = [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "abc"}]
+        tokens = self.json(Log().user().request("m1", parts, usage={"output_tokens": 90}))["tokens"]
+        self.assertEqual((tokens["text"], tokens["other_output"]), (0, 90))
+        tokens = self.json(Log().user().request("m1", parts, out=90))["tokens"]
+        self.assertEqual((tokens["text"], tokens["other_output"]), (90, 0))
+        tokens = self.json(Log().user().request("m1", parts[1:], usage={"output_tokens": 90}))["tokens"]
+        self.assertEqual((tokens["text"], tokens["other_output"]), (90, 0))
+
     def test_synthetic_and_lines_without_tokens(self):  # [1]
         log = Log().user().request("m1", inp=1).request("s1", model="<synthetic>", inp=50).request("m2", usage={"input_tokens": 0})
         shown = self.json(log)
@@ -241,6 +250,14 @@ class Projects(Case):
         log = Log().user().bash("m1", "cg session set-context --area 'tools, web' --project other", "Session badge set: [tools, web/other] (x)")
         self.assertEqual(self.json(log)["projects"][0]["area"], "tools,web")
 
+    def test_calls_of_subagents(self):
+        call = [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "cg session set-context --area a --project other"}}]
+        result = [{"type": "tool_result", "tool_use_id": "t", "content": "Session badge set: [a/other] (x)"}]
+        self.write(Log().user().set_context("m1", "alpha").request("s1", call, inp=1, isSidechain=True).user(result, isSidechain=True)
+                   .user(result).request("m2", inp=1))
+        self.write(Log().user().request("s2", call, inp=1).user(result).request("s3", inp=1), agent="agent-a", kind="x")
+        self.assertEqual(self.projects(), {"alpha": 5})
+
     def test_no_call(self):
         self.assertEqual(self.projects(Log().user().request("m1", inp=1)), {"(none)": 1})
         self.assertIn(" · (none) · ", self.text())
@@ -322,6 +339,13 @@ class Findings(Case):
         self.assertEqual(count("please go on"), 0)
         self.assertEqual(count("<task-notification>", isMeta=True), 0)
 
+    def test_a_compaction_does_not_split_a_wake(self):
+        log = self.wake(requests=4).add(type="system", subtype="compact_boundary").user("This session goes on", isCompactSummary=True)
+        for k in range(4):
+            log.request("after{}".format(k), w1=25_000)
+        shown = self.json(log)
+        self.assertEqual((shown["short_wakes"]["count"], shown["context"]["compactions"]), (0, 1))
+
     def test_a_wake_costs_its_own_requests_only(self):
         self.write(self.wake(requests=1, written=1000))
         self.write(Log().wait(seconds=3).request("s1", w1=900_000), agent="agent-a", kind="x")
@@ -358,6 +382,20 @@ class Prices(Case):
         self.assertIn("note: claude-next-9 isn't", shown)
         shown = self.json(log.request("m3", model="claude-next-9", inp=300))
         self.assertEqual(shown["unpriced"][0]["tokens"]["input"], 1500)
+
+    def test_no_price_is_no_cost_of_zero(self):  # [5]
+        log = Log().user().set_context("m1", "alpha").wait(hours=1)
+        log.lines = [line.replace(OPUS, "claude-next-9") for line in log.lines]
+        shown = self.json(log.request("m2", model="claude-next-9", w1=50_000))
+        self.assertEqual(set(shown["cost"].values()), {None})
+        self.assertEqual([shown[k][0]["cost"] for k in ("projects", "models")], [None, None])
+        self.assertEqual((shown["idle_rewrites"]["count"], shown["idle_rewrites"]["cost"], shown["partial"]), (1, None, False))
+        shown = self.json(log.request("m3", out=50_000))
+        self.assertEqual((shown["cost"]["total"], shown["partial"]), (1, True))
+        self.assertEqual((shown["projects"][0]["cost"], shown["projects"][0]["partial"]), (1, True))
+        self.assertEqual({m["model"]: (m["cost"], m["partial"]) for m in shown["models"]}, {OPUS: (1, False), "claude-next-9": (None, False)})
+        shown = self.json(Log().user().request("m1", inp=1))
+        self.assertEqual((shown["partial"], shown["projects"][0]["partial"]), (False, False))
 
     def test_each_kind(self):
         log = Log().user().request("m1", inp=1_000_000, w5=1_000_000, w1=1_000_000, read=1_000_000, out=1_000_000)
@@ -416,15 +454,15 @@ class Unreadable(Case):  # [6]
         bad.request("b7", content=[1], inp=1).request("b8", content=[{"type": "tool_use", "input": "x"}], inp=1)
         bad.request(7, inp=1).request("b9", model="a model\nwith text", inp=1).add(type="user", message="x")
         bad.request("c1", inp=1, timestamp="0001-01-01T00:00:00+14:00").request("c2", inp=1, timestamp="9999-12-31T23:59:59-14:00")
-        bad.request("c3", inp=1, speed=[1]).request("c4", inp=1, isSidechain="no").user("x", isMeta="no").request("c5", inp=1, uuid=5)
+        bad.request("c3", inp=1, speed=[1]).request("c4", inp=1, isSidechain="no").user("x", isMeta="no").user("x", isCompactSummary=1).request("c5", inp=1, uuid=5)
         bad.request("m1", inp=3).request("m1", inp=9, model="words of the session")
         path = self.write(bad)
         with open(path, "ab") as f:
             f.write(b'{"type": "\xff"}\n')
         shown = self.json()
         self.assertEqual((shown["requests"], shown["tokens"]["input"]), (1, 3))
-        self.assertEqual(shown["unread"], {"logs": 0, "lines": 23})
-        self.assertIn("note: couldn't read 23 lines\n", self.text())
+        self.assertEqual(shown["unread"], {"logs": 0, "lines": 24})
+        self.assertIn("note: couldn't read 24 lines\n", self.text())
 
     def test_a_broken_line_leaves_no_trace(self):
         call = [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "cg session set-context --area a --project other"}}]
@@ -539,9 +577,25 @@ class Output(Case):
 
     def test_closed_pipe(self):
         self.write(Log().user().request("m1", inp=1))
-        done = subprocess.run(["bash", "-c", '"$0" "$1" session "$2" | true', sys.executable, PROGRAM, SID],
-                              env=dict(os.environ, CLAUDE_CONFIG_DIR=self.config), capture_output=True, encoding="utf-8")
-        self.assertEqual(done.stderr, "")
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as closed:
+            done = subprocess.run([sys.executable, PROGRAM, "session", SID], env=dict(os.environ, CLAUDE_CONFIG_DIR=self.config),
+                                  stdout=closed, stderr=subprocess.PIPE, encoding="utf-8")
+        self.assertEqual((done.returncode, done.stderr), (141, ""))
+
+    def test_a_clock_set_back(self):
+        log = Log().user().request("m1", inp=1).wait(hours=-1).request("m1", inp=1)
+        self.assertEqual(self.json(log)["seconds"], 0)
+        self.assertIn(" · 0m · ", self.text())
+
+    def test_characters_in_the_config_folder(self):
+        moved = os.path.join(self.config, "a\x1b[31m\u202eb")
+        self.write(Log().user().request("m1", inp=1))
+        os.mkdir(moved)
+        os.rename(os.path.join(self.config, "projects"), os.path.join(moved, "projects"))
+        self.config = moved
+        self.assertTrue(self.json()["config"].endswith("/a?[31m?b"))
 
     def test_newest_log_of_a_moved_session(self):
         os.utime(self.write(Log().add(type="custom-title", customTitle="old").user().request("m1", inp=1)), (1, 1))
@@ -551,9 +605,20 @@ class Output(Case):
 
     def test_nothing_is_written(self):  # S1
         self.write(Log().user().request("m1", inp=1))
-        before = sorted(os.walk(self.config))
+        self.write(Log().request("s1", inp=1), agent="agent-a", kind="x")
+
+        def files():
+            found = {}
+            for folder, _, names in os.walk(self.config):
+                found[folder] = None
+                for path in (os.path.join(folder, name) for name in names):
+                    with open(path, "rb") as f:
+                        found[path] = f.read(), os.stat(path).st_mtime_ns
+            return found
+        before = files()
         self.text()
-        self.assertEqual(sorted(os.walk(self.config)), before)
+        self.json()
+        self.assertEqual(files(), before)
 
 
 if __name__ == "__main__":

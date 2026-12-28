@@ -17,6 +17,8 @@ cg usage session <id>        # another one, by its session id
 cg usage session --json      # the same figures, with their tokens by kind
 ```
 
+In the JSON, a cost is `null` when nothing in it has a price, and `partial` is `true` when only a part has one.
+
 ```text
 fix-login · reviewer · web-shop · 2h10m · $14.20
 cost: cache write 41%, cache read 35%, output 24% (thinking 9%, text 4%, tool calls 11%, estimated) · subagents 30%
@@ -26,7 +28,7 @@ finding: 2 idle rewrites, $2.60 (18%)
 
 - **First line:** the session's name, the agent it runs as, its projects, the time from its first to its last request, and its cost (`no price` when the price table has none for anything it used).
 - **Cost** is what the requests would cost at API prices, subagents included. It is a measure, not a bill: a subscription isn't charged this way.
-- **Output** is divided into thinking, which the log states, and text and tool calls, which are estimated from their number of characters. `input` (tokens outside the cache) and `other` (output with neither text nor tool calls) appear only when they are at least 0.5% of the cost.
+- **Output** is divided into thinking, which the log states, and text and tool calls, which are estimated from their number of characters. `input` (tokens outside the cache) and `other` (output with neither text nor tool calls, or with thinking that the log doesn't count) appear only when they are at least 0.5% of the cost.
 - **Context** is that of the main session, in tokens.
 
 A **finding** is named when it is at least 15% of the session's cost and at least $1:
@@ -42,7 +44,7 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 
 ## Mechanism
 
-`bin/cg-usage` (Python, standard library only) reads the session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It is read-only: no hooks, no network, no file written. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links aren't followed.
+`bin/cg-usage` (Python, standard library only) reads the session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It is read-only: no hooks, no network, no file written. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters, except for the config folder's path. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links that are there when the command starts aren't followed.
 
 **Project and area** come from the `cg session set-context` calls in the session's main log that succeeded. A request belongs to the latest call before it, and those before the first call belong to the first. Only a call with its values written out counts, at the start of a shell command. Without one, the project is `(none)`.
 
@@ -59,6 +61,7 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 - **Other charges:** paid tools such as web search, and the surcharge for inference in the US only, aren't included.
 - **The 5-hour and weekly limits.** Only the status line receives them.
 - **Another config folder.** Run the command with the same `CLAUDE_CONFIG_DIR` as the session.
+- **A `set-context` after some shell arithmetic.** In the same command, a shift such as `let x=1<<2`, or one in arithmetic over several lines, reads as the start of a here-document and hides the call.
 - **A `set-context` for another session.** A call with another session's `--session-id` counts for the session that ran it.
 - **Other agents.** Only Claude Code's logs are read.
 
