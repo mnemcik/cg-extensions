@@ -136,6 +136,17 @@ class Requests(Case):
         tokens = self.json(Log().user().request("m1", parts[1:], usage={"output_tokens": 90}))["tokens"]
         self.assertEqual((tokens["text"], tokens["other_output"]), (90, 0))
 
+    def test_first_lines_without_tokens(self):  # [1]
+        thinking, text = {"type": "thinking", "thinking": ""}, {"type": "text", "text": "abc"}
+        tool = {"type": "tool_use", "id": "t", "name": "abc", "input": {}}  # five characters, with its {}
+        none = {"output_tokens": 0}
+        log = Log().user().request("m1", [thinking], usage=none).request("m1", [text], usage={"output_tokens": 90})
+        tokens = self.json(log)["tokens"]
+        self.assertEqual((tokens["text"], tokens["other_output"]), (0, 90))
+        log = Log().user().request("m1", [text], usage=none).request("m1", [text], usage=none).request("m1", [tool], out=110)
+        shown = self.json(log)
+        self.assertEqual((shown["tokens"]["text"], shown["tokens"]["tool_calls"], shown["requests"]), (60, 50, 1))
+
     def test_synthetic_and_lines_without_tokens(self):  # [1]
         log = Log().user().request("m1", inp=1).request("s1", model="<synthetic>", inp=50).request("m2", usage={"input_tokens": 0})
         shown = self.json(log)
@@ -397,6 +408,13 @@ class Prices(Case):
         self.assertEqual({m["model"]: (m["cost"], m["partial"]) for m in shown["models"]}, {OPUS: (1, False), "claude-next-9": (None, False)})
         shown = self.json(Log().user().request("m1", inp=1))
         self.assertEqual((shown["partial"], shown["projects"][0]["partial"]), (False, False))
+
+    def test_subagents_without_a_price(self):  # [5]
+        self.write(Log().user().request("m1", out=1000))
+        self.write(Log().request("s1", model="claude-next-9", out=1000), agent="agent-a", kind="x")
+        self.assertIn(" · subagents no price\n", self.text())
+        self.write(Log().request("s2", out=1000), agent="agent-b", kind="x")
+        self.assertIn(" · subagents 50%\n", self.text())
 
     def test_figures_without_a_price_in_a_mixed_session(self):  # [5]
         text = [{"type": "text", "text": "abc"}]

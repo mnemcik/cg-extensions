@@ -412,6 +412,7 @@ class Session:
         self.compactions = 0
         self.unread_logs = self.unread_lines = 0
         self._by_id = {}
+        self._early = {}         # (log, message id) -> what lines without tokens had, until a line with tokens comes
         self._log = 0            # which log is being read
         self._custom_title = self._agent_name = None
         self._calls = []         # (time, project, area) of each set-context that succeeded
@@ -514,9 +515,13 @@ class Session:
                 self._pending[call_id] = (when, found)
         known = self._by_id.get(message_id)
         if known is None:
+            early = self._early.pop((self._log, message_id), {"text_chars": 0, "tool_chars": 0, "thought": False})
             if tokens is None:
+                if message_id:
+                    self._early[self._log, message_id] = {"text_chars": early["text_chars"] + text, "tool_chars": early["tool_chars"] + tools,
+                                                          "thought": early["thought"] or thought}
                 return
-            known = {"id": message_id, "time": when, "agent": agent, "log": self._log, "text_chars": 0, "tool_chars": 0, "thought": False}
+            known = {"id": message_id, "time": when, "agent": agent, "log": self._log, **early}
             if agent is None:
                 known.update(
                     first=self._previous_end is None,
@@ -833,9 +838,10 @@ def print_session(session, figure):
             split.append((cost["other_output"], "other"))
         line = "cost: " + ", ".join(label + " " + percent(c, total) for c, label in kinds + [(cost["output"], "output")])
         line += " (" + ", ".join(label + " " + percent(c, total) for c, label in split) + ", estimated)"
-        subagents = sum(g["cost"] for agent, g in figure["groups"]["agent"].items() if agent is not None)
-        if len(figure["groups"]["agent"]) > (None in figure["groups"]["agent"]):
-            line += " · subagents " + percent(subagents, total)
+        subagents = [g for agent, g in figure["groups"]["agent"].items() if agent is not None]
+        if subagents:
+            priced = any(g["priced"] for g in subagents)
+            line += " · subagents " + (percent(sum(g["cost"] for g in subagents), total) if priced else "no price")
         print(line)
     if session.requests:
         print("context: first request {}, largest {}, compactions {}".format(
