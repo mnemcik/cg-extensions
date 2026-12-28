@@ -387,7 +387,8 @@ class Prices(Case):
         log = Log().user().set_context("m1", "alpha").wait(hours=1)
         log.lines = [line.replace(OPUS, "claude-next-9") for line in log.lines]
         shown = self.json(log.request("m2", model="claude-next-9", w1=50_000))
-        self.assertEqual(set(shown["cost"].values()), {None})
+        self.assertEqual({k for k, v in shown["cost"].items() if v is None}, {"total", "input", "cache_write"})
+        self.assertEqual({v for v in shown["cost"].values() if v is not None}, {0})  # no tokens of that kind
         self.assertEqual([shown[k][0]["cost"] for k in ("projects", "models")], [None, None])
         self.assertEqual((shown["idle_rewrites"]["count"], shown["idle_rewrites"]["cost"], shown["partial"]), (1, None, False))
         shown = self.json(log.request("m3", out=50_000))
@@ -396,6 +397,22 @@ class Prices(Case):
         self.assertEqual({m["model"]: (m["cost"], m["partial"]) for m in shown["models"]}, {OPUS: (1, False), "claude-next-9": (None, False)})
         shown = self.json(Log().user().request("m1", inp=1))
         self.assertEqual((shown["partial"], shown["projects"][0]["partial"]), (False, False))
+
+    def test_figures_without_a_price_in_a_mixed_session(self):  # [5]
+        text = [{"type": "text", "text": "abc"}]
+        new = {"model": "claude-next-9"}
+        log = Log().user().request("m0", inp=1).user("<task-notification>").wait(hours=1)
+        log.request("n1", w1=50_000, **new).request("n2", text, read=300_000, out=900, **new)
+        shown = self.json(log)
+        names = ("idle_rewrites", "short_wakes", "large_context", "text_output")
+        self.assertEqual([(shown[k]["cost"], shown[k]["share"], shown[k]["partial"]) for k in names], [(None, None, False)] * 4)
+        self.assertEqual({k for k, v in shown["cost"].items() if v is None}, {"cache_write", "cache_read", "output", "text"})
+        self.assertEqual((shown["cost"]["total"], shown["partial"]), (0.000004, True))
+        log.request("m3", text, read=300_000, out=900).wait(hours=1).request("m4", w1=50_000)
+        shown = self.json(log)
+        self.assertEqual([shown[k]["partial"] for k in names], [True] * 4)
+        self.assertEqual([round(shown[k]["cost"], 6) for k in names], [0.4, 0.478, 0.02, 0.018])
+        self.assertNotIn(None, shown["cost"].values())
 
     def test_each_kind(self):
         log = Log().user().request("m1", inp=1_000_000, w5=1_000_000, w1=1_000_000, read=1_000_000, out=1_000_000)
@@ -560,7 +577,8 @@ class Output(Case):
 
     def test_no_requests_yet(self):
         self.assertEqual(self.text(Log().user()), "11111111 · (none) · no requests yet\n")
-        self.assertEqual(self.json()["requests"], 0)
+        shown = self.json()
+        self.assertEqual((shown["requests"], shown["cost"]["total"], shown["idle_rewrites"]["cost"], shown["partial"]), (0, 0, 0, False))
 
     def test_characters_in_names(self):
         self.write(Log().add(type="custom-title", customTitle="a\x1b[31m\u202eb\ud800é").user().request("m1", inp=1))

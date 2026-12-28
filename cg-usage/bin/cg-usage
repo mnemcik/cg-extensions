@@ -696,6 +696,8 @@ def figures(requests):
     idle, wakes, large = {"count": 0, "cost": 0}, {"count": 0, "cost": 0}, {"tokens": 0, "cost": 0}
     groups = {"project": {}, "agent": {}, "model": {}}
     unpriced = {}
+    # How much of each figure has a price, and how much has none (P3): in tokens, or in requests.
+    amounts = {name: [0, 0] for name in (*cost, "idle_rewrites", "short_wakes", "large_context")}
     turns = set()
     for r in requests:
         text, tool_calls, other = output_split(r)
@@ -704,6 +706,13 @@ def figures(requests):
         for kind, n in parts.items():
             tokens[kind] += n
         rate = price(r)
+
+        def amount(name, n):
+            amounts[name][rate is None] += n
+        amount("total", 1)
+        amount("cache_write", r["cache_write_5m"] + r["cache_write_1h"])
+        for kind in ("input", "cache_read", "output", "thinking", "text", "tool_calls", "other_output"):
+            amount(kind, parts[kind])
         total = 0
         if rate is None:
             left_out = unpriced.setdefault((r["model"], r["speed"]), dict.fromkeys(TOKEN_KINDS, 0))
@@ -721,13 +730,16 @@ def figures(requests):
         if r["agent"] is None:
             above = max(0, r["cache_read"] - LARGE_SIZE)
             large["tokens"] += above
+            amount("large_context", above)
             if (r["gap"] is not None and r["gap"] > IDLE_SECONDS and not r["after_compaction"]
                     and r["cache_write_5m"] + r["cache_write_1h"] > IDLE_WRITTEN
                     and 10 * r["cache_read"] < 3 * size(r)):
                 idle["count"] += 1
+                amount("idle_rewrites", 1)
                 idle["cost"] += 0 if rate is None else written
             if r["wake"] and r["turn_requests"] <= SHORT_WAKE_REQUESTS:
                 turns.add(r["turn"])
+                amount("short_wakes", 1)
                 wakes["cost"] += total
             if rate is not None:
                 large["cost"] += above * rate[3]
@@ -741,7 +753,7 @@ def figures(requests):
     wakes["count"] = len(turns)
     main = [size(r) for r in requests if r["agent"] is None]
     return {
-        "tokens": tokens, "cost": cost, "groups": groups, "unpriced": unpriced,
+        "tokens": tokens, "cost": cost, "groups": groups, "unpriced": unpriced, "amounts": amounts,
         "first_request": main[0] if main else None, "largest_request": max(main, default=None),
         "idle_rewrites": idle, "short_wakes": wakes, "large_context": large,
         "text_output": {"tokens": tokens["text"], "cost": cost["text"]},
@@ -849,23 +861,20 @@ def print_session(session, figure):
 def session_json(session, figure):
     total = figure["cost"]["total"]
 
-    def dollars(cost, priced=True):
-        return cost / DOLLAR if priced else None
-
-    # P3: what has no price has no cost, which isn't a cost of 0.
-    models = figure["groups"]["model"].values()
-    priced = not session.requests or any(m["priced"] for m in models)
+    def cost_and_partial(cost, priced, unpriced):
+        """P3: what has no price has no cost, which isn't a cost of 0."""
+        return {"cost": None if unpriced and not priced else cost / DOLLAR, "partial": bool(priced and unpriced)}
 
     def moment(when):
         return None if when is None else datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def group(value):
-        return {"requests": value["requests"], "cost": dollars(value["cost"], value["priced"]),
-                "partial": 0 < value["priced"] < value["requests"], "tokens": value["tokens"]}
+        return {"requests": value["requests"], "tokens": value["tokens"],
+                **cost_and_partial(value["cost"], value["priced"], value["requests"] - value["priced"])}
 
-    def share(value):
-        shown = dict(value, cost=dollars(value["cost"], priced))
-        shown["share"] = value["cost"] / total if total else None
+    def finding(name, amount=None):
+        shown = dict(figure[name], **cost_and_partial(figure[name]["cost"], *figure["amounts"][amount or name]))
+        shown["share"] = None if shown["cost"] is None or not total else figure[name]["cost"] / total
         return shown
     first, last = span(session)
     groups = figure["groups"]
@@ -873,16 +882,16 @@ def session_json(session, figure):
         "session": session.id, "name": session.name, "role": session.role, "item": session.item, "config": clean(session.config),
         "first": moment(first), "last": moment(last), "seconds": None if first is None else int(last - first),
         "requests": len(session.requests),
-        "cost": {k: dollars(v, priced) for k, v in figure["cost"].items()},
-        "partial": priced and bool(figure["unpriced"]),
+        "cost": {k: cost_and_partial(v, *figure["amounts"][k])["cost"] for k, v in figure["cost"].items()},
+        "partial": cost_and_partial(total, *figure["amounts"]["total"])["partial"],
         "tokens": figure["tokens"],
         "projects": [dict(project=p, area=a, **group(v)) for (p, a), v in by_cost(groups["project"])],
         "models": [dict(model=m, **group(v)) for m, v in by_cost(groups["model"])],
         "subagents": [dict(type=t, **group(v)) for t, v in by_cost(groups["agent"]) if t is not None],
         "context": {"first_request": figure["first_request"], "largest_request": figure["largest_request"],
                     "compactions": session.compactions},
-        "idle_rewrites": share(figure["idle_rewrites"]), "short_wakes": share(figure["short_wakes"]),
-        "large_context": share(figure["large_context"]), "text_output": share(figure["text_output"]),
+        "idle_rewrites": finding("idle_rewrites"), "short_wakes": finding("short_wakes"),
+        "large_context": finding("large_context"), "text_output": finding("text_output", "text"),
         "findings": findings(figure),
         "unpriced": [{"model": m, "speed": s, "tokens": t} for (m, s), t in sorted(figure["unpriced"].items())],
         "unread": {"logs": session.unread_logs, "lines": session.unread_lines},

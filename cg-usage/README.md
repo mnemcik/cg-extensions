@@ -17,7 +17,7 @@ cg usage session <id>        # another one, by its session id
 cg usage session --json      # the same figures, with their tokens by kind
 ```
 
-In the JSON, a cost is `null` when nothing in it has a price, and `partial` is `true` when only a part has one.
+In the JSON, a cost is `null` when nothing in it has a price, and `partial` is `true` when only a part has one. What has no tokens costs 0.
 
 ```text
 fix-login · reviewer · web-shop · 2h10m · $14.20
