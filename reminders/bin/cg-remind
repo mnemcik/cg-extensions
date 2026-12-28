@@ -716,7 +716,9 @@ resolve_date() {
       case "$n" in ''|*[!0-9]*) usage_die "$what: '$v' is not a date (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)" ;; esac
       [ "${#n}" -le 5 ] || usage_die "$what: '$v' is too far away"
       case "$v" in *w) n=$((10#$n * 7)) ;; *) n=$((10#$n)) ;; esac
-      calc add "$TODAY" "$n"; return ;;
+      n=$(calc add "$TODAY" "$n")
+      [ "$(calc valid "$n")" = 1 ] || usage_die "$what: '$v' is after the year 9999"
+      printf '%s\n' "$n"; return ;;
   esac
   case "$v" in *[!0-9-]*|'') usage_die "$what: '$v' is not a date (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)" ;; esac
   [ "$(calc valid "$v")" = 1 ] || usage_die "$what: '$v' is not a real date (YYYY-MM-DD)"
@@ -911,7 +913,8 @@ apply_end() {
     R_RRULE=${R_RRULE%;UNTIL=*}
     until=$first
     if [ "$count" -gt 1 ]; then
-      until=$(calc next "$R_RRULE" "$R_DTSTART" "$first" "$((count - 1))" | awk -v n="$((count - 1))" 'NR == n')
+      until=$(calc next "$R_RRULE" "$R_DTSTART" "$first" "$((count - 1))") || die "cannot compute the end of the series (awk failed); nothing was written"
+      until=$(printf '%s\n' "$until" | awk -v n="$((count - 1))" 'NR == n')
       [ -n "$until" ] || usage_die "$R_RRULE has fewer than $count occurrences from $first"
     fi
   fi
@@ -1050,12 +1053,13 @@ cmd_done() {
   if [ -n "$R_RRULE" ]; then
     local cur=${R_RECID:-$R_DUE} after next
     if [ "${R_REPEAT:-schedule}" = completion ]; then
-      next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$on")
+      # only a computation that worked may end the series
+      next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$on") || die "cannot compute the next date (awk failed); nothing was written"
       if ended_by "${next:-9999-99-99}"; then end_series "$on" "$when" "$cur"; return; fi
       [ -n "$next" ] || die "$R_RRULE counted from $on has no occurrence up to 9999-12-31; cancel the reminder or change its rule (cg remind edit)"
     else
       after=$on; [ "$cur" \> "$after" ] && after=$cur
-      next=$(calc next "$R_RRULE" "$R_DTSTART" "$after" 1)
+      next=$(calc next "$R_RRULE" "$R_DTSTART" "$after" 1) || die "cannot compute the next date (awk failed); nothing was written"
       if ended_by "${next:-9999-99-99}"; then end_series "$on" "$when" "$cur"; return; fi
       [ -n "$next" ] || die "$R_RRULE from $R_DTSTART has no occurrence after $after; cancel the reminder or change its rule (cg remind edit)"
     fi
@@ -1200,11 +1204,19 @@ cmd_edit() {
   fi
   if [ -n "$has_end" ]; then
     [ -n "$R_RRULE" ] || usage_die "--until and --count need a recurrence (the reminder has none; give --every or --rrule)"
-    if [ -z "$until$count" ]; then R_RRULE=${R_RRULE%;UNTIL=*}; changed="$changed, no end"; fi
+    if [ -z "$until$count" ]; then
+      case "$R_RRULE" in *";UNTIL="*) R_RRULE=${R_RRULE%;UNTIL=*}; changed="$changed, no end" ;; esac
+      if [ -z "$changed" ]; then printf '%s has no end; nothing to change\n' "$R_ID"; return 0; fi
+    fi
   fi
   if [ -n "$R_RRULE" ] && { [ -n "$newrule$until$count" ] || [ "$has_d" = 1 ]; }; then
     # the first occurrence: the due date given here, else the current occurrence's own date
-    if [ "$has_d" = 1 ]; then apply_end "$until" "$count" "$R_DUE"; else apply_end "$until" "$count" "${R_RECID:-$R_DUE}"; fi
+    if [ "$has_d" = 1 ]; then
+      # counted from the new due date, which is then the current occurrence, not a snoozed one
+      [ -z "$count" ] || R_RECID=""
+      apply_end "$until" "$count" "$R_DUE"
+    else apply_end "$until" "$count" "${R_RECID:-$R_DUE}"
+    fi
     [ -z "$until$count" ] || changed="$changed, until $(calc until "$R_RRULE")"
   fi
   add_history "edited: ${changed#, }"
@@ -1321,14 +1333,15 @@ cmd_show() {
     local next none=none
     case "$R_RRULE" in *";UNTIL="*) none="none, the series ends on $(calc until "$R_RRULE")" ;; esac
     if [ "${R_REPEAT:-schedule}" = completion ]; then
-      next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY")
+      next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY") || die "cannot compute the next date (awk failed)"
       if [ -z "$next" ] || ended_by "$next"; then next=$none; fi
       printf '\nNext due if done today: %s\n' "$next"
     else
       local from=$R_DUE
       # A snoozed occurrence: the next ones come after the later of the two dates.
       if [ -n "$R_RECID" ] && [ "$R_RECID" \> "$R_DUE" ]; then from=$R_RECID; fi
-      next=$(calc next "$R_RRULE" "$R_DTSTART" "$from" 3 | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
+      next=$(calc next "$R_RRULE" "$R_DTSTART" "$from" 3) || die "cannot compute the next dates (awk failed)"
+      next=${next//$'\n'/, }
       [ -n "$next" ] || case "$none" in *,*) next=$none ;; esac
       printf '\nNext occurrences: %s\n' "$next"
     fi

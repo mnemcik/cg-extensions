@@ -316,6 +316,19 @@ expect "U6 completion: last" 0 "$REMIND" done "$ID" --date 2026-12-18; same "U6 
 add_r "Show some" --due 2026-12-07 --project p --every day --count 3
 expect "U9 show" 0 "$REMIND" show "$ID"; contains "U9 only up to the end" "Next occurrences: 2026-12-08, 2026-12-09"; lacks "U9 not beyond" "2026-12-10"
 
+# a failed date computation never ends a series
+mkdir -p "$T/badawk"
+printf '#!/bin/sh\ncase "${OP-}" in next|addfreq) exit 2 ;; esac\nexec "%s" "$@"\n' "$(command -v awk)" >"$T/badawk/awk"; chmod +x "$T/badawk/awk"
+for how in schedule completion; do
+  add_r "Bad awk" --due 2026-12-07 --project p --every day --until 2026-12-11 --repeat-from $how
+  cp "reminders/$ID.md" "$T/before"
+  expect "U6 awk fails, $how" 1 env PATH="$T/badawk:$PATH" "$REMIND" done "$ID" --date 2026-12-07
+  contains "U6 awk fails, $how: says so" "cannot compute the next date"
+  cmp -s "reminders/$ID.md" "$T/before" && ok || bad "U6: a failed computation wrote the file ($how)"
+  expect "U9 awk fails, $how" 1 env PATH="$T/badawk:$PATH" "$REMIND" show "$ID"
+  lacks "U9 awk fails, $how: no false end" "the series ends on"
+done
+
 # edit
 add_r "Edit the end" --due 2026-12-07 --project p --every day --count 3
 f="reminders/$ID.md"
@@ -333,6 +346,15 @@ expect "U4 new rule with an end" 0 "$REMIND" edit "$ID" --every week --count 2; 
 expect "U4 new rule drops the end" 0 "$REMIND" edit "$ID" --every day; same "U4 dropped" "$(rule_of "$ID")" FREQ=DAILY
 "$REMIND" snooze "$ID" --to 2026-12-15 >/dev/null
 expect "U3 count of a snoozed one" 0 "$REMIND" edit "$ID" --count 3; same "U3 from its own date" "$(rule_of "$ID")" 'FREQ=DAILY;UNTIL=20261212'
+expect "U3 count with a new due date, snoozed" 0 "$REMIND" edit "$ID" --due 2026-12-05 --count 3 --dtstart 2026-12-01
+same "U3 snoozed: counted from it" "$(rule_of "$ID")" 'FREQ=DAILY;UNTIL=20261207'
+file_lacks "U3 snoozed: the new date is the occurrence" "$f" '^recurrence-id:'
+expect "U3 snoozed: first tick" 0 "$REMIND" done "$ID" --date 2026-12-05; same "U3 snoozed: two are left" "$(due_of "$ID")" 2026-12-06
+expect "U4 remove the end again" 0 "$REMIND" edit "$ID" --until ""
+cp "$f" "$T/before"
+expect "U4 no end to remove" 0 "$REMIND" edit "$ID" --until ""; contains "U4 no end: says so" "has no end"
+cmp -s "$f" "$T/before" && ok || bad "U4: removing an end that isn't there wrote the file"
+expect "U2 until after 9999" 2 env CG_REMIND_TODAY=9999-12-30 "$REMIND" edit "$ID" --until +5d; contains "U2 after 9999: says why" "after the year 9999"
 expect "U2 no-rrule with an end" 2 "$REMIND" edit "$ID" --no-rrule --until 2026-12-20
 add_r "One-off" --due 2026-12-07 --project p
 expect "U4 until on a one-off" 2 "$REMIND" edit "$ID" --until 2026-12-20; contains "U4 one-off: says why" "need a recurrence"
