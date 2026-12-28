@@ -587,7 +587,9 @@ session_files() {
 }
 
 # check_files PATH...: prints X lines for paths that are not readable regular
-# files (links, special files, empty files); prints the readable ones to fd 3.
+# files (links, special files, empty files); prints the readable ones to fd 3. The
+# check covers the file that is there when the command starts: a file replaced after
+# it is read as it then is.
 check_files() {
   local f
   for f in "$@"; do
@@ -788,7 +790,9 @@ check_notice() {
 # awk call. Without KIND it prints what is wrong, one problem per line, or nothing.
 # With KIND it prints one record: "X", the first problem; "K", the periods of KIND; or
 # "N", the kinds there are. A wrong line's own text is never printed. Fails when awk
-# fails; with no such file it prints nothing.
+# fails; with no such file it prints nothing. The checks for a link or special file
+# cover what is there at the start, not an entry replaced before awk opens it: only
+# valid kinds, valid periods and line numbers can come out either way.
 KINDS=reminders/kinds
 kinds_file() {
   local p=""
@@ -803,7 +807,7 @@ kinds_file() {
     /^[ \t]*$/ || /^#/ { next }
     {
       c = index($0, ":"); k = substr($0, 1, c - 1); v = substr($0, c + 1)
-      if (c == 0 || !isslug(k) || v !~ /^[ \t]/) { bad("not \"<kind>: <periods>\", e.g. passport: 7m,1m (a kind is a slug: a-z, 0-9 and -)"); next }
+      if (c == 0 || !isslug(k) || v !~ /^[ \t]/) { bad("not \"<kind>: <periods>\", e.g. passport: 7m,1m (a space after the colon; a kind starts with a-z or 0-9, then also -)"); next }
       v = trim(v)
       if (!notice_ok(v)) bad("the periods must be like 7m,1m (1-999 and d, w, m or y, separated by commas)")
       else if (k in seen) bad("the kind is already on line " seen[k])
@@ -1017,7 +1021,9 @@ landed_check() {
   Update this worktree from $LANDED_REF first (for example: git merge $LANDED_REF), then run the command again."
 }
 
-# begin_write ID-OR-PREFIX: resolve, check, and load a reminder for a write.
+# begin_write ID-OR-PREFIX: resolve, check, and load a reminder for a write. The check
+# for a link or special file covers the file that is there when the command starts: a
+# file replaced after it is read as it then is.
 begin_write() {
   local id line
   load_view

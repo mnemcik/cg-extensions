@@ -73,7 +73,7 @@ cg remind done <id>                # finished, whenever that is; no later notice
 
 `cg remind list` shows every open reminder at its deadline, with `[shows from <date>]` while it is quiet; `--json` gives that day as `shows_from`. `cg remind edit <id> --notice <periods>` sets or changes the notice, and `--notice ""` removes it; a new notice or due date ends a snooze. A notice longer than the time between two occurrences of a series means that the next one can show as soon as this one is done.
 
-**Kinds.** A workspace can keep its usual periods in `reminders/kinds`, a text file you edit by hand and commit like any other: one `<kind>: <periods>` per line. A kind is a slug (`a-z`, `0-9` and `-`); blank lines and lines starting with `#` are ignored.
+**Kinds.** A workspace can keep its usual periods in `reminders/kinds`, a text file you edit by hand and commit like any other: one `<kind>: <periods>` per line, with a space after the colon. A kind starts with `a-z` or `0-9`, and can then also have `-`; blank lines and lines starting with `#` are ignored.
 
 ```text
 # how long before the deadline to start

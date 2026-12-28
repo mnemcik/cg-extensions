@@ -1599,7 +1599,8 @@ while IFS='|' read -r line want; do
   expect "K4 lint '$line'" 1 "$REMIND" lint; contains "K4 lint '$line': the line" "reminders/kinds: line 2: $want"; contains "K4 lint '$line': the sum" "1 error(s) in reminders/kinds"
 done <<'LINES'
 visa|not
-visa:1m|not
+visa:1m|not "<kind>: <periods>", e.g. passport: 7m,1m (a space after the colon; a kind starts with
+-visa: 1m|not
 Visa: 1m|not
  visa: 1m|not
  # visa|not
