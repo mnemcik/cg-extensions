@@ -17,7 +17,7 @@ Each reminder is one markdown file, `reminders/<id>.md` at the root of the works
 - **A session per reminder.** `cg remind start <id>`, run in a terminal, opens a new agent session for one reminder through `cg start` (and the installed launcher, if any), in the workspace's main worktree, with a prompt built from the reminder.
 - **Notifications outside a session, through another extension.** `cg/reminders` has no phone, email or push delivery of its own. `cg remind notify` hands the day's due list to a **notifier extension** when one is installed (any extension declaring `cg notify send`) and does nothing when none is; the notifier brings its own daily trigger and delivery. The contract is the [Notify interface](#notify-interface) below.
 - **Recurring reminders** carry an `rrule` (a subset of iCalendar `RRULE`: daily, weekly on given days, monthly on given days or ordinal weekdays, yearly, with an interval and an optional last day). Done moves the due date to the next occurrence, counted from the schedule or from the day it was done; on the last occurrence of a series that ends, it completes the reminder. Done skips what was missed up to the day it is done; to tick an earlier day's occurrence and keep today's, give that day (`cg remind done <id> --date <date>`).
-- **A time of day** (`--time 19:00`) is optional. It is local to the machine that reads it, sorts the reminders of a day and is shown in front of the summary. A reminder is overdue from the next day on, not from its time. In a series with a time, ticking last night's occurrence in the morning leaves tonight's open.
+- **A time of day** (`--time 19:00`) is optional. It is local to the machine that reads it, sorts the reminders of a day and is shown in front of the summary. A reminder is overdue from the next day on, not from its time. In a series with a time, ticking last night's occurrence in the morning leaves tonight's open (not when it is counted from the day it was done).
 - **Platform-neutral:** one bash script with POSIX tools and integer date arithmetic; no scheduler, no network, no OS-specific paths.
 
 The extension contributes:
@@ -157,7 +157,7 @@ cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 - **cg 2.0 or later** (manifest v2 `commands` and hook `matcher`). The `pre-commit` hook needs cg's git hooks: git 2.31 or later, and no `core.hooksPath` (with it set, cg installs no hooks and warns).
 - bash 3.2 or later, git, and POSIX `awk`, `sed`, `sort`, `od`, `cksum`, `find`. Tested on macOS (bash 3.2, BSD awk) and Linux (bash 5, GNU tools), and with mawk and gawk.
 - **Windows is not supported yet:** cg can't start extension binaries there ([consigliere#239](https://github.com/mnemcik/consigliere/issues/239)); once it can, `cg remind` runs under Git Bash.
-- Dates only: the unit is a day; there are no times of day or time zones.
+- No time zones: a time of day is local to the machine that reads it. Whether a reminder is due or overdue goes by the day.
 - `cg remind notify` needs `cg` on `PATH` (it asks cg for the installed extensions and runs the notifier through it).
 - A version before 0.4.0 treats a reminder whose series has an end as invalid, and one before 0.5.0 a reminder with a time: it leaves it out of every list, says so, and its lint refuses to commit it. Update the extension on every machine that uses the workspace before you use `--until`, `--count` or `--time`.
 - `cg remind notify` sends a reminder with a time like any other, once a day and without its time.

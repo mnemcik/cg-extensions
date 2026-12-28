@@ -700,12 +700,16 @@ Fix the file (cg remind lint lists every error)."
 }
 
 # ---------------------------------------------------------------- dates and values
+# check_date DATE: 1 for a real date, 0 for another value; exits when awk fails.
+check_date() { calc valid "$1" || die "cannot check the date (awk failed); nothing was written"; }
+
 # clock: "<today> <time now>", both from one call of date(1), so midnight can't
 # fall between them.
 clock() {
-  local t=${CG_REMIND_TODAY:-} n=${CG_REMIND_NOW:-} d
+  local t=${CG_REMIND_TODAY:-} n=${CG_REMIND_NOW:-} d ok
   if [ -z "$t" ] || [ -z "$n" ]; then d=$(date '+%Y-%m-%d %H:%M'); t=${t:-${d% *}} n=${n:-${d#* }}; fi
-  [ "$(calc valid "$t")" = 1 ] || die "CG_REMIND_TODAY must be a date YYYY-MM-DD, got '$t'"
+  ok=$(check_date "$t") || exit $?
+  [ "$ok" = 1 ] || die "CG_REMIND_TODAY must be a date YYYY-MM-DD, got '$t'"
   case "$n" in [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;; *) die "CG_REMIND_NOW must be a time HH:MM, got '$n'" ;; esac
   printf '%s %s\n' "$t" "$n"
 }
@@ -722,7 +726,7 @@ read_time() {
 
 # resolve_date WHAT VALUE: YYYY-MM-DD, today, tomorrow, +Nd or +Nw as a date.
 resolve_date() {
-  local what=$1 v=$2 n
+  local what=$1 v=$2 n ok
   case "$v" in
     today) printf '%s\n' "$TODAY"; return ;;
     tomorrow) calc add "$TODAY" 1 || die "cannot compute the date (awk failed); nothing was written"; return ;;
@@ -732,11 +736,13 @@ resolve_date() {
       [ "${#n}" -le 5 ] || usage_die "$what: '$v' is too far away"
       case "$v" in *w) n=$((10#$n * 7)) ;; *) n=$((10#$n)) ;; esac
       n=$(calc add "$TODAY" "$n") || die "cannot compute the date (awk failed); nothing was written"
-      [ "$(calc valid "$n")" = 1 ] || usage_die "$what: '$v' is after the year 9999"
+      ok=$(check_date "$n") || exit $?
+      [ "$ok" = 1 ] || usage_die "$what: '$v' is after the year 9999"
       printf '%s\n' "$n"; return ;;
   esac
   case "$v" in *[!0-9-]*|'') usage_die "$what: '$v' is not a date (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)" ;; esac
-  [ "$(calc valid "$v")" = 1 ] || usage_die "$what: '$v' is not a real date (YYYY-MM-DD)"
+  ok=$(check_date "$v") || exit $?
+  [ "$ok" = 1 ] || usage_die "$what: '$v' is not a real date (YYYY-MM-DD)"
   printf '%s\n' "$v"
 }
 
@@ -791,8 +797,8 @@ EOF
 # load_file PATH: R_XLINES (the x- lines, verbatim) and R_BODY (everything after
 # the frontmatter) of a session-tree file.
 load_file() {
-  R_XLINES=$(awk '{ sub(/\r$/, "") } NR == 1 { next } /^---[ \t]*$/ { exit } /^x-/ { print }' "$1")
-  R_BODY=$(awk '{ sub(/\r$/, "") } fm == 2 { print; next } /^---[ \t]*$/ { fm++ }' "$1")
+  R_XLINES=$(awk '{ sub(/\r$/, "") } NR == 1 { next } /^---[ \t]*$/ { exit } /^x-/ { print }' "$1") || die "cannot read $1 (awk failed); nothing was written"
+  R_BODY=$(awk '{ sub(/\r$/, "") } fm == 2 { print; next } /^---[ \t]*$/ { fm++ }' "$1") || die "cannot read $1 (awk failed); nothing was written"
 }
 
 # add_history LINE: appends "- <today>: LINE" to the body's ## History section,
@@ -810,7 +816,7 @@ add_history() {
       if (last == h) print ""
       print ENVIRON["L"]
       if (e <= n) { print ""; for (i = e; i <= n; i++) print l[i] }
-    }')
+    }') || die "cannot add the History line (awk failed); nothing was written"
 }
 
 emit_reminder() {
@@ -1990,8 +1996,8 @@ CG_REMIND_NOW=HH:MM the time it takes as now.
 --time is a time of day on the due date, in the local time of the machine that
 reads it; edit --time "" removes it. Reminders with a time are listed in time
 order, after those of the same day without one. A missed occurrence of a series
-with a time, ticked before that time today, leaves today's occurrence open;
-done --date <date> ticks as of another day.
+with a time, ticked before that time today, leaves today's occurrence open
+(not with --repeat-from completion); done --date <date> ticks as of another day.
 
 --until is the last day a series may fall on, --count N ends it with its Nth
 occurrence from the due date on (stored as that date); edit --until "" removes

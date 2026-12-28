@@ -389,7 +389,7 @@ expect "T3 list" 0 "$REMIND" list --project p --due-before 2026-12-03; same "T4 
 contains "T3 the time is in front of the summary" "  2026-12-02  due today    19:00 Evening reading  (p)  $E1"
 contains "T3 without a time as before" "  2026-12-02  due today    No time  (p)  $N1"
 contains "T5 overdue by the day" "  2026-12-01  overdue 1d   23:59 Late yesterday"
-for by in project week; do expect "T4 --by $by" 0 "$REMIND" list --by $by --project p --due-before 2026-12-03; same "T4 order --by $by" "$(order)" "$WANT"; done
+for by in project area week; do expect "T4 --by $by" 0 "$REMIND" list --by $by --project p --due-before 2026-12-03; same "T4 order --by $by" "$(order)" "$WANT"; done
 expect "T3 today" 0 "$REMIND" today; same "T4 today order" "$(order)" "$WANT"
 contains "T3 today shows it" "07:30 Morning reading"
 expect "T5 the views don't read the clock" 0 env CG_REMIND_NOW=23:00 "$REMIND" today; contains "T5 a passed time is due today" "due today    07:30 Morning reading"
@@ -460,6 +460,21 @@ expect "awk fails on the end" 1 bad_awk until edit "$ID" --until 2026-12-20
 expect "awk fails on snooze" 1 bad_awk add snooze "$ID" --days 3
 expect "awk fails on yesterday" 1 env CG_REMIND_NOW=08:00 FAIL_OP=add PATH="$T/badop:$PATH" "$REMIND" done "$ID"
 cmp -s "reminders/$ID.md" "$T/before" && ok || bad "a failed awk wrote the file"
+expect "awk fails on a date" 1 bad_awk valid list; contains "awk fails on a date: says so" "cannot check the date"
+# the same, for the awk whose program holds a text: the x- lines, the body, the History line
+mkdir -p "$T/badtext"
+printf '#!/bin/sh\ncase "$*" in *"$FAIL_TEXT"*) exit 2 ;; esac\nexec "%s" "$@"\n' "$(command -v awk)" >"$T/badtext/awk"; chmod +x "$T/badtext/awk"
+printf -- '---\nschema: 1\nsummary: "Text"\nstatus: needs-action\ndue: 2026-12-02\nproject: p\ncreated: 2026-12-02\nx-foo: bar\n---\n\nKeep this.\n' >reminders/2026-12-02-text-abcde2.md
+cp reminders/2026-12-02-text-abcde2.md "$T/before"; n=$(ls reminders | wc -l)
+for text in '/^x-/ { print }' 'fm == 2 { print' '## History['; do
+  for c in 'snooze 2026-12-02-text-abcde2 --days 2' 'done 2026-12-02-text-abcde2' 'cancel 2026-12-02-text-abcde2' 'edit 2026-12-02-text-abcde2 --due 2026-12-09'; do
+    expect "awk fails on '$text': ${c%% *}" 1 env FAIL_TEXT="$text" PATH="$T/badtext:$PATH" "$REMIND" $c
+    contains "awk fails on '$text': ${c%% *}: says so" "nothing was written"
+  done
+done
+cmp -s reminders/2026-12-02-text-abcde2.md "$T/before" && ok || bad "a failed awk dropped the reminder's text"
+expect "awk fails on History: add" 1 env FAIL_TEXT='## History[' PATH="$T/badtext:$PATH" "$REMIND" add x --due today --project p
+same "awk fails on History: nothing is added" "$(ls reminders | wc -l)" "$n"
 
 # ================================================================ W3 snooze, W4 cancel, W5 edit
 add_r "Snooze me" --due 2026-12-01 --project p
