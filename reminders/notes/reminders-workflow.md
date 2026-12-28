@@ -49,7 +49,7 @@ cg remind list                         # open reminders, sorted by due date
 cg remind list --overdue
 cg remind list --project website --by week
 cg remind list --area car --due-before +2w
-cg remind list --status all --json     # every field, plus id, path and overdue_days (and shows_from with a notice)
+cg remind list --status all --json     # every field, plus id, path and overdue_days (and shows_from on an open one with a notice)
 cg remind show <id>                    # the file, and a recurring reminder's next dates
 cg remind today                        # overdue, due today, and what has a notice (--json too)
 cg remind start <id>                   # in a terminal: a new session for this reminder
