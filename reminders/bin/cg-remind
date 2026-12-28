@@ -16,7 +16,7 @@ set -u
 LC_ALL=C
 export LC_ALL
 
-VERSION="0.7.0"
+VERSION="0.8.0"
 US=$'\037'
 
 # Messages can carry file names and values from the workspace: control bytes are shown as '?'.
@@ -784,6 +784,41 @@ check_notice() {
   [ "$ok" = 1 ] || usage_die "--notice: '$1' is not a list of periods before the due date (e.g. 7m,1m: 1-999 and d, w, m or y, separated by commas)"
 }
 
+# kinds_records: reminders/kinds, one "<kind>: <periods>" per line, as records:
+# K, kind, periods; or X, what is wrong (with its line). Nothing when there is no
+# such file. A wrong line's own text is never printed.
+KINDS=reminders/kinds
+kinds_records() {
+  [ -e "$KINDS" ] || [ -L "$KINDS" ] || return 0
+  if [ -L "$KINDS" ] || [ ! -f "$KINDS" ]; then printf 'X%snot a regular file (a symbolic link or special file is never read)\n' "$US"; return 0; fi
+  [ -r "$KINDS" ] || { printf 'X%sthe file can'"'"'t be read\n' "$US"; return 0; }
+  awk -v SEP="$US" "$AWK_LIB"'
+    { sub(/\r$/, "") }
+    /^[ \t]*$/ || /^#/ { next }
+    {
+      c = index($0, ":"); k = substr($0, 1, c - 1); p = substr($0, c + 1)
+      if (c == 0 || k !~ /^[a-z0-9][a-z0-9-]*$/ || p !~ /^[ \t]/) { print "X" SEP "line " NR ": not \"<kind>: <periods>\", e.g. passport: 7m,1m (a kind is a slug: a-z, 0-9 and -)"; next }
+      p = trim(p)
+      if (!notice_ok(p)) print "X" SEP "line " NR ": the periods must be like 7m,1m (1-999 and d, w, m or y, separated by commas)"
+      else if (k in seen) print "X" SEP "line " NR ": the kind is already on line " seen[k]
+      else print "K" SEP k SEP p
+      if (!(k in seen)) seen[k] = NR
+    }' "$KINDS"
+}
+
+# notice_of_kind KIND: the periods of a --kind value, or exit.
+notice_of_kind() {
+  local recs bad all
+  valid_slug "$1" || usage_die "--kind: '$1' is not a slug ([a-z0-9][a-z0-9-]*)"
+  [ -e "$KINDS" ] || [ -L "$KINDS" ] || die "--kind $1: this workspace has no $KINDS; add the file with a line such as \"$1: 7m,1m\", or give --notice"
+  recs=$(kinds_records) || die "cannot read $KINDS (awk failed); nothing was written"
+  bad=$(printf '%s\n' "$recs" | awk -F"$US" '$1 == "X" { print $2; exit }')
+  [ -z "$bad" ] || die "$KINDS: $bad; nothing was written"
+  printf '%s\n' "$recs" | K="$1" awk -F"$US" '$1 == "K" && $2 == ENVIRON["K"] { print $3; f = 1 } END { exit !f }' && return 0
+  all=$(printf '%s\n' "$recs" | awk -F"$US" '$1 == "K" { s = s (s == "" ? "" : ", ") $2 } END { print s }')
+  die "--kind: no kind '$1' in $KINDS (it has: ${all:-none})"
+}
+
 # resolve_date WHAT VALUE: YYYY-MM-DD, today, tomorrow, +Nd or +Nw as a date.
 resolve_date() {
   local what=$1 v=$2 n ok
@@ -1063,12 +1098,13 @@ split_count() {
 
 # ---------------------------------------------------------------- commands
 cmd_add() {
-  local summary="" due="" time="" has_t="" notice="" has_n="" project="" areas="" source="" every="" interval="" on="" day="" rrule="" repeat="" dtstart="" until="" count="" has_end=""
+  local summary="" due="" time="" has_t="" notice="" has_n="" kind="" has_k="" project="" areas="" source="" every="" interval="" on="" day="" rrule="" repeat="" dtstart="" until="" count="" has_end=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --due)         [ "$#" -ge 2 ] || usage_die "--due needs a value"; due=$2; shift 2 ;;
       --time)        [ "$#" -ge 2 ] || usage_die "--time needs a value"; time=$2; has_t=1; shift 2 ;;
       --notice)      [ "$#" -ge 2 ] || usage_die "--notice needs a value"; notice=$2; has_n=1; shift 2 ;;
+      --kind)        [ "$#" -ge 2 ] || usage_die "--kind needs a value"; kind=$2; has_k=1; shift 2 ;;
       --project|-p)  [ "$#" -ge 2 ] || usage_die "--project needs a value"; project=$2; shift 2 ;;
       --area|-a)     [ "$#" -ge 2 ] || usage_die "--area needs a value"; valid_slug "$2" || usage_die "areas: '$2' is not a slug ([a-z0-9][a-z0-9-]*)"; areas="$areas${areas:+,}$2"; shift 2 ;;
       --source)      [ "$#" -ge 2 ] || usage_die "--source needs a value"; source=$2; shift 2 ;;
@@ -1094,6 +1130,7 @@ cmd_add() {
   due=$(resolve_date --due "$due") || exit $?
   [ -z "$has_t" ] || time=$(read_time "$time") || exit $?
   [ -z "$has_n" ] || check_notice "$notice"
+  [ -z "$has_k" ] || { [ -z "$has_n" ] || usage_die "give --notice or --kind, not both"; notice=$(notice_of_kind "$kind") || exit $?; }
   R_RRULE=$(build_rule "$every" "$interval" "$on" "$day" "$rrule") || exit $?
   case "$has_end" in *u*c*|*c*u*) usage_die "give --until or --count, not both" ;; esac
   split_count "$R_RRULE" "$has_end"
@@ -1256,13 +1293,14 @@ cmd_edit() {
   local want="" changed="" v
   local set_summary="" set_due="" set_project="" set_areas="" set_source="" every="" interval="" on="" day="" rrule=""
   local set_repeat="" set_dtstart="" no_rrule="" has_s=0 has_d=0 has_p=0 has_a=0 has_src=0 has_rep=0 has_dts=0
-  local until="" count="" has_end="" set_time="" has_t="" set_notice="" has_n=""
+  local until="" count="" has_end="" set_time="" has_t="" set_notice="" has_n="" kind="" has_k=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --summary)     [ "$#" -ge 2 ] || usage_die "--summary needs a value"; set_summary=$2; has_s=1; shift 2 ;;
       --due)         [ "$#" -ge 2 ] || usage_die "--due needs a value"; set_due=$2; has_d=1; shift 2 ;;
       --time)        [ "$#" -ge 2 ] || usage_die "--time needs a value"; set_time=$2; has_t=1; shift 2 ;;
       --notice)      [ "$#" -ge 2 ] || usage_die "--notice needs a value"; set_notice=$2; has_n=1; shift 2 ;;
+      --kind)        [ "$#" -ge 2 ] || usage_die "--kind needs a value"; kind=$2; has_k=1; shift 2 ;;
       --project|-p)  [ "$#" -ge 2 ] || usage_die "--project needs a value"; set_project=$2; has_p=1; shift 2 ;;
       --area|-a)     [ "$#" -ge 2 ] || usage_die "--area needs a value"
                      if [ -n "$2" ]; then valid_slug "$2" || usage_die "areas: '$2' is not a slug ([a-z0-9][a-z0-9-]*)"; set_areas="$set_areas${set_areas:+,}$2"; fi
@@ -1289,8 +1327,8 @@ cmd_edit() {
   split_count "$newrule" "$has_end"
   newrule=$RULE_BASE
   [ -z "$no_rrule" ] || [ -z "$newrule$set_repeat$set_dtstart$has_end" ] || usage_die "--no-rrule can't be combined with a new rule, --repeat-from, --dtstart, --until or --count"
-  [ "$has_s$has_d$has_p$has_a$has_src$has_rep$has_dts" != 0000000 ] || [ -n "$newrule$no_rrule$has_end$has_t$has_n" ] ||
-    usage_die "edit: nothing to change (give --summary, --due, --time, --notice, --project, --area, --source, a rule, --repeat-from, --dtstart, --until, --count or --no-rrule)"
+  [ "$has_s$has_d$has_p$has_a$has_src$has_rep$has_dts" != 0000000 ] || [ -n "$newrule$no_rrule$has_end$has_t$has_n$has_k" ] ||
+    usage_die "edit: nothing to change (give --summary, --due, --time, --notice, --kind, --project, --area, --source, a rule, --repeat-from, --dtstart, --until, --count or --no-rrule)"
   case "$has_end" in
     *u*) [ -z "$until" ] || until=$(resolve_date --until "$until") || exit $? ;;
     *c*) check_count "$count" ;;
@@ -1300,6 +1338,7 @@ cmd_edit() {
   [ "$has_d" = 0 ] || { set_due=$(resolve_date --due "$set_due") || exit $?; }
   [ -z "$set_time" ] || set_time=$(read_time "$set_time") || exit $?
   [ -z "$set_notice" ] || check_notice "$set_notice"
+  [ -z "$has_k" ] || { [ -z "$has_n" ] || usage_die "give --notice or --kind, not both"; set_notice=$(notice_of_kind "$kind") || exit $?; has_n=1; }
   [ "$has_dts" = 0 ] || { set_dtstart=$(resolve_date --dtstart "$set_dtstart") || exit $?; }
   [ "$has_p" = 0 ] || [ -z "$set_project" ] || valid_slug "$set_project" || usage_die "project: '$set_project' is not a slug ([a-z0-9][a-z0-9-]*)"
   case "$set_repeat" in ''|schedule|completion) ;; *) usage_die "--repeat-from must be schedule or completion" ;; esac
@@ -1526,7 +1565,7 @@ cmd_lint() {
       *) usage_die "lint: unknown argument $1" ;;
     esac
   done
-  local out nerr nfiles warns="" nwarn=0
+  local out nerr nfiles warns="" nwarn=0 kinds="" nkinds=0
   if [ -n "$staged" ]; then
     local listing names quoted batch
     listing=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=AMT -- reminders/ 2>/dev/null) ||
@@ -1550,6 +1589,9 @@ $(session_files)
 EOF
     out=$(validate_set "" ${files[@]+"${files[@]}"}) || die "cannot read the reminders (awk failed)"
     nfiles=${#files[@]}
+    kinds=$(kinds_records) || die "cannot read $KINDS (awk failed)"
+    kinds=$(printf '%s\n' "$kinds" | K="$KINDS" awk -F"$US" '$1 == "X" { print ENVIRON["K"] ": " $2 }')
+    [ -z "$kinds" ] || nkinds=$(printf '%s\n' "$kinds" | grep -c .)
     if [ -d projects ]; then
       local todos=()
       for f in projects/*/todo.md; do [ -f "$f" ] && [ ! -L "$f" ] && todos+=("$f"); done
@@ -1567,6 +1609,11 @@ $dups"
   printf '%s\n' "$out" | awk -F"$US" '$1 == "X" { printf "%s: %s: %s\n", $4, $5, $6 }' | noctl
   if [ -n "$warns" ]; then
     printf '%s\n' "$warns" | sed "s/: open todo/: warning: open todo/" | noctl
+  fi
+  if [ "$nkinds" -gt 0 ]; then
+    printf '%s\n' "$kinds"
+    printf 'cg remind lint: %d error(s) in %s\n' "$nkinds" "$KINDS" >&2
+    [ "$nerr" -gt 0 ] || return 1
   fi
   if [ "$nerr" -gt 0 ]; then
     if [ -n "$staged" ]; then
@@ -2165,8 +2212,8 @@ cg remind, which validates it and writes nothing when the result is invalid.
 Reading commands show the landed state with this session's own changes on top.
 
 Usage:
-  cg remind add <summary> --due <date> [--time HH:MM] [--notice 7m,1m]
-                (--project <slug> | --area <slug>...)
+  cg remind add <summary> --due <date> [--time HH:MM]
+                [--notice 7m,1m | --kind <kind>] (--project <slug> | --area <slug>...)
                 [--source <url or path>]
                 [--every day|week|month|year [--interval N] [--on MO,TU,…|1MO,-1FR]
                  [--day N[,N…]] | --rrule <rule>]
@@ -2176,7 +2223,8 @@ Usage:
   cg remind snooze <id> (--to <date> | --days N | --next)
   cg remind cancel <id> [--reason <text>]
   cg remind edit <id> [--summary <s>] [--due <date>] [--time HH:MM]
-                [--notice 7m,1m] [--project <slug>] [--area <slug>...] [--source <s>]
+                [--notice 7m,1m | --kind <kind>] [--project <slug>]
+                [--area <slug>...] [--source <s>]
                 [--every … | --rrule <rule> | --no-rrule]
                 [--until <date> | --count N]
                 [--repeat-from schedule|completion] [--dtstart <date>]
@@ -2207,6 +2255,11 @@ more periods (Nd, Nw, Nm, Ny): it then shows every day as "due in Nd" until it i
 done or snoozed. snooze --next hides it until its next notice, or its due date;
 a snooze never moves the due date of a reminder with a notice. edit --notice ""
 removes it.
+
+--kind takes the periods from the workspace's file reminders/kinds, edited by
+hand: one "<kind>: <periods>" per line, such as "passport: 7m,1m"; blank lines and
+lines starting with # are ignored. The periods are copied into the reminder, so a
+later change of the file changes no existing one. lint checks the file.
 
 --until is the last day a series may fall on, --count N ends it with its Nth
 occurrence from the due date on (stored as that date); edit --until "" removes

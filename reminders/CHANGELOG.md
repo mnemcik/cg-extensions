@@ -1,11 +1,15 @@
 # Changelog
 
+## 0.8.0
+
+- **Added:** the workspace's own kinds of deadline: an optional file `reminders/kinds`, edited by hand, with one `<kind>: <periods>` per line (`passport: 7m,1m`), and `--kind <kind>` in `cg remind add` and `edit`, which sets the notice to the periods of that kind. They are copied, so a later change of the file changes no existing reminder. `cg remind lint` checks the file; the pre-commit check doesn't.
+
 ## 0.7.0
 
 - **Added:** a notice before a deadline: `--notice 7m,1m` in `cg remind add` and `edit` (`edit --notice ""` removes it), stored as `notice`. `due` stays the real deadline; the reminder shows from the longest period before it, as `due in Nd`, every day until it is done or snoozed, in `today`, the session agenda (counted apart, `2 coming up`) and the day's notification. `list` shows `[shows from <date>]` while it is quiet, and `--json` gives `notice`, `snoozed-until` and `shows_from`.
 - **Added:** `cg remind snooze <id> --next` hides such a reminder until its next notice, or its due date. Any snooze of a reminder with a notice is stored as `snoozed-until` and leaves `due` alone; without a notice, snooze moves `due` as before.
 - **Changed:** the notify payload, still version 1: in a workspace that uses `--notice`, the day's notice also has reminders whose `due` is after `date`, with `due_in_days`. A notifier written elsewhere that calls every item with `overdue_days` 0 "due today" has to look at it.
-- **Changed:** when a reminder was changed in the landed state, the refusal of `done`, `snooze`, `edit` and `cancel` leaves out a date that isn't a real date there.
+- **Changed:** when a reminder was changed in the landed state, the refusal of `done`, `snooze`, `edit` and `cancel` leaves out a date that isn't exactly one real date there, and the snooze date together with the due date.
 - **Compatibility:** existing reminders are unaffected. A version before 0.7.0 treats a reminder with a notice as invalid: it leaves it out, says so (the session agenda only when something else is due), and refuses to commit it.
 
 ## 0.6.0

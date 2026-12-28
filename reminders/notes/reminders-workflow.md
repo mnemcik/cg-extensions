@@ -45,6 +45,7 @@ cg remind add "Change the filter" --due 2027-03-01 --project garden --every mont
 cg remind add "Read the meter" --due 2026-12-07 --area home --every day --count 7
 cg remind add "Evening reading" --due today --time 19:00 --project health --every day
 cg remind add "Renew the passport" --due 2031-11-30 --project documents --notice 7m,1m
+cg remind add "Renew the passport" --due 2031-11-30 --project documents --kind passport
 cg remind list                         # open reminders, sorted by due date
 cg remind list --overdue
 cg remind list --project website --by week
@@ -70,6 +71,16 @@ Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and 
 
 - **Finished:** `cg remind done <id>`, whenever that is. No later notice comes.
 - **Seen, not now:** `cg remind snooze <id> --next` quiets it until its next notice, or its due date when none is left; `--to` and `--days` work too. None of them moves `due`.
+
+**Kinds.** The usual periods of this workspace are in `reminders/kinds`, one `<kind>: <periods>` per line (lines starting with `#` are comments), for example:
+
+```text
+passport: 7m,1m
+vehicle-inspection: 2m,2w
+api-key: 2w,3d
+```
+
+For the deadline of a document, a contract or a credential, use `--kind <kind>` instead of `--notice`. When its kind is missing, propose a line for the file to the user, and add it once they agree; don't make up periods. The periods are copied into the reminder, so a later change of the file changes no existing one. `cg remind lint` checks the file.
 
 A notice nobody answers is also in every day's push to the phone, so quiet it with `cg remind snooze <id> --next` once the user has seen it and says so, and land that change. `cg remind edit <id> --notice ""` removes the notice. A recurring reminder gets the same notice before each occurrence.
 

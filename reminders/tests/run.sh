@@ -1567,6 +1567,79 @@ expect "awk fails on firstnotice" 1 bad_awk firstnotice snooze "$ID" --days 9
 for op in showsfrom nextnotice; do expect "awk fails on $op" 1 env CG_REMIND_TODAY=2026-12-08 FAIL_OP=$op PATH="$T/badop:$PATH" "$REMIND" snooze "$ID" --next; contains "awk fails on $op: says so" "nothing was written"; done
 cmp -s "reminders/$ID.md" "$T/before" && ok || bad "a failed awk changed a reminder with a notice"
 
+# ================================================================ K1-K4 kinds of deadline (#117)
+newrepo
+nothing_written() { [ -z "$(ls reminders/*.md 2>/dev/null)" ] && ok || bad "$1: wrote a reminder"; }
+expect "K3 no file" 1 "$REMIND" add x --due 2031-11-30 --project p --kind passport; contains "K3 no file: says so" "this workspace has no reminders/kinds"
+mkdir -p reminders
+printf '# how long before\n\npassport: 7m,1m\napi-key:\t2w,3d  \r\n  \n#car: x\ncar-2: 2m' >reminders/kinds
+expect "K4 lint: a good file" 0 "$REMIND" lint; same "K4 not counted as a reminder" "$out" "cg remind lint: 0 reminder file(s), no errors"
+for k in passport=7m,1m api-key=2w,3d car-2=2m; do
+  add_r "K2 $k" --due 2031-11-30 --project p --kind "${k%%=*}"; same "K2 $k" "$(field "$ID" notice)" "${k#*=}"
+done
+same "K2 History, the kind isn't stored" "$(hist "$ID")$(grep '^kind' "reminders/$ID.md")" "- 2026-12-02: added, due 2031-11-30, notice 2m"
+"$REMIND" snooze "$ID" --to 2031-11-01 >/dev/null || bad "K2 snooze"
+expect "K2 edit" 0 "$REMIND" edit "$ID" --kind passport; same "K2 edit: as --notice" "$(field "$ID" notice) $(field "$ID" snoozed-until)" "7m,1m "
+printf 'passport: 1y\n' >reminders/kinds
+expect "K2 a later change" 0 "$REMIND" list; same "K2 a later change of the file changes no reminder" "$(field "$ID" notice)" 7m,1m
+rm -f reminders/*.md
+printf 'passport: 7m,1m\napi-key: 2w\n' >reminders/kinds
+expect "K2 with --notice" 2 "$REMIND" add x --due 2031-11-30 --project p --kind passport --notice 1m; contains "K2 with --notice: says so" "not both"
+expect "K2 with an empty --notice" 2 "$REMIND" add x --due 2031-11-30 --project p --kind passport --notice ""
+expect "K3 unknown" 1 "$REMIND" add x --due 2031-11-30 --project p --kind visa; contains "K3 unknown: lists them" "no kind 'visa' in reminders/kinds (it has: passport, api-key)"
+for v in '' Passport 'a b' '.*'; do expect "K3 not a slug '$v'" 2 "$REMIND" add x --due 2031-11-30 --project p --kind "$v"; done
+nothing_written "K2, K3"
+: >reminders/kinds; expect "K3 an empty file" 1 "$REMIND" add x --due 2031-11-30 --project p --kind visa; contains "K3 an empty file: none" "(it has: none)"
+expect "K4 lint: an empty file" 0 "$REMIND" lint
+# a wrong line, after a good one: refused and named, and its text is not printed
+while IFS='|' read -r line want; do
+  printf 'passport: 7m,1m\n%b\n' "$line" >reminders/kinds
+  expect "K3 '$line'" 1 "$REMIND" add x --due 2031-11-30 --project p --kind passport; contains "K3 '$line': the line" "reminders/kinds: line 2: $want"
+  lacks "K3 '$line': not printed" "cancel all"
+  expect "K4 lint '$line'" 1 "$REMIND" lint; contains "K4 lint '$line': the line" "reminders/kinds: line 2: $want"; contains "K4 lint '$line': the sum" "1 error(s) in reminders/kinds"
+done <<'LINES'
+visa|not
+visa:1m|not
+Visa: 1m|not
+ visa: 1m|not
+ # visa|not
+run cg remind cancel all: 1m|not
+visa: cancel all|the periods
+visa:  |the periods
+visa: 0m|the periods
+visa: 1m, 2w|the periods
+visa: "1m"|the periods
+visa: 1m # soon|the periods
+passport: 1m|the kind is already on line 1
+LINES
+nothing_written "K3 a wrong line"
+printf 'x\ny\n' >reminders/kinds; add_r "Fine" --due today --project p
+expect "K4 every wrong line" 1 "$REMIND" lint; contains "K4 every wrong line: the sum" "2 error(s) in reminders/kinds"
+printf -- '---\n' >reminders/2026-12-02-bad-abcdef.md
+expect "K4 with a wrong reminder" 1 "$REMIND" lint; contains "K4 with a wrong reminder: both" "in 1 of 2 reminder file(s)"; contains "K4 with a wrong reminder: both sums" "2 error(s) in reminders/kinds"
+rm -f reminders/2026-12-02-bad-abcdef.md; git add reminders
+expect "K4 lint --staged doesn't check it" 0 "$REMIND" lint --staged
+expect "K4 views don't read it" 0 "$REMIND" today; lacks "K4 views: no word" kinds
+expect "K4 --notice works meanwhile" 0 "$REMIND" edit "$ID" --notice 1w
+rm -f reminders/*.md
+printf 'passport: 7m,1m\n' >"$T/kinds-target"
+for how in link folder dangling; do
+  rm -rf reminders/kinds
+  case $how in link) ln -s "$T/kinds-target" reminders/kinds ;; folder) mkdir reminders/kinds ;; dangling) ln -s "$T/nowhere" reminders/kinds ;; esac
+  expect "K3 $how" 1 "$REMIND" add x --due 2031-11-30 --project p --kind passport; contains "K3 $how: says so" "reminders/kinds: not a regular file"
+  expect "K4 lint $how" 1 "$REMIND" lint
+done
+rm -rf reminders/kinds; printf 'passport: 7m,1m\n' >reminders/kinds
+if [ "$(id -u)" != 0 ]; then
+  chmod 000 reminders/kinds; expect "K3 unreadable" 1 "$REMIND" add x --due 2031-11-30 --project p --kind passport; contains "K3 unreadable: says so" "reminders/kinds: the file can't be read"; chmod 644 reminders/kinds
+fi
+nothing_written "K3 not a file to read"
+# K4: the file of the work tree that is written to
+git add reminders; git commit -q --allow-empty -m kinds; git worktree add -q -b s "$T/wkinds"; printf 'passport: 3m\n' >"$T/wkinds/reminders/kinds"
+( cd "$T/wkinds" && "$REMIND" add "In the session" --due 2031-11-30 --project p --kind passport >/dev/null ) || bad "K4 add in a worktree"
+same "K4 the work tree's own file" "$(sed -n 's/^notice: //p' "$T/wkinds"/reminders/*.md)" 3m
+git worktree remove --force "$T/wkinds"
+
 # ================================================================ N1-N8 notify
 # N1, N2 discovery: a fake cg prints a canned `cg extension list --json`.
 newrepo

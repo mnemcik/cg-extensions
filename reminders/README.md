@@ -39,6 +39,7 @@ cg remind add "Check the backups" --due +1w --area website --every month --day -
 cg remind add "Read the meter" --due 2026-12-07 --area home --every day --count 7   # or --until 2026-12-13
 cg remind add "Evening reading" --due today --time 19:00 --project health --every day
 cg remind add "Renew the passport" --due 2031-11-30 --project documents --notice 7m,1m
+cg remind add "Renew the passport" --due 2031-11-30 --project documents --kind passport   # periods from reminders/kinds
 cg remind list                     # open reminders, sorted by due date
 cg remind list --overdue --by project
 cg remind list --area car --due-before +2w --json
@@ -71,6 +72,17 @@ cg remind done <id>                # finished, whenever that is; no later notice
 ```
 
 `cg remind list` shows every open reminder at its deadline, with `[shows from <date>]` while it is quiet; `--json` gives that day as `shows_from`. `cg remind edit <id> --notice <periods>` sets or changes the notice, and `--notice ""` removes it; a new notice or due date ends a snooze. A notice longer than the time between two occurrences of a series means that the next one can show as soon as this one is done.
+
+**Kinds.** A workspace can keep its usual periods in `reminders/kinds`, a text file you edit by hand and commit like any other: one `<kind>: <periods>` per line. A kind is a slug (`a-z`, `0-9` and `-`); blank lines and lines starting with `#` are ignored.
+
+```text
+# how long before the deadline to start
+passport: 7m,1m
+vehicle-inspection: 2m,2w
+api-key: 2w,3d
+```
+
+`--kind passport` in `add` or `edit` then does what `--notice 7m,1m` does. The periods are copied and the kind isn't stored, so a later change of the file changes no existing reminder. An unknown kind is refused with the list of kinds there are, and so is every `--kind` while the file has a wrong or repeated line, or is a link; the message names the line. `cg remind` reads the file in the work tree it writes to, so a kind added in another session is there once that has landed and this work tree has it. `cg remind lint` checks the file; the `pre-commit` hook doesn't, because a wrong line can't damage a reminder.
 
 **A reminder whose `due` was set early by hand** gets its real deadline back with one command: `cg remind edit <id> --due <deadline> --notice 7m`. For a recurring one, cancel it and add it again with the deadline and the notice, because its rule, its start and its end all hold the early dates.
 

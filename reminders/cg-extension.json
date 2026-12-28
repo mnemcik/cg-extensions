@@ -1,7 +1,7 @@
 {
   "manifest": 2,
   "name": "reminders",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Dated reminders in the workspace, one-off or recurring, with an optional notice before a deadline: one schema-checked file per reminder (iCalendar VTODO field names), written only through cg remind, with filtered and grouped views of the landed state plus the session's own changes, an agenda of what is due shown when a session starts, a command that opens a session for one reminder, and the day's due list, and prompts at a reminder's time, handed to a notifier extension when one is installed; a pre-commit lint keeps invalid files out",
   "contributes": {
     "claude-md-sections": [
@@ -9,7 +9,7 @@
     ],
     "notes": [
       { "src": "notes/reminders-workflow.md", "dest": "notes/reminders-workflow.md",
-        "index": "reminder fields, cg remind commands, recurrence and snooze rules, a notice before a deadline, how views read the landed state, the session agenda and CG_REMIND_SESSION, cg remind start, notifications through a notifier extension, and moving dated todo lines into reminders" }
+        "index": "reminder fields, cg remind commands, recurrence and snooze rules, a notice before a deadline and the workspace's kinds of deadline, how views read the landed state, the session agenda and CG_REMIND_SESSION, cg remind start, notifications through a notifier extension, and moving dated todo lines into reminders" }
     ],
     "hooks": [
       { "event": "SessionStart", "matcher": "startup", "wrapper": "hooks/reminders-session.sh", "command": "cg remind session-start" }
