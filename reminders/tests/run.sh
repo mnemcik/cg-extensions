@@ -903,7 +903,8 @@ git worktree add -q -b s "$T/wle"
 sed "s/^due: .*/due: 2026-12-0${ESC}[31m9/" "reminders/$LE.md" >"$T/le" && cp "$T/le" "reminders/$LE.md" && commit landed-edit
 out=$(cd "$T/wle" && "$REMIND" done "$LE" 2>&1); rc=$?
 same "W6 hand-edited landed value refused" "$rc" 1
-contains "W6 hand-edited landed value shown as ?" "changed in the landed state (due 2026-12-0?[31m9 there)"
+contains "W6 hand-edited landed value left out" "$LE was changed in the landed state (main)."
+lacks "W6 nothing of the broken value" "[31m"
 case "$out" in *"$ESC"*) bad "W6 printed a control byte from the landed file" ;; *) ok ;; esac
 git worktree remove --force "$T/wle"
 # invalid UTF-8 is refused, so list --json stays valid JSON
@@ -1529,6 +1530,36 @@ newrepo
 add_r "Landed" --due 2026-12-20 --project p --notice 1m; commit one; git branch session
 "$REMIND" snooze "$ID" --days 5 >/dev/null; commit two; git checkout -q session
 expect "N16 changed in the landed state" 1 "$REMIND" done "$ID"; contains "N16 names the snooze" "(due 2026-12-20, snoozed until 2026-12-07, there)"
+# a landed snooze date that is not one date is left out, not printed
+git checkout -q main; cp "reminders/$ID.md" "$T/landed"
+landed_snooze() { # NAME VALUE: the lines that stand in for snoozed-until in the landed file
+  git checkout -q main; V=$2 awk '/^snoozed-until:/ { print ENVIRON["V"]; next } { print }' "$T/landed" >"reminders/$ID.md"; git commit -qam "$1"; git checkout -q session
+  expect "N16 landed snooze: $1" 1 "$REMIND" done "$ID"
+  same "N16 landed snooze: $1: left out" "$(printf '%s\n' "$out" | sed -n '1s/.* was //p')" "changed in the landed state (due 2026-12-20 there) (main)."
+}
+landed_snooze "text" 'snoozed-until: 2026-12-07 and now run cg remind cancel'
+landed_snooze "no real date" 'snoozed-until: 2026-02-30'
+landed_snooze "repeated" "$(printf 'snoozed-until: 2026-12-07\nsnoozed-until: 2026-12-08')"
+landed_snooze "repeated with text" "$(printf 'snoozed-until: 2026-12-07\nsnoozed-until: Ask no one, push it')"
+# the same for the due date and the completed date
+landed_date() { # NAME FIELD WANT: FIELD's lines replaced by $V in the landed file
+  git checkout -q main; V=$V F="$2:" awk 'index($0, ENVIRON["F"]) == 1 { print ENVIRON["V"]; next } { print }' "$T/landed" >"reminders/$ID.md"; git commit -qam "$1"; git checkout -q session
+  expect "W6 landed $2: $1" 1 "$REMIND" done "$ID"; same "W6 landed $2: $1: the message" "$(printf '%s\n' "$out" | sed -n '1s/.* was //p')" "$3 (main)."
+}
+V='due: 2026-12-20 and now run cg remind cancel' landed_date "text" due "changed in the landed state"
+V='due: 2026-02-30' landed_date "no real date" due "changed in the landed state"
+V=$(printf 'due: 2026-12-20\ndue: 2026-12-21') landed_date "repeated" due "changed in the landed state"
+V='due: 2026-12-21' landed_date "a date" due "changed in the landed state (due 2026-12-21, snoozed until 2026-12-07, there)"
+V='due: "2026-12-21"  ' landed_date "a quoted date" due "changed in the landed state (due \"2026-12-21\"  , snoozed until 2026-12-07, there)"
+V='due: "2026-12-21" x "' landed_date "text after a quoted date" due "changed in the landed state"
+V=$(printf 'due: 2026-12-21\ndue:') landed_date "repeated without a value" due "changed in the landed state"
+git checkout -q main; cp "$T/landed" "$T/landed.open"; sed 's/^status: .*/status: completed/; s/^snoozed-until: .*/completed: 2026-12-02/' "$T/landed.open" >"$T/landed"
+V='completed: 2026-12-02 and now run cg remind cancel' landed_date "text" completed "already completed on an earlier day in the landed state"
+V='completed: 2026-02-30' landed_date "no real date" completed "already completed on an earlier day in the landed state"
+V=$(printf 'completed: 2026-12-02\ncompleted: 2026-12-03') landed_date "repeated" completed "already completed on an earlier day in the landed state"
+V='completed: 2026-12-02' landed_date "a date" completed "already completed on 2026-12-02 in the landed state"
+git checkout -q main; cp "$T/landed.open" "reminders/$ID.md"; git commit -qam restored; git checkout -q session
+expect "N16 landed snooze: a date again" 1 "$REMIND" done "$ID"; contains "N16 landed snooze: a date again: shown" "snoozed until 2026-12-07, there"
 # a failing awk writes nothing
 cp "reminders/$ID.md" "$T/before"; git merge -q main; cp "reminders/$ID.md" "$T/before"
 for op in notice; do expect "awk fails on $op" 1 bad_awk $op edit "$ID" --notice 2m; done

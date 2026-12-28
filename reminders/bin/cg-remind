@@ -936,6 +936,16 @@ $errs"
   mv -f "$tmp" "$target" || { rm -f "$tmp"; die "cannot replace $target"; }
 }
 
+# landed_date BLOB FIELD: FIELD of a landed reminder as it is written there, when it
+# is exactly one real date (quotes and spaces around it allowed), else nothing.
+landed_date() {
+  git cat-file blob "$1" 2>/dev/null | F="$2:" awk "$AWK_LIB"'
+    { sub(/\r$/, "") }
+    NR > 1 && /^---/ { exit }
+    index($0, ENVIRON["F"]) == 1 { n++; v = substr($0, length(ENVIRON["F"]) + 1); sub(/^[ \t]*/, "", v) }
+    END { d = trim(v); if (d ~ /^".*"$/) d = substr(d, 2, length(d) - 2); if (n == 1 && isdate(d)) print v }'
+}
+
 # landed_check ID: W6. Refuse when the landed ref's version of the reminder
 # differs from the version this session tree's change started from.
 landed_check() {
@@ -948,9 +958,7 @@ landed_check() {
   elif [ -z "$b" ]; then what="added in the landed state after this worktree started"
   else
     st=$(git cat-file blob "$l" 2>/dev/null | awk '{ sub(/\r$/, "") } NR > 1 && /^---/ { exit } /^status:/ { sub(/^status:[ \t]*/, ""); print }')
-    cd=$(git cat-file blob "$l" 2>/dev/null | awk '{ sub(/\r$/, "") } NR > 1 && /^---/ { exit } /^completed:/ { sub(/^completed:[ \t]*/, ""); print }')
-    du=$(git cat-file blob "$l" 2>/dev/null | awk '{ sub(/\r$/, "") } NR > 1 && /^---/ { exit } /^due:/ { sub(/^due:[ \t]*/, ""); print }')
-    sn=$(git cat-file blob "$l" 2>/dev/null | awk '{ sub(/\r$/, "") } NR > 1 && /^---/ { exit } /^snoozed-until:/ { sub(/^snoozed-until:[ \t]*/, ""); print }')
+    cd=$(landed_date "$l" completed) du=$(landed_date "$l" due) sn=$(landed_date "$l" snoozed-until)
     case "$st" in
       completed) what="already completed on ${cd:-an earlier day} in the landed state" ;;
       cancelled) what="already cancelled in the landed state" ;;

@@ -9,7 +9,9 @@ Size **M** (plan: [plan.md](plan.md)). Reasons and related issues: [analysis.md]
 ## Compatibility
 
 - **C1** `schema` stays `1`. Every file that is valid today stays valid, means the same and is never rewritten for this. In
-  a workspace without `notice`, no output changes.
+  a workspace without `notice`, no output changes. One exception, agreed on
+  [PR 133](https://github.com/mnemcik/cg-extensions/pull/133#issuecomment-8160418747): in the refusal for a reminder that
+  changed in the landed state, a landed date that isn't exactly one real date is left out.
 - **C2** A version before this one treats a file with `notice` as invalid: views leave it out and count it as skipped, and
   its lint refuses a commit that stages it. The session agenda is silent about it when nothing else is due. The README says
   to update every machine first, and why.
@@ -100,7 +102,9 @@ Size **M** (plan: [plan.md](plan.md)). Reasons and related issues: [analysis.md]
 
 ## Acceptance criteria
 
-1. The whole test suite of 0.6.0 passes unchanged, and output without `notice` is the same byte for byte (C1).
+1. The whole test suite of 0.6.0 passes unchanged, and output without `notice` is the same byte for byte (C1), except
+   for C1's exception: the one line that expects a landed date broken by hand changes, and for every valid reminder the
+   message stays the same.
 2. The published schema and `cg remind lint` agree on new valid and invalid fixtures for `notice` and `snoozed-until`.
 3. With `--due 2031-11-30 --notice 7m,1m`: nothing on 2031-04-29; `due in 214d` on 2031-04-30; after `snooze --next`,
    nothing until 2031-10-30, then `due in 31d`; `due today` on the day and `overdue 1d` after it. `due` never changes
