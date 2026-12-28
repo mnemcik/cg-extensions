@@ -13,8 +13,10 @@ updated by a pull request there.
 3. `--notice` in `add` and `edit`; `snooze` with `--next`; `done` and `cancel` (N5-N11).
 4. `list`, `today`, the agenda, `--json`, `cg remind start` (N12-N16), with a comparison of the output without `notice`
    against 0.6.0.
-5. The day's notice (N17-N19), the contract in the README, a notifier test with such a payload, and the notifier README's
-   wording where it says "due today".
+5. The day's notice (N17-N19), the contract in the README, and a notifier test with such a payload.
+6. Texts that would become wrong: "due today" in the notifier's README and Home Assistant example (`notifier` 0.1.2, no
+   code change), and the README's advice to look at a later day with `list --due-before` (now `CG_REMIND_TODAY=<date> cg
+   remind today`).
 
 ## PR 2: kinds (`reminders` 0.8.0)
 

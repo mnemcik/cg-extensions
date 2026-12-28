@@ -15,7 +15,7 @@ session works out the lead time again.
 - `due` decides everything: `today`, the session agenda and `cg remind notify` take what has `due` on or before the day
   (`due_rows`, `NOTIFY_PROG`), and overdue is counted from it.
 - `snooze` moves `due`. On a series it keeps the original date in `recurrence-id`, so the series doesn't shift. On a
-  one-off the original date is lost. **So a snooze today would destroy the very deadline this item wants to keep.**
+  one-off the original date stays only as a History line. **So a snooze today would destroy the very deadline this item wants to keep.**
 - The notifier counts `cg remind today --json` for its sign of life and sends what `cg remind notify` gives it. Both
   have to include the same reminders, or a monitor warns about a push that never came.
 - An unknown field makes a file invalid: an older version leaves the reminder out and says so.
@@ -39,6 +39,7 @@ date, and overdue is right without a change. Two things the direction leaves ope
 | 2 | Periods in days, weeks, months and years, counted back from `due` | Stored notice dates: wrong after the next occurrence of a series or a changed deadline |
 | 3 | A notice shows every day until it is answered | Only on its day (lost on a day without a session), or always (noise for months) |
 | 4 | A snooze with notice is stored in `snoozed-until` and leaves `due` alone | Moving `due`, as without notice |
+| 3a | An unanswered notice is also in every day's push to the phone, like an overdue reminder | A push only on the notice days: a day the sender is off would lose it, and the number in the sign of life would no longer match what was sent |
 | 5 | One reminder, one `done`: it finishes the item, later notices included | A tick per notice, which would mean "seen", not "done" |
 | 6 | Kinds live in a file of the workspace, `reminders/kinds`; `--kind` copies the periods into the reminder | Looking the kind up at each read: a renamed or removed kind would silently take the notice away from existing reminders, and every view would need a second file from the landed state |
 | 7 | No kinds are shipped, only an example in the note | A built-in list: lead times differ by country and by person |
