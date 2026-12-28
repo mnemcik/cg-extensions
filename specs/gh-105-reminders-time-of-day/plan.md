@@ -1,7 +1,7 @@
 # Plan — #105
 
 Three pull requests from this branch's spec, each on its own branch from `main` after the one before has merged. The first
-carries this folder. PR 1 and 2 say `Refs #105`; PR 3 says `Fixes #105`. Each bumps the manifest version and `VERSION`,
+carries this folder. PR 1 and 2 say `Refs #105`, since the issue stays open until the last; PR 3 says `Fixes #105`. Each bumps the manifest version and `VERSION`,
 and updates the CHANGELOG, README, workflow note and `cg remind help`. After each merge, the registry entry's version is
 updated by a pull request there, as for earlier releases.
 
@@ -23,5 +23,6 @@ updated by a pull request there, as for earlier releases.
 
 1. The day's notice: times in `text`, `kind`, `time`, the order (D1, D6).
 2. Prompts and their record (D2-D5, D7, D8).
-3. The interface section of the README; the notifier's README and the comments in its examples (D9).
+3. The interface section of the README (C3); the notifier's README, the comments in its examples, and its line in the
+   repository's README, which says "once a day" (D9).
 4. A notifier test that sends a prompt payload.
