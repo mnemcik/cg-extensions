@@ -34,20 +34,21 @@ Size **M** (plan: [plan.md](plan.md)). Reasons and related issues: [analysis.md]
 
 - **N5** `add` and `edit` take `--notice <periods>`. `edit --notice ""` removes it, and `snoozed-until` with it. A new
   `--notice` or `--due` in `edit` also removes `snoozed-until`, since that answered an earlier notice. Adding a notice to a
-  series that is snoozed without one puts its own date back into `due` (unless `--due` is given), keeps the later date as
-  `snoozed-until` when it is after both that date and today, and drops `recurrence-id`.
+  series that is snoozed without one drops `recurrence-id`. With `--due` in the same command, that date counts and the old
+  snooze is gone. Without it, the date in `recurrence-id` goes back into `due`, and the date it was snoozed to becomes
+  `snoozed-until` when that is after both the restored `due` and today.
 - **N6** `snooze` on a reminder with `notice` sets `snoozed-until` and never changes `due` or `recurrence-id`. `--to` and
   `--days` work as now, also past the deadline; the output names the deadline: `snoozed <id> until 2031-10-30; due
   2031-11-30`.
 - **N7** `snooze --next` hides it until the next notice day after today, or until `due` when no notice day is left. It is
-  refused when `due` isn't after today, and on a reminder without `notice`. It can't be combined with `--to` or `--days`.
+  refused when `due` isn't after today, when the reminder doesn't show yet, and on one without `notice`. It can't be combined with `--to` or `--days`.
 - **N8** A snooze to a day that isn't after the earliest notice day is refused, because the reminder doesn't show before
   that day anyway; the message names it.
 - **N9** `done` finishes the item whenever it is ticked, and no later notice comes. A one-off is completed. A series moves
   `due` to its next occurrence by today's rules, and its notice counts from there. `done` and `cancel` remove
   `snoozed-until`.
-- **N10** A notice longer than the time between two occurrences isn't refused. The next occurrence then shows as soon as
-  this one is ticked, with its own deadline, and `snooze --next` quiets it like any other.
+- **N10** A notice longer than the time between two occurrences isn't refused. When the next occurrence's notice has already
+  begun as this one is ticked, it shows at once, with its own deadline, and `snooze --next` quiets it like any other.
 - **N11** History names a notice that was set or removed, and a snooze as `snoozed until <date>`.
 
 ### Views
@@ -69,8 +70,8 @@ Size **M** (plan: [plan.md](plan.md)). Reasons and related issues: [analysis.md]
 
 - **N17** The day's notice holds what shows on its day, by the same rule as `today`. `title` is `3 reminders for <date> (1
   overdue, 2 coming up)`; each part is left out when it is zero. In `text` such a line starts with `due in Nd`. With
-  `--counts`, `text` is `3 due, 1 overdue, 2 coming up`, where `N due` counts all but the coming ones; parts that are zero
-  are left out (`2 coming up`). A notice that nobody has answered is in every day's notice, like an overdue reminder.
+  `--counts`, `text` for that same notice is `1 due, 1 overdue, 2 coming up`: `N due` counts the overdue ones too, as now,
+  and not the coming ones. Parts that are zero are left out (`2 coming up`). A notice that nobody has answered is in every day's notice, like an overdue reminder.
 - **N18** Each item of such a reminder has `"due_in_days": N`; items due or overdue don't have the field. `overdue_days` is
   0 for it.
 - **N19** A prompt at a time never goes out for a reminder before its deadline, nor for one snoozed past the day. One whose
@@ -92,9 +93,9 @@ Size **M** (plan: [plan.md](plan.md)). Reasons and related issues: [analysis.md]
 ## Not in this item
 
 - Notice in hours, or at a time of day.
-- Changing existing reminders. The README shows the command that moves an early `due` to the real deadline: `edit <id>
-  --due <deadline> --notice 7m`, and for a series also `--dtstart <deadline>`, because its next dates are counted from
-  there.
+- Changing existing reminders. The README shows how to move an early `due` to the real deadline: for a one-off, `edit <id>
+  --due <deadline> --notice 7m`. For a series, cancel it and add it again with the deadline and the notice, because its
+  rule, its start and its end all hold the early dates.
 - Lapsing (#115), seasons (#118), the layout of the agenda (#116).
 
 ## Acceptance criteria
@@ -107,9 +108,8 @@ Size **M** (plan: [plan.md](plan.md)). Reasons and related issues: [analysis.md]
 4. Month ends, leap days, a year back and an early year give the days N3 names.
 5. `today`, `today --json`, the agenda and the day's notice hold the same reminders on each day of criterion 3 (N12, N17).
 6. A yearly series with `2m`: ticked early it moves on by one year and is quiet until two months before, also with
-   `repeat-from: completion`; a monthly one with `2m` shows its next occurrence at once (N9, N10). A snoozed series that
-   gets a notice has its own date back, and ticking it gives the occurrence after that one (N5). A series moved with
-   `--due`, `--dtstart` and `--notice` keeps the new deadline in later years.
+   `repeat-from: completion`; a monthly one with `2m`, ticked on its deadline, shows its next occurrence at once (N9, N10). A snoozed series that
+   gets a notice has its own date back, and ticking it gives the occurrence after that one (N5).
 7. Every refusal writes nothing and names its reason (N1, N7, N8, K2, K3).
 8. A reminder with a time and a notice is prompted on its deadline, on no day before, and on the day a snooze past the
    deadline ends (N19).
