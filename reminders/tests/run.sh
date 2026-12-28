@@ -1692,6 +1692,7 @@ PY
     same "D3 the notice covers what has come" "$(cat "$REC")" "$M 07:30"
     case "$(ls -l "$REC")" in -rw-------*) ok ;; *) bad "D4 the record isn't private: $(ls -l "$REC")" ;; esac
     quiet "D2 nothing has come since" 18:59
+    quiet "D8 a run that started before midnight and asks after it" 00:01
     expect "D2 the first time" 0 at 19:00
     same "D6 says so" "$out" "sent a prompt for 2026-12-02 to phone (1 reminder at 19:00)"
     if command -v python3 >/dev/null 2>&1; then

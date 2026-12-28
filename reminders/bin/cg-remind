@@ -1938,7 +1938,6 @@ send_payload() {
   SEND_PG="" SEND_WD=""
 }
 
-# cg remind notify [--date D] [--force] [--counts] (N1-N8)
 # check_prompted FILE: the record of what was prompted on a day is a regular file
 # of the user's own that can be read and written, or not there.
 check_prompted() {
@@ -1955,6 +1954,7 @@ add_prompted() {
     printf '%s\n' "$2" >>"$1" ) 2>/dev/null
 }
 
+# cg remind notify [--date D] [--force] [--counts] (N1-N8, D1-D8)
 cmd_notify() {
   local day="" dayset="" force="" counts=""
   while [ "$#" -gt 0 ]; do

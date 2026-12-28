@@ -202,7 +202,7 @@ tail -F ~/Library/Logs/cg-notify.log   # Ctrl-C when the run has reported
 
 ## Prompts at a time
 
-A reminder with a time of day (`cg remind add … --time 19:00`) is in the day's notice, and is sent once more, on its own, when its time has come. This needs `reminders` 0.6.0 or later, and nothing here has to be set.
+A reminder with a time of day (`cg remind add … --time 19:00`) is in the day's notice, and is sent again in a prompt when its time has come. There is no prompt for a time that had already come when the notice was sent, nor for an overdue one-off reminder or an overdue series that counts from completion: those are only in the notice. This needs `reminders` 0.6.0 or later, and nothing here has to be set.
 
 **A prompt comes with the first run after its time.** With the hourly examples that is up to an hour late, and a time after the last run (21:00) gets no prompt. For closer times, run every 5 minutes from 07:00 to 23:55:
 
