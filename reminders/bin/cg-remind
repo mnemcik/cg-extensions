@@ -16,7 +16,7 @@ set -u
 LC_ALL=C
 export LC_ALL
 
-VERSION="0.4.0"
+VERSION="0.5.0"
 US=$'\037'
 
 # Messages can carry file names and values from the workspace: control bytes are shown as '?'.
@@ -251,7 +251,7 @@ calc() {
 # ---------------------------------------------------------------- the validator
 # Reads reminder files and prints one line per file (fields separated by \037):
 #   V id origin path status due project areas rrule dtstart repeat-from
-#     recurrence-id last-done created completed summary source json
+#     recurrence-id last-done created completed summary source json due-time
 #   X id origin path field rule        (one per error; the file is invalid)
 # Input: files named as arguments (origin S, the session tree), and/or the
 # output of git cat-file --batch on /dev/stdin, whose %(rest) is "<origin>
@@ -259,7 +259,7 @@ calc() {
 # file given (a temp file about to replace it).
 VALIDATE_PROG='
 BEGIN {
-  SEP = "\037"; SQ = sprintf("%c", 39); KNOWN = " schema summary due status project areas source created completed rrule dtstart repeat-from recurrence-id last-done "
+  SEP = "\037"; SQ = sprintf("%c", 39); KNOWN = " schema summary due due-time status project areas source created completed rrule dtstart repeat-from recurrence-id last-done "
   # The batch input ("<sha> <origin> <path>" lines, a file of our own in the
   # git dir), to name a file whose object is missing.
   bf = ENVIRON["BATCH_FILE"]
@@ -352,6 +352,8 @@ function finish(   base, id, i, ar, n, s, j, json, k, line) {
     else if (given("status") && fv("status") !~ /^(needs-action|completed|cancelled)$/) err("status", "must be needs-action, completed or cancelled")
     chkdate("due")
     if (fv("status") == "needs-action" && !("due" in F)) err("due", "required while status is needs-action")
+    if (given("due-time") && fv("due-time") !~ /^([01][0-9]|2[0-3]):[0-5][0-9]$/) err("due-time", "must be a time of day, \"HH:MM\" (00:00 to 23:59) in double quotes")
+    if ("due-time" in F && !("due" in F)) err("due-time", "only allowed with due")
     if (given("project") && !isslug(fv("project"))) err("project", "must be a slug ([a-z0-9][a-z0-9-]*)")
     if ("areas" in F) { n = split(fv("areas"), ar, ","); for (j = 1; j <= n; j++) if (!isslug(ar[j])) { err("areas", "\"" ar[j] "\" is not a slug ([a-z0-9][a-z0-9-]*)"); break } }
     if (!("project" in F) && (!("areas" in F) || fv("areas") == "")) err("project", "a reminder needs a project or at least one area")
@@ -378,13 +380,14 @@ function finish(   base, id, i, ar, n, s, j, json, k, line) {
   if (NE) { for (i = 1; i <= NE; i++) print "X" SEP id SEP origin SEP path SEP E[i]; return }
   json = "\"schema\":" jstr(fv("schema")) ",\"summary\":" jstr(fv("summary")) ",\"status\":" jstr(fv("status"))
   if ("due" in F) json = json ",\"due\":" jstr(fv("due"))
+  if ("due-time" in F) json = json ",\"due-time\":" jstr(fv("due-time"))
   if ("project" in F) json = json ",\"project\":" jstr(fv("project"))
   if ("areas" in F) { n = split(fv("areas"), ar, ","); s = ""; for (j = 1; j <= n; j++) s = s (j > 1 ? "," : "") jstr(ar[j]); json = json ",\"areas\":[" s "]" }
   split("source created completed rrule dtstart repeat-from recurrence-id last-done", ar, " ")
   for (j = 1; j <= 8; j++) if (ar[j] in F) json = json "," jstr(ar[j]) ":" jstr(fv(ar[j]))
   for (i = 1; i <= NK; i++) { k = KO[i]; if (k ~ /^x-/) json = json "," jstr(k) ":" jstr(fv(k)) }
   json = json ",\"id\":" jstr(id) ",\"path\":" jstr("reminders/" base)
-  print "V" SEP id SEP origin SEP path SEP fv("status") SEP fv("due") SEP fv("project") SEP fv("areas") SEP fv("rrule") SEP fv("dtstart") SEP fv("repeat-from") SEP fv("recurrence-id") SEP fv("last-done") SEP fv("created") SEP fv("completed") SEP trim(fv("summary")) SEP fv("source") SEP json
+  print "V" SEP id SEP origin SEP path SEP fv("status") SEP fv("due") SEP fv("project") SEP fv("areas") SEP fv("rrule") SEP fv("dtstart") SEP fv("repeat-from") SEP fv("recurrence-id") SEP fv("last-done") SEP fv("created") SEP fv("completed") SEP trim(fv("summary")) SEP fv("source") SEP json SEP fv("due-time")
 }
 FILENAME == "/dev/stdin" {
   if (bm == "body") { feed($0); rem -= length($0) + 1; if (rem <= 0) { finish(); bm = (rem == 0) ? "sep" : "" }; next }
@@ -697,26 +700,38 @@ Fix the file (cg remind lint lists every error)."
 }
 
 # ---------------------------------------------------------------- dates and values
-today() {
-  local t=${CG_REMIND_TODAY:-}
-  if [ -z "$t" ]; then t=$(date +%Y-%m-%d); fi
+# clock: "<today> <time now>", both from one call of date(1), so midnight can't
+# fall between them.
+clock() {
+  local t=${CG_REMIND_TODAY:-} n=${CG_REMIND_NOW:-} d
+  if [ -z "$t" ] || [ -z "$n" ]; then d=$(date '+%Y-%m-%d %H:%M'); t=${t:-${d% *}} n=${n:-${d#* }}; fi
   [ "$(calc valid "$t")" = 1 ] || die "CG_REMIND_TODAY must be a date YYYY-MM-DD, got '$t'"
-  printf '%s\n' "$t"
+  case "$n" in [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;; *) die "CG_REMIND_NOW must be a time HH:MM, got '$n'" ;; esac
+  printf '%s %s\n' "$t" "$n"
 }
-TODAY=""
+TODAY="" NOW=""
+
+# read_time VALUE: a --time value as HH:MM.
+read_time() {
+  case "$1" in
+    [0-9]:[0-5][0-9]) printf '0%s\n' "$1" ;;
+    [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) printf '%s\n' "$1" ;;
+    *) usage_die "--time: '$1' is not a time of day (HH:MM, 00:00 to 23:59)" ;;
+  esac
+}
 
 # resolve_date WHAT VALUE: YYYY-MM-DD, today, tomorrow, +Nd or +Nw as a date.
 resolve_date() {
   local what=$1 v=$2 n
   case "$v" in
     today) printf '%s\n' "$TODAY"; return ;;
-    tomorrow) calc add "$TODAY" 1; return ;;
+    tomorrow) calc add "$TODAY" 1 || die "cannot compute the date (awk failed); nothing was written"; return ;;
     +[0-9]*d|+[0-9]*w)
       n=${v#+}; n=${n%?}
       case "$n" in ''|*[!0-9]*) usage_die "$what: '$v' is not a date (YYYY-MM-DD, today, tomorrow, +Nd or +Nw)" ;; esac
       [ "${#n}" -le 5 ] || usage_die "$what: '$v' is too far away"
       case "$v" in *w) n=$((10#$n * 7)) ;; *) n=$((10#$n)) ;; esac
-      n=$(calc add "$TODAY" "$n")
+      n=$(calc add "$TODAY" "$n") || die "cannot compute the date (awk failed); nothing was written"
       [ "$(calc valid "$n")" = 1 ] || usage_die "$what: '$v' is after the year 9999"
       printf '%s\n' "$n"; return ;;
   esac
@@ -762,13 +777,13 @@ rand_hex() {
 
 # ---------------------------------------------------------------- one reminder in variables
 R_ID="" R_STATUS="" R_DUE="" R_PROJECT="" R_AREAS="" R_RRULE="" R_DTSTART="" R_REPEAT=""
-R_RECID="" R_LASTDONE="" R_CREATED="" R_COMPLETED="" R_SUMMARY="" R_SOURCE="" R_XLINES="" R_BODY=""
+R_RECID="" R_LASTDONE="" R_CREATED="" R_COMPLETED="" R_SUMMARY="" R_SOURCE="" R_XLINES="" R_BODY="" R_TIME=""
 
 # load_record LINE: R_* from a V line.
 load_record() {
   local tag origin path json
   IFS=$US read -r tag R_ID origin path R_STATUS R_DUE R_PROJECT R_AREAS R_RRULE R_DTSTART R_REPEAT \
-    R_RECID R_LASTDONE R_CREATED R_COMPLETED R_SUMMARY R_SOURCE json <<EOF
+    R_RECID R_LASTDONE R_CREATED R_COMPLETED R_SUMMARY R_SOURCE json R_TIME <<EOF
 $1
 EOF
 }
@@ -805,6 +820,7 @@ emit_reminder() {
   printf 'summary: %s\n' "$(yq_str "$R_SUMMARY")"
   printf 'status: %s\n' "$R_STATUS"
   [ -z "$R_DUE" ] || printf 'due: %s\n' "$R_DUE"
+  [ -z "$R_TIME" ] || printf 'due-time: "%s"\n' "$R_TIME"
   [ -z "$R_PROJECT" ] || printf 'project: %s\n' "$R_PROJECT"
   if [ -n "$R_AREAS" ]; then
     for x in $(printf '%s' "$R_AREAS" | tr ',' ' '); do a="$a${a:+, }$x"; done
@@ -914,7 +930,7 @@ apply_end() {
     until=$first
     if [ "$count" -gt 1 ]; then
       until=$(calc next "$R_RRULE" "$R_DTSTART" "$first" "$((count - 1))") || die "cannot compute the end of the series (awk failed); nothing was written"
-      until=$(printf '%s\n' "$until" | awk -v n="$((count - 1))" 'NR == n')
+      until=$(printf '%s\n' "$until" | awk -v n="$((count - 1))" 'NR == n') || die "cannot compute the end of the series (awk failed); nothing was written"
       [ -n "$until" ] || usage_die "$R_RRULE has fewer than $count occurrences from $first"
     fi
   fi
@@ -953,7 +969,7 @@ build_rule() {
     [ -z "$on" ] || r="$r;BYDAY=$on"
     [ -z "$day" ] || r="$r;BYMONTHDAY=$day"
   fi
-  out=$(calc canon "$(oneline "$r")")
+  out=$(calc canon "$(oneline "$r")") || die "cannot check the rule (awk failed); nothing was written"
   case "$out" in ERR:*) usage_die "rrule: ${out#ERR:}" ;; esac
   printf '%s\n' "$out"
 }
@@ -969,10 +985,11 @@ split_count() {
 
 # ---------------------------------------------------------------- commands
 cmd_add() {
-  local summary="" due="" project="" areas="" source="" every="" interval="" on="" day="" rrule="" repeat="" dtstart="" until="" count="" has_end=""
+  local summary="" due="" time="" has_t="" project="" areas="" source="" every="" interval="" on="" day="" rrule="" repeat="" dtstart="" until="" count="" has_end=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --due)         [ "$#" -ge 2 ] || usage_die "--due needs a value"; due=$2; shift 2 ;;
+      --time)        [ "$#" -ge 2 ] || usage_die "--time needs a value"; time=$2; has_t=1; shift 2 ;;
       --project|-p)  [ "$#" -ge 2 ] || usage_die "--project needs a value"; project=$2; shift 2 ;;
       --area|-a)     [ "$#" -ge 2 ] || usage_die "--area needs a value"; valid_slug "$2" || usage_die "areas: '$2' is not a slug ([a-z0-9][a-z0-9-]*)"; areas="$areas${areas:+,}$2"; shift 2 ;;
       --source)      [ "$#" -ge 2 ] || usage_die "--source needs a value"; source=$2; shift 2 ;;
@@ -996,6 +1013,7 @@ cmd_add() {
   [ -n "$project$areas" ] || usage_die "add: give --project <slug> or --area <slug> (a reminder belongs to a project or an area)"
   [ -z "$project" ] || valid_slug "$project" || usage_die "project: '$project' is not a slug ([a-z0-9][a-z0-9-]*)"
   due=$(resolve_date --due "$due") || exit $?
+  [ -z "$has_t" ] || time=$(read_time "$time") || exit $?
   R_RRULE=$(build_rule "$every" "$interval" "$on" "$day" "$rrule") || exit $?
   case "$has_end" in *u*c*|*c*u*) usage_die "give --until or --count, not both" ;; esac
   split_count "$R_RRULE" "$has_end"
@@ -1013,13 +1031,13 @@ cmd_add() {
     R_DTSTART=$dtstart R_REPEAT=$repeat
     apply_end "$until" "${count:-$RULE_COUNT}" "$due"
   fi
-  R_SUMMARY=$summary R_STATUS=needs-action R_DUE=$due R_PROJECT=$project R_AREAS=$areas
+  R_SUMMARY=$summary R_STATUS=needs-action R_DUE=$due R_TIME=$time R_PROJECT=$project R_AREAS=$areas
   R_SOURCE=$(oneline "$source") R_DTSTART=$dtstart R_REPEAT=$repeat R_RECID="" R_LASTDONE=""
   R_CREATED=$TODAY R_COMPLETED="" R_XLINES="" R_BODY=""
   local slug; slug=$(slugify "$summary"); [ -n "$slug" ] || slug=reminder
   R_ID="$TODAY-$slug-$(rand_hex)"
   while [ -e "reminders/$R_ID.md" ]; do R_ID="$TODAY-$slug-$(rand_hex)"; done
-  add_history "added, due $due${R_RRULE:+, repeating $R_RRULE}"
+  add_history "added, due $due${time:+ $time}${R_RRULE:+, repeating $R_RRULE}"
   save
   printf 'added %s\n' "$R_ID"
   printf '  %s\n' "reminders/$R_ID.md"
@@ -1043,6 +1061,7 @@ cmd_done() {
     esac
   done
   [ -n "$want" ] || usage_die "done: give the reminder's id"
+  local given=$on
   if [ -n "$on" ]; then on=$(resolve_date --date "$on") || exit $?; else on=$TODAY; fi
   begin_write "$want"
   case "$R_STATUS" in
@@ -1058,7 +1077,12 @@ cmd_done() {
       if ended_by "${next:-9999-99-99}"; then end_series "$on" "$when" "$cur"; return; fi
       [ -n "$next" ] || die "$R_RRULE counted from $on has no occurrence up to 9999-12-31; cancel the reminder or change its rule (cg remind edit)"
     else
-      after=$on; [ "$cur" \> "$after" ] && after=$cur
+      after=$on
+      # an occurrence of an earlier day, ticked before today's time: today's is still to come
+      if [ -z "$given" ] && [ -n "$R_TIME" ] && [ "$cur" \< "$TODAY" ] && [ "$NOW" \< "$R_TIME" ]; then
+        after=$(calc add "$TODAY" -1) || die "cannot compute the next date (awk failed); nothing was written"
+      fi
+      [ "$cur" \> "$after" ] && after=$cur
       next=$(calc next "$R_RRULE" "$R_DTSTART" "$after" 1) || die "cannot compute the next date (awk failed); nothing was written"
       if ended_by "${next:-9999-99-99}"; then end_series "$on" "$when" "$cur"; return; fi
       [ -n "$next" ] || die "$R_RRULE from $R_DTSTART has no occurrence after $after; cancel the reminder or change its rule (cg remind edit)"
@@ -1092,7 +1116,7 @@ cmd_snooze() {
   else
     case "$days" in ''|*[!0-9]*|0*) usage_die "--days must be a whole number of at least 1" ;; esac
     [ "${#days}" -le 5 ] || usage_die "--days: $days is too far away"
-    new=$(calc add "$TODAY" "$days")
+    new=$(calc add "$TODAY" "$days") || die "cannot compute the date (awk failed); nothing was written"
   fi
   [ "$new" \> "$TODAY" ] || usage_die "snooze: the new date must be after today ($TODAY)"
   begin_write "$want"
@@ -1131,11 +1155,12 @@ cmd_edit() {
   local want="" changed="" v
   local set_summary="" set_due="" set_project="" set_areas="" set_source="" every="" interval="" on="" day="" rrule=""
   local set_repeat="" set_dtstart="" no_rrule="" has_s=0 has_d=0 has_p=0 has_a=0 has_src=0 has_rep=0 has_dts=0
-  local until="" count="" has_end=""
+  local until="" count="" has_end="" set_time="" has_t=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --summary)     [ "$#" -ge 2 ] || usage_die "--summary needs a value"; set_summary=$2; has_s=1; shift 2 ;;
       --due)         [ "$#" -ge 2 ] || usage_die "--due needs a value"; set_due=$2; has_d=1; shift 2 ;;
+      --time)        [ "$#" -ge 2 ] || usage_die "--time needs a value"; set_time=$2; has_t=1; shift 2 ;;
       --project|-p)  [ "$#" -ge 2 ] || usage_die "--project needs a value"; set_project=$2; has_p=1; shift 2 ;;
       --area|-a)     [ "$#" -ge 2 ] || usage_die "--area needs a value"
                      if [ -n "$2" ]; then valid_slug "$2" || usage_die "areas: '$2' is not a slug ([a-z0-9][a-z0-9-]*)"; set_areas="$set_areas${set_areas:+,}$2"; fi
@@ -1162,8 +1187,8 @@ cmd_edit() {
   split_count "$newrule" "$has_end"
   newrule=$RULE_BASE
   [ -z "$no_rrule" ] || [ -z "$newrule$set_repeat$set_dtstart$has_end" ] || usage_die "--no-rrule can't be combined with a new rule, --repeat-from, --dtstart, --until or --count"
-  [ "$has_s$has_d$has_p$has_a$has_src$has_rep$has_dts" != 0000000 ] || [ -n "$newrule$no_rrule$has_end" ] ||
-    usage_die "edit: nothing to change (give --summary, --due, --project, --area, --source, a rule, --repeat-from, --dtstart, --until, --count or --no-rrule)"
+  [ "$has_s$has_d$has_p$has_a$has_src$has_rep$has_dts" != 0000000 ] || [ -n "$newrule$no_rrule$has_end$has_t" ] ||
+    usage_die "edit: nothing to change (give --summary, --due, --time, --project, --area, --source, a rule, --repeat-from, --dtstart, --until, --count or --no-rrule)"
   case "$has_end" in
     *u*) [ -z "$until" ] || until=$(resolve_date --until "$until") || exit $? ;;
     *c*) check_count "$count" ;;
@@ -1171,6 +1196,7 @@ cmd_edit() {
   [ -n "$count" ] || count=$RULE_COUNT
   if [ "$has_s" = 1 ]; then set_summary=$(trimmed "$(oneline "$set_summary")"); [ -n "$set_summary" ] || usage_die "--summary can't be empty"; fi
   [ "$has_d" = 0 ] || { set_due=$(resolve_date --due "$set_due") || exit $?; }
+  [ -z "$set_time" ] || set_time=$(read_time "$set_time") || exit $?
   [ "$has_dts" = 0 ] || { set_dtstart=$(resolve_date --dtstart "$set_dtstart") || exit $?; }
   [ "$has_p" = 0 ] || [ -z "$set_project" ] || valid_slug "$set_project" || usage_die "project: '$set_project' is not a slug ([a-z0-9][a-z0-9-]*)"
   case "$set_repeat" in ''|schedule|completion) ;; *) usage_die "--repeat-from must be schedule or completion" ;; esac
@@ -1180,7 +1206,14 @@ cmd_edit() {
     [ -z "$newrule" ] || die "$R_ID is completed, so it can't get a recurrence; add a new reminder instead"
   fi
   [ "$has_s" = 0 ] || { R_SUMMARY=$set_summary; changed="$changed, summary"; }
-  [ "$has_d" = 0 ] || { R_DUE=$set_due; changed="$changed, due $set_due"; }
+  if [ -n "$has_t" ]; then
+    v=$R_TIME R_TIME=$set_time
+    # with --due, a set time is named after the date
+    if [ -n "$set_time" ]; then [ "$has_d" = 1 ] || changed="$changed, time $set_time"
+    elif [ -n "$v" ]; then changed="$changed, no time"
+    fi
+  fi
+  [ "$has_d" = 0 ] || { R_DUE=$set_due; changed="$changed, due $set_due${R_TIME:+ $R_TIME}"; }
   [ "$has_p" = 0 ] || { R_PROJECT=$set_project; changed="$changed, project"; }
   [ "$has_a" = 0 ] || { R_AREAS=$set_areas; changed="$changed, areas"; }
   [ "$has_src" = 0 ] || { R_SOURCE=$(oneline "$set_source"); changed="$changed, source"; }
@@ -1206,7 +1239,6 @@ cmd_edit() {
     [ -n "$R_RRULE" ] || usage_die "--until and --count need a recurrence (the reminder has none; give --every or --rrule)"
     if [ -z "$until$count" ]; then
       case "$R_RRULE" in *";UNTIL="*) R_RRULE=${R_RRULE%;UNTIL=*}; changed="$changed, no end" ;; esac
-      if [ -z "$changed" ]; then printf '%s has no end; nothing to change\n' "$R_ID"; return 0; fi
     fi
   fi
   if [ -n "$R_RRULE" ] && { [ -n "$newrule$until$count" ] || [ "$has_d" = 1 ]; }; then
@@ -1217,8 +1249,13 @@ cmd_edit() {
       apply_end "$until" "$count" "$R_DUE"
     else apply_end "$until" "$count" "${R_RECID:-$R_DUE}"
     fi
-    [ -z "$until$count" ] || changed="$changed, until $(calc until "$R_RRULE")"
+    if [ -n "$until$count" ]; then
+      v=$(calc until "$R_RRULE") || die "cannot read the end of the series (awk failed); nothing was written"
+      changed="$changed, until $v"
+    fi
   fi
+  # only --time "" or --until "" on a reminder that has none
+  if [ -z "$changed" ]; then printf '%s has no %s; nothing to change\n' "$R_ID" "$([ -n "$has_t" ] && printf 'time%s' "${has_end:+ and no end}" || printf end)"; return 0; fi
   add_history "edited: ${changed#, }"
   save
   printf 'edited %s\n' "$R_ID"
@@ -1235,7 +1272,7 @@ BEGIN {
 }
 $1 != "V" { next }
 {
-  status = $5; due = $6; project = $7; areas = $8; rrule = $9
+  status = $5; due = $6; project = $7; areas = $8; rrule = $9; time = $19
   if (st != "all" && status != st) next
   if (fp != "" && ("" project) != ("" fp)) next   # as text: "01" is not "1"
   if (fa != "" && index("," areas ",", "," fa ",") == 0) next
@@ -1245,15 +1282,16 @@ $1 != "V" { next }
   if (da != "" && (due == "" || due <= da)) next
   if (kind == "recurring" && rrule == "") next
   if (kind == "one-off" && rrule != "") next
-  if (fmt == "json") { j = $18; out[++n] = "{" j ",\"overdue_days\":" over "}"; key[n] = (due == "" ? "9999-99-99" : due) SEP $2; next }
-  dk = (due == "" ? "9999-99-99" : due)
+  # the sort key: the day, then the time (a day without one sorts first), then the id
+  dk = (due == "" ? "9999-99-99" : due) (time == "" ? "" : " " time)
+  if (fmt == "json") { j = $18; out[++n] = "{" j ",\"overdue_days\":" over "}"; key[n] = dk SEP $2; next }
   if (status == "needs-action") state = (over > 0 ? "overdue " over "d" : (due == t ? "due today" : ""))
   else if (status == "completed") state = "completed " $15
   else state = "cancelled"
   where = project; if (areas != "") where = where (where != "" ? "; " : "") "areas " areas
   # concatenation, not sprintf: mawk caps sprintf output at 8192 bytes, and slugs have no length limit
   pad = state; while (length(pad) < 11) pad = pad " "
-  line = "  " (due == "" ? "----------" : due) "  " pad "  " $16 "  (" where ")" (rrule != "" ? "  [repeats]" : "") "  " $2
+  line = "  " (due == "" ? "----------" : due) "  " pad "  " (time == "" ? "" : time " ") $16 "  (" where ")" (rrule != "" ? "  [repeats]" : "") "  " $2
   if (by == "project") emit(project == "" ? "~(no project)" : project, project == "" ? "(no project)" : project, dk, $2, line)
   else if (by == "area") {
     if (areas == "") emit("~(no area)", "(no area)", dk, $2, line)
@@ -1515,6 +1553,7 @@ start_prompt() {
   printf -- '--- reminder ---\n'
   printf 'id: %s\n' "$R_ID"
   printf 'due: %s\n' "$R_DUE"
+  [ -z "$R_TIME" ] || printf 'time: %s\n' "$R_TIME"
   printf 'summary: %s\n' "$(yq_str "$R_SUMMARY")"
   [ -z "$R_PROJECT" ] || printf 'project: %s\n' "$R_PROJECT"
   [ -z "$R_AREAS" ] || printf 'areas: %s\n' "$R_AREAS"
@@ -1917,7 +1956,8 @@ cg remind, which validates it and writes nothing when the result is invalid.
 Reading commands show the landed state with this session's own changes on top.
 
 Usage:
-  cg remind add <summary> --due <date> (--project <slug> | --area <slug>...)
+  cg remind add <summary> --due <date> [--time HH:MM]
+                (--project <slug> | --area <slug>...)
                 [--source <url or path>]
                 [--every day|week|month|year [--interval N] [--on MO,TU,…|1MO,-1FR]
                  [--day N[,N…]] | --rrule <rule>]
@@ -1926,8 +1966,9 @@ Usage:
   cg remind done <id> [--date <date>]
   cg remind snooze <id> (--to <date> | --days N)
   cg remind cancel <id> [--reason <text>]
-  cg remind edit <id> [--summary <s>] [--due <date>] [--project <slug>] [--area <slug>...]
-                [--source <s>] [--every … | --rrule <rule> | --no-rrule]
+  cg remind edit <id> [--summary <s>] [--due <date>] [--time HH:MM]
+                [--project <slug>] [--area <slug>...] [--source <s>]
+                [--every … | --rrule <rule> | --no-rrule]
                 [--until <date> | --count N]
                 [--repeat-from schedule|completion] [--dtstart <date>]
   cg remind list [--status needs-action|completed|cancelled|all] [--project <slug>]
@@ -1943,7 +1984,14 @@ Usage:
 
 Dates: YYYY-MM-DD, today, tomorrow, +Nd or +Nw; --due-before and --due-after
 leave out the day itself. Ids can be shortened to any unique prefix.
-CG_REMIND_TODAY=YYYY-MM-DD sets the day cg remind takes as today.
+CG_REMIND_TODAY=YYYY-MM-DD sets the day cg remind takes as today, and
+CG_REMIND_NOW=HH:MM the time it takes as now.
+
+--time is a time of day on the due date, in the local time of the machine that
+reads it; edit --time "" removes it. Reminders with a time are listed in time
+order, after those of the same day without one. A missed occurrence of a series
+with a time, ticked before that time today, leaves today's occurrence open;
+done --date <date> ticks as of another day.
 
 --until is the last day a series may fall on, --count N ends it with its Nth
 occurrence from the due date on (stored as that date); edit --until "" removes
@@ -1982,7 +2030,8 @@ main() {
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
     case "$cmd" in list|ls|show|lint|today|session-start|start|notify) init_root read ;; *) init_root write ;; esac
   fi
-  TODAY=$(today) || exit 1
+  TODAY=$(clock) || exit 1
+  NOW=${TODAY#* } TODAY=${TODAY% *}
   tmp_list
   case "$cmd" in lint) ;; *) init_landed ;; esac
   case "$cmd" in

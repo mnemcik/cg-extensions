@@ -13,6 +13,7 @@ The frontmatter fields are named after iCalendar `VTODO` and checked against the
 | `schema` | `1` |
 | `summary` | One line, 1–200 characters, without control characters (always double-quoted) |
 | `due` | The day it is due, `YYYY-MM-DD`; required while open |
+| `due-time` | Optional: a time of day on the due date, `"HH:MM"`, always in double quotes; local to the machine that reads it, the same on every occurrence of a series |
 | `status` | `needs-action` (open), `completed` or `cancelled` |
 | `project`, `areas` | The project slug and/or a list of area slugs; at least one is required |
 | `source` | Optional URL or workspace path it came from |
@@ -40,6 +41,7 @@ cg remind add "Check the backups" --due +1w --area website --every month --day -
 cg remind add "Weekly review" --due tomorrow --project life --every week --on MO,FR
 cg remind add "Change the filter" --due 2027-03-01 --project garden --every month --interval 3 --repeat-from completion
 cg remind add "Read the meter" --due 2026-12-07 --area home --every day --count 7
+cg remind add "Evening reading" --due today --time 19:00 --project health --every day
 cg remind list                         # open reminders, sorted by due date
 cg remind list --overdue
 cg remind list --project website --by week
@@ -57,14 +59,14 @@ cg remind edit <id> --due 2027-02-01 --summary "Renew the domain and the certifi
 cg remind lint
 ```
 
-Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and `--due-after` leave out the day itself. Ids can be shortened to any unique prefix (they start with the created date, e.g. `2026-12-02-renew`). In `add`, everything after `--` is the summary.
+Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and `--due-after` leave out the day itself. Ids can be shortened to any unique prefix (they start with the created date, e.g. `2026-12-02-renew`). In `add`, everything after `--` is the summary. `--time HH:MM` sets a time of day, and `cg remind edit <id> --time ""` removes it. It sorts a day's reminders (those without a time come first) and doesn't make one overdue: that starts the next day. For something due twice a day, add two reminders.
 
 ## Recurrence and snooze
 
 - A rule is `--every day|week|month|year`, with `--interval N`, `--on MO,TU,…` (weekly days, or monthly ordinal days such as `1MO` or `-1FR`) and `--day 1,15,-1` (monthly days, `-1` the last day), or `--rrule` with the same subset of iCalendar `RRULE` (`FREQ`, `INTERVAL`, one `BYDAY` or `BYMONTHDAY`, and an end). Anything else (times, time zones) is refused. A date that doesn't exist (31 April) is skipped.
-- **Done** on a recurring reminder moves `due` to the next occurrence after both the done date and the current occurrence, so finishing early never repeats an occurrence and occurrences missed while it was overdue or snoozed are skipped, not stacked. With `repeat-from: completion`, the next date is the done date plus the interval (a month end is clamped). `cancel` ends the series. To tick an occurrence of an earlier day without skipping today's, give that day: `cg remind done <id> --date <date>`.
+- **Done** on a recurring reminder moves `due` to the next occurrence after both the done date and the current occurrence, so finishing early never repeats an occurrence and occurrences missed while it was overdue or snoozed are skipped, not stacked. With `repeat-from: completion`, the next date is the done date plus the interval (a month end is clamped). `cancel` ends the series. To tick an occurrence of an earlier day without skipping today's, give that day: `cg remind done <id> --date <date>`. In a series with a time that isn't needed while today's time hasn't come: ticking last night's occurrence in the morning leaves tonight's open (not with `repeat-from: completion`).
 - **An end:** `--until <date>` is the last day the series may fall on; `--count N` ends it with the Nth occurrence, the due date being the first. It is stored as `UNTIL` in `rrule` (a count too, as the date it comes to, because missed occurrences are skipped), and a count doesn't work with `repeat-from: completion`. `cg remind edit <id> --until <date>` or `--count N` changes the end, `--until ""` removes it, and a new rule replaces it. **Done** on the last occurrence makes the reminder `completed`; an ended series isn't reopened. A series without an end never becomes `completed`.
-- **Snooze** moves `due` to a later day. On a recurring reminder it records the original date (`recurrence-id`) once, so the series doesn't shift.
+- **Snooze** moves `due` to a later day. On a recurring reminder it records the original date (`recurrence-id`) once, so the series doesn't shift. `edit --due` alone or with `--until` keeps that original date, so **Done** still counts from it; `edit --due <date> --count N` drops it, because the count starts at the new date.
 
 ## The session agenda
 

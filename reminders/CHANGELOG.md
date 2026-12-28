@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- **Added:** a time of day for a reminder: `--time HH:MM` in `cg remind add` and `edit` (`edit --time ""` removes it), stored as `due-time: "HH:MM"`. `list`, `today` and the session agenda show it in front of the summary; within a day, reminders without a time come first, then by time. `list --json` and `today --json` give `due-time`, and the prompt of `cg remind start` a `time:` line. Whether a reminder is overdue still depends on its day alone, and `cg remind notify` doesn't use the time yet.
+- **Added:** `cg remind done` on a missed occurrence of a series with a time leaves today's occurrence open while its time hasn't come. Series without a time work as before. `CG_REMIND_NOW=HH:MM` sets the time it takes as now.
+- **Fixed:** when `awk` fails while a rule or a date is computed, `add`, `edit`, `snooze` and `done` stop with that reason and write nothing. A failure while the rule was read could store a recurring reminder as a one-off.
+- **Compatibility:** existing reminders are unaffected. A version before 0.5.0 treats a reminder with a time as invalid: it leaves it out, says so, and refuses to commit it.
+
 ## 0.4.0
 
 - **Added:** a recurring reminder can end: `--until <date>` (the last day it may fall on) or `--count N` (N occurrences from the due date on) in `cg remind add` and `edit`, and `UNTIL=YYYYMMDD` or `COUNT=N` in `--rrule`. The end is stored as `UNTIL` in `rrule`; a count is turned into that date. `edit --until ""` removes it.

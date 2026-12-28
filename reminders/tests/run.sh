@@ -39,6 +39,7 @@ file_lacks() { if grep -q -- "$3" "$2"; then bad "$1: $2 has '$3'"; else ok; fi;
 same()     { if [ "$2" = "$3" ]; then ok; else bad "$1: got '$2', want '$3'"; fi; }
 
 export CG_REMIND_TODAY=2026-12-02   # a Wednesday
+export CG_REMIND_NOW=12:00
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 unset CG_SESSION_WORKTREE CG_EXTENSION_WORKSPACE CG_WORKSPACE CG_REMIND_SESSION GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
@@ -365,6 +366,100 @@ expect "U7 a completed one-off gets no series" 1 "$REMIND" edit "$ID" --every da
 printf -- '---\nschema: 1\nsummary: "Feb"\nstatus: needs-action\ndue: 2027-02-27\nproject: p\ncreated: 2026-12-02\nrrule: FREQ=DAILY;UNTIL=20270230\ndtstart: 2027-02-27\n---\n' >reminders/2026-12-02-feb-abcde1.md
 expect "U1 month end" 0 "$REMIND" done 2026-12-02-feb-abcde1 --date 2027-02-27; same "U1 last day" "$(due_of 2026-12-02-feb-abcde1)" 2027-02-28
 expect "U1 month end: last" 0 "$REMIND" done 2026-12-02-feb-abcde1 --date 2027-02-28; contains "U1 ended" "the series has ended"
+
+# ================================================================ T1-T9 time of day (#105)
+time_of() { field "$1" due-time; }
+hist() { grep '^- 2' "reminders/$1.md" | tail -1; }
+n=$(ls reminders | wc -l)
+for v in 24:00 19:60 7:3 1900 19:00:00 '' ' 19:00' 7pm 007:30 19.00 -1:00; do
+  expect "T2 refused time '$v'" 2 "$REMIND" add x --due today --project p --time "$v"; contains "T2 '$v': says why" "is not a time of day"
+done
+same "T2 refused adds write nothing" "$(ls reminders | wc -l)" "$n"
+add_r "Evening reading" --due 2026-12-02 --project p --time 19:00
+E1=$ID; file_has "T1 always quoted" "reminders/$ID.md" 'due-time: "19:00"'
+same "T7 add names the time" "$(hist "$ID")" "- 2026-12-02: added, due 2026-12-02 19:00"
+add_r "Morning reading" --due 2026-12-02 --project p --time 7:30
+M1=$ID; same "T2 stored with two digits" "$(time_of "$ID")" '"07:30"'
+add_r "No time" --due 2026-12-02 --project p; N1=$ID
+add_r "Late yesterday" --due 2026-12-01 --project p --time 23:59; Y1=$ID
+expect "T1 valid" 0 "$REMIND" lint
+order() { printf '%s\n' "$out" | grep -oE "$N1|$M1|$E1|$Y1" | tr '\n' ' '; }
+WANT="$Y1 $N1 $M1 $E1 "
+expect "T3 list" 0 "$REMIND" list --project p --due-before 2026-12-03; same "T4 list order" "$(order)" "$WANT"
+contains "T3 the time is in front of the summary" "  2026-12-02  due today    19:00 Evening reading  (p)  $E1"
+contains "T3 without a time as before" "  2026-12-02  due today    No time  (p)  $N1"
+contains "T5 overdue by the day" "  2026-12-01  overdue 1d   23:59 Late yesterday"
+for by in project week; do expect "T4 --by $by" 0 "$REMIND" list --by $by --project p --due-before 2026-12-03; same "T4 order --by $by" "$(order)" "$WANT"; done
+expect "T3 today" 0 "$REMIND" today; same "T4 today order" "$(order)" "$WANT"
+contains "T3 today shows it" "07:30 Morning reading"
+expect "T5 the views don't read the clock" 0 env CG_REMIND_NOW=23:00 "$REMIND" today; contains "T5 a passed time is due today" "due today    07:30 Morning reading"
+expect "T3 agenda" 0 "$REMIND" session-start; contains "T3 agenda shows it" "due today    19:00 Evening reading"
+expect "T6 json" 0 "$REMIND" today --json
+contains "T6 json has the time" '"due":"2026-12-02","due-time":"19:00","project":"p"'
+same "T4 json order" "$(printf '%s\n' "$out" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | grep -E "^($N1|$M1|$E1|$Y1)$" | tr '\n' ' ')" "$WANT"
+same "T6 json: none without a time" "$(printf '%s\n' "$out" | grep "$N1" | grep -c due-time)" 0
+expect "T6 start prompt" 0 "$REMIND" start "$E1" --print; contains "T6 prompt names the time" "$(printf 'due: 2026-12-02\ntime: 19:00\nsummary:')"
+expect "T6 start prompt without" 0 "$REMIND" start "$N1" --print; lacks "T6 no time line" "time:"
+
+expect "T7 edit the time" 0 "$REMIND" edit "$E1" --time 20:15; same "T7 names it" "$(hist "$E1")" "- 2026-12-02: edited: time 20:15"
+expect "T7 edit the due date" 0 "$REMIND" edit "$E1" --due 2026-12-03; same "T7 due with its time" "$(hist "$E1")" "- 2026-12-02: edited: due 2026-12-03 20:15"
+expect "T7 edit both" 0 "$REMIND" edit "$E1" --due 2026-12-04 --time 8:00; same "T7 both" "$(hist "$E1")" "- 2026-12-02: edited: due 2026-12-04 08:00"
+expect "T2 snooze keeps the time" 0 "$REMIND" snooze "$E1" --to 2026-12-05; same "T2 snooze" "$(time_of "$E1")" '"08:00"'
+cp "reminders/$E1.md" "$T/before"
+expect "T2 edit refuses a bad time" 2 "$REMIND" edit "$E1" --time 25:00
+cmp -s "reminders/$E1.md" "$T/before" && ok || bad "T2: a refused edit wrote the file"
+expect "T2 remove the time" 0 "$REMIND" edit "$E1" --time ""; same "T2 removed" "$(time_of "$E1")" ""; same "T7 removed" "$(hist "$E1")" "- 2026-12-02: edited: no time"
+cp "reminders/$E1.md" "$T/before"
+expect "T2 no time to remove" 0 "$REMIND" edit "$E1" --time ""; same "T2 says so" "$out" "$E1 has no time; nothing to change"
+expect "T2 neither to remove" 2 "$REMIND" edit "$E1" --time "" --until ""
+cmp -s "reminders/$E1.md" "$T/before" && ok || bad "T2: removing a time that isn't there wrote the file"
+expect "T2 done keeps the time" 0 "$REMIND" done "$M1"; same "T2 done" "$(time_of "$M1")" '"07:30"'
+expect "T2 cancel keeps the time" 0 "$REMIND" cancel "$Y1"; same "T2 cancel" "$(time_of "$Y1")" '"23:59"'
+
+# T8: ticked NOW on 2026-12-02; the current occurrence and what done makes of it.
+# t8 NAME NOW DUE WANT [DONE ARGS] with the add options in ADD
+ADD=(--time 19:00 --every day)
+t8() {
+  local name=$1 now=$2 due=$3 want=$4; shift 4
+  add_r "T8" --due "$due" --project p "${ADD[@]}"
+  expect "$name" 0 env CG_REMIND_NOW="$now" "$REMIND" done "$ID" "$@"
+  same "$name: next" "$(due_of "$ID") $(field "$ID" status)" "$want"
+}
+t8 "T8 last night's in the morning"     08:00 2026-12-01 "2026-12-02 needs-action"
+t8 "T8 a minute before"                 18:59 2026-12-01 "2026-12-02 needs-action"
+t8 "T8 at the time"                     19:00 2026-12-01 "2026-12-03 needs-action"
+t8 "T8 after the time"                  21:00 2026-12-01 "2026-12-03 needs-action"
+t8 "T8 days ago"                        08:00 2026-11-20 "2026-12-02 needs-action"
+t8 "T8 today's own, early"              08:00 2026-12-02 "2026-12-03 needs-action"
+t8 "T8 a future one"                    08:00 2026-12-04 "2026-12-05 needs-action"
+t8 "T8 --date today moves on"           08:00 2026-12-01 "2026-12-03 needs-action" --date today
+t8 "T8 --date yesterday"                21:00 2026-12-01 "2026-12-02 needs-action" --date 2026-12-01
+ADD=(--every day);                                   t8 "T8 no time: as before" 08:00 2026-12-01 "2026-12-03 needs-action"
+ADD=(--time 19:00 --every week --on TU,TH);          t8 "T8 not due today" 08:00 2026-12-01 "2026-12-03 needs-action"
+ADD=(--time 19:00 --every day --until 2026-12-02);   t8 "T8 the last one is tonight" 08:00 2026-12-01 "2026-12-02 needs-action"
+                                                     t8 "T8 the last one has passed" 20:00 2026-12-01 "2026-12-01 completed"
+ADD=(--time 19:00 --every day --until 2026-12-01);   t8 "T8 ended yesterday" 08:00 2026-12-01 "2026-12-01 completed"
+ADD=(--time 19:00 --every day --repeat-from completion); t8 "T8 completion keeps its rule" 08:00 2026-12-01 "2026-12-03 needs-action"
+add_r "T8 snoozed" --due 2026-12-01 --project p --time 19:00 --every day
+expect "T8 snooze" 0 env CG_REMIND_TODAY=2026-12-01 "$REMIND" snooze "$ID" --to 2026-12-02
+expect "T8 yesterday's, snoozed to today" 0 env CG_REMIND_NOW=08:00 "$REMIND" done "$ID"; same "T8 snoozed: tonight's is next" "$(due_of "$ID")" 2026-12-02
+file_lacks "T8 snoozed: recurrence-id gone" "reminders/$ID.md" '^recurrence-id:'
+for v in 8:00 24:00 noon 08:00:00; do expect "T8 CG_REMIND_NOW=$v" 1 env CG_REMIND_NOW="$v" "$REMIND" list; contains "T8 CG_REMIND_NOW=$v: says why" "CG_REMIND_NOW must be a time"; done
+expect "T8 without the two variables" 0 env -u CG_REMIND_NOW -u CG_REMIND_TODAY "$REMIND" list
+
+# a failing awk stops every write with the right reason
+mkdir -p "$T/badop"
+printf '#!/bin/sh\n[ -z "${OP-}" ] || [ "$OP" != "${FAIL_OP-}" ] || exit 2\nexec "%s" "$@"\n' "$(command -v awk)" >"$T/badop/awk"; chmod +x "$T/badop/awk"
+n=$(ls reminders | wc -l)
+bad_awk() { local op=$1; shift; env FAIL_OP="$op" PATH="$T/badop:$PATH" "$REMIND" "$@"; }
+expect "awk fails on the rule" 1 bad_awk canon add x --due today --project p --rrule 'FREQ=DAILY;COUNT=3'; contains "awk fails on the rule: says so" "cannot check the rule"
+for d in +2d tomorrow; do expect "awk fails on $d" 1 bad_awk add add x --due $d --project p; contains "awk fails on $d: says so" "cannot compute the date"; done
+same "awk fails: nothing is added" "$(ls reminders | wc -l)" "$n"
+add_r "Bad op" --due 2026-12-01 --project p --time 19:00 --every day; cp "reminders/$ID.md" "$T/before"
+expect "awk fails on the end" 1 bad_awk until edit "$ID" --until 2026-12-20
+expect "awk fails on snooze" 1 bad_awk add snooze "$ID" --days 3
+expect "awk fails on yesterday" 1 env CG_REMIND_NOW=08:00 FAIL_OP=add PATH="$T/badop:$PATH" "$REMIND" done "$ID"
+cmp -s "reminders/$ID.md" "$T/before" && ok || bad "a failed awk wrote the file"
 
 # ================================================================ W3 snooze, W4 cancel, W5 edit
 add_r "Snooze me" --due 2026-12-01 --project p

@@ -22,6 +22,7 @@
       "pattern": "^ *[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069 ](?:[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]{0,198}[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069 ])? *$"
     },
     "due": { "$ref": "#/$defs/date" },
+    "due-time": { "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", "description": "A time of day on the due date, HH:MM, always written in double quotes: the local time of the machine that reads it, and the same on every occurrence of a series." },
     "status": { "enum": ["needs-action", "completed", "cancelled"] },
     "project": { "$ref": "#/$defs/slug", "description": "Only the pattern is checked, not that the project exists." },
     "areas": { "type": "array", "items": { "$ref": "#/$defs/slug" } },
@@ -40,6 +41,7 @@
   "additionalProperties": false,
   "required": ["schema", "summary", "status", "created"],
   "dependentRequired": {
+    "due-time": ["due"],
     "rrule": ["dtstart"],
     "dtstart": ["rrule"],
     "repeat-from": ["rrule"],
