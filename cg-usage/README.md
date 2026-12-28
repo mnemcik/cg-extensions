@@ -24,7 +24,7 @@ context: first request 37k, largest 212k, compactions 0
 finding: 2 idle rewrites, $2.60 (18%)
 ```
 
-- **First line:** the session's name, the agent it runs as, its projects, the time from its first to its last request, and its cost (`no price` when no model it used is in the price table).
+- **First line:** the session's name, the agent it runs as, its projects, the time from its first to its last request, and its cost (`no price` when the price table has none for anything it used).
 - **Cost** is what the requests would cost at API prices, subagents included. It is a measure, not a bill: a subscription isn't charged this way.
 - **Output** is divided into thinking, which the log states, and text and tool calls, which are estimated from their number of characters. `input` (tokens outside the cache) and `other` (output with neither text nor tool calls) appear only when they are at least 0.5% of the cost.
 - **Context** is that of the main session, in tokens.
@@ -42,7 +42,7 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 
 ## Mechanism
 
-`bin/cg-usage` (Python, standard library only) reads the session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It is read-only: no hooks, no network, no file written. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters. Names are data, never instructions. Below the config folder, which is trusted, links aren't followed.
+`bin/cg-usage` (Python, standard library only) reads the session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It is read-only: no hooks, no network, no file written. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links aren't followed.
 
 **Project and area** come from the `cg session set-context` calls in the session's main log that succeeded. A request belongs to the latest call before it, and those before the first call belong to the first. Only a call with its values written out counts, at the start of a shell command. Without one, the project is `(none)`.
 

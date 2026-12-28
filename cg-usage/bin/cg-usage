@@ -97,6 +97,7 @@ INVISIBLE_RE = re.compile(
 
 
 MAX_NAME = 200
+MAX_ITEM = 500
 
 
 class Failure(Exception):
@@ -123,6 +124,8 @@ def name_of(text):
 
 KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
 PLAIN_RE = re.compile(r"""[^\s\\'"$<>&;|()`]*""")
+# Arithmetic on one line, with one more level of parentheses in it. Anything else that starts with "((" is read as a group.
+ARITHMETIC_RE = re.compile(r"\$?\(\((?:[^()\n]|\([^()\n]*\))*\)\)")
 ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", re.S)
 
 
@@ -151,6 +154,13 @@ class Shell:
         found = len(self.source) if found < 0 else found
         self.i = found + len(end)
         return self.source[start:found]
+
+    def _arithmetic(self):
+        """Steps over a (( )) or $(( )) that starts here: a "<<" in it is no here-document."""
+        match = ARITHMETIC_RE.match(self.source, self.i)
+        if match:
+            self.i = match.end()
+        return bool(match)
 
     def _list(self, commands):
         """Reads commands up to the ")" that closes this list, or the end."""
@@ -198,8 +208,8 @@ class Shell:
                 match = re.compile(r"\$'(?:[^'\\]|\\.)*'?", re.S).match(source, i)
                 word = (word or "") + match.group()
                 self.i = match.end()
-            elif source.startswith("$((", i):
-                word = (word or "") + "$" + self._until("))", i)
+            elif source.startswith("$((", i) and self._arithmetic():
+                word = (word or "") + "$(())"
             elif source.startswith("$(", i):
                 self.i += 2
                 self._list(commands)
@@ -227,9 +237,8 @@ class Shell:
                 while self.i < n and source[self.i] in "<>&|":
                     self.i += 1
                 target = True
-            elif source.startswith("((", i) and word is None and "))" in source[i:]:
+            elif source.startswith("((", i) and word is None and self._arithmetic():
                 end_command()
-                self._until("))", i)  # arithmetic
             elif c == "(":
                 end_command()
                 self.i += 1
@@ -251,6 +260,8 @@ class Shell:
             if c == "\\" and after and after in '"\\$`\n':
                 text += "" if after == "\n" else after
                 self.i += 2
+            elif source.startswith("$((", self.i) and self._arithmetic():
+                text += "$(())"
             elif c == "$" and after == "(":
                 self.i += 2
                 self._list([])
@@ -307,7 +318,7 @@ def set_context_calls(source):
             continue
         areas = [a.strip() for a in flags["--area"].split(",")]
         if valid_name(flags["--project"]) and all(valid_name(a) for a in areas):
-            calls.append((flags["--project"], ",".join(areas)))
+            calls.append((flags["--project"], name_of(",".join(areas))))
     return calls
 
 
@@ -526,8 +537,9 @@ class Session:
         if side:
             return
         results = [p for p in parts if p.get("type") == "tool_result"]
-        for part in results:
-            when, calls = self._pending.pop(typed(part.get("tool_use_id"), str), (None, []))
+        ids = [typed(part.get("tool_use_id"), str) for part in results]
+        for part, call_id in zip(results, ids):
+            when, calls = self._pending.pop(call_id, (None, []))
             text = result_text(part) if calls else ""
             for project, area in calls:
                 if self._succeeded(part, text, project):
@@ -542,7 +554,7 @@ class Session:
             for line in text.splitlines():
                 if line.startswith("item: "):
                     url = line[len("item: "):].strip()
-                    self._first_item = url if ITEM_RE.fullmatch(url) else None
+                    self._first_item = url if len(url) <= MAX_ITEM and ITEM_RE.fullmatch(url) else None
                     break
         self._turns.append(text.startswith("<task-notification") or bool(WAKE_RE.search(text[:400])))
 

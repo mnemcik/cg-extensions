@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from datetime import datetime, timedelta, timezone
@@ -217,6 +218,9 @@ class Projects(Case):
             "in a group": ("(cd /w; " + plain + ")", done, False),
             "in an if": ("if " + plain + "; then true; fi", done, False),
             "after arithmetic": ("((x = 1<<2))\nfor ((i=0;i<(1<<3);i++)); do :; done\ny=$((1<<2))\n" + plain, done, False),
+            "after quoted arithmetic": ('echo "$((1<<2))" "$(( (1<<2) + 1 ))"\n' + plain, done, False),
+            "after nested groups": ("((true); true)\n" + plain + "\necho $((1))", done, False),
+            "after an unclosed group": ("((x\n" + plain, done, False),
             "after a redirection": ("2>/dev/null >x " + plain, "", False),
             "after a here-document with CRLF": ("cat <<EOF\r\nx\r\nEOF\r\n" + plain, done, False),
             "in a case": ("case x in\nx) " + plain + ";;\nesac", done, False),
@@ -224,6 +228,13 @@ class Projects(Case):
         for name, (command, result, error) in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.projects(Log().user().bash("m2", command, result, error)), {"other": 1})
+
+    def test_a_long_command_takes_no_time(self):
+        call = " cg session set-context"
+        for command in ("((" * 100_000, "((a)" * 50_000, "$((1" * 50_000, '"$((' * 50_000, "((x (y) " * 50_000, "a" * 500_000):
+            start = time.process_time()
+            cg_usage.set_context_calls(command + call)
+            self.assertLess(time.process_time() - start, 5)
 
     def test_several_areas(self):
         log = Log().user().bash("m1", "cg session set-context --area 'tools, web' --project other", "Session badge set: [tools, web/other] (x)")
@@ -419,6 +430,10 @@ class Unreadable(Case):  # [6]
         log = Log().user().request(5, call, inp=1).user([{"type": "tool_result", "tool_use_id": "t", "content": ""}])
         log.request("m1", inp="1", uuid="same").request("m1", inp=1, uuid="same")
         self.assertEqual(self.projects(log), {"(none)": 1})
+        log = Log().user().request("m1", call, inp=1)
+        log.user([{"type": "tool_result", "tool_use_id": "t", "content": ""}, {"type": "tool_result", "tool_use_id": 5, "content": ""}])
+        shown = self.json(log)
+        self.assertEqual((shown["projects"][0]["project"], shown["unread"]["lines"]), ("(none)", 1))
 
     def test_links_and_unreadable_logs(self):
         self.write(Log().user().request("m1", inp=1))
@@ -471,7 +486,8 @@ class Private(Case):  # [7]
         self.assertIsNone(item(good, role=None))
         self.assertIsNone(item(good, before="the "))
         for bad in ("http://example.com/o/r/issues/1", "https://u:p@example.com/o/r/issues/1", good + "?token=x", good + "#x",
-                    good + "/files", "https://example.com/o/r/wiki/1", good + " now"):
+                    good + "/files", "https://example.com/o/r/wiki/1", good + " now",
+                    "https://example.com/o/" + "r" * 500 + "/issues/1"):
             with self.subTest(bad):
                 self.assertIsNone(item(bad))
 
@@ -517,6 +533,8 @@ class Output(Case):
         self.write(Log().request("s1", inp=1), agent="agent-a", kind="k" * 5000)
         shown = self.json()
         self.assertEqual([len(shown["name"]), len(shown["role"]), len(shown["subagents"][0]["type"])], [200] * 3)
+        log = Log().user().bash("m1", "cg session set-context --area " + ",".join(["a" * 60] * 50) + " --project p")
+        self.assertEqual(len(self.json(log)["projects"][0]["area"]), 200)
 
     def test_closed_pipe(self):
         self.write(Log().user().request("m1", inp=1))
