@@ -1,5 +1,7 @@
 # Every hour from 07:00 to 21:00, in the server's time zone. The first run that
-# works sends the notice; the later ones only send the sign of life.
+# works sends the notice; the later ones send the sign of life, and a prompt for
+# a reminder whose time has come. For prompts closer to their time, see the
+# README, "Prompts at a time".
 [Unit]
 Description=Run cg notify every hour of the day
 

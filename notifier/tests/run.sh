@@ -76,7 +76,7 @@ header() { jq -r --arg h "$2" '.headers[$h] // "none"' "$(req "$1").json"; }
 
 # ---------------------------------------------------------------- environment
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 CONSIGLIERE_AUTO_UPDATE=0 CG_REMIND_TODAY=2026-12-02
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 CONSIGLIERE_AUTO_UPDATE=0 CG_REMIND_TODAY=2026-12-02 CG_REMIND_NOW=12:00
 unset CG_WORKSPACE CG_EXTENSION_WORKSPACE CG_SESSION_WORKTREE CG_SESSION_ID CLAUDE_CODE_SESSION_ID CG_COMMAND
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_SSH GIT_SSH_COMMAND http_proxy HTTP_PROXY all_proxy ALL_PROXY
 for v in DESTINATION URL TOKEN DETAIL HEARTBEAT_URL FAILURE_URL TEST_LIMIT; do unset "CG_NOTIFIER_$v"; done
@@ -117,7 +117,7 @@ new_ws() {
 }
 # remind SUMMARY DUE: one landed reminder
 remind() { cg remind add "$1" --due "$2" --project project-a >/dev/null && git add reminders && git commit -q -m "remind $1" || bad "setup: remind $1"; }
-fresh_day() { rm -f "$(git rev-parse --git-common-dir)"/cg-reminders/notified-*; clear_log; }
+fresh_day() { rm -f "$(git rev-parse --git-common-dir)"/cg-reminders/notified-* "$(git rev-parse --git-common-dir)"/cg-reminders/prompted-*; clear_log; }
 sent_mark() { [ -e "$(git rev-parse --git-common-dir)/cg-reminders/notified-$CG_REMIND_TODAY" ]; }
 # set_file NAME VALUE: a settings file
 set_file() { ( umask 077; mkdir -p "$XDG_CONFIG_HOME/cg-notifier"; printf '%s\n' "$2" >"$XDG_CONFIG_HOME/cg-notifier/$1" ); }
@@ -173,6 +173,22 @@ same "A1 no token" "$(header /push authorization)" none
 expect "A1 second run" 0 cg remind notify
 contains "A1 second run: says so" "already sent for 2026-12-02"
 same "A1 second run sends nothing" "$(reqs)" 1
+# a prompt at a time (#105): from cg remind notify, once the day's notice was sent
+cg remind add "Evening reading" --due 2026-12-02 --time 19:00 --project project-a >/dev/null && git add reminders && git commit -q -m timed || bad "setup: a timed reminder"
+clear_log
+expect "#105 prompt: webhook" 0 env CG_REMIND_NOW=19:00 cg notify run
+contains "#105 prompt: the run says so" "sent a prompt for 2026-12-02 to notifier (1 reminder at 19:00)"
+same "#105 prompt: one push, one sign of life" "$(reqs) $(reqs /push) $(reqs /alive)" "2 1 1"
+yes "#105 prompt: the payload" jq -e '.kind == "prompt" and .title == "1 reminder at 19:00" and .items[0].time == "19:00" and (.items | length) == 1' "$(req /push).body" >/dev/null
+use_webhook; set_file destination ntfy; set_file url "$BASE/topic"
+rm -f "$(git rev-parse --git-common-dir)"/cg-reminders/prompted-*; clear_log
+expect "#105 prompt: ntfy" 0 env CG_REMIND_NOW=19:00 cg remind notify
+same "#105 prompt: ntfy title" "$(header /topic x-title)" "1 reminder at 19:00"
+same "#105 prompt: ntfy text" "$(cat "$(req /topic).body")" "19:00 Evening reading  (project-a)"
+set_file detail counts; rm -f "$(git rev-parse --git-common-dir)"/cg-reminders/prompted-*; clear_log
+expect "#105 prompt: counts" 0 env CG_REMIND_NOW=19:00 cg notify run
+same "#105 prompt: counts give no time" "$(header /topic x-title) $(cat "$(req /topic).body")" "1 reminder now 1 due"
+use_webhook; git rm -q reminders/*evening-reading* && git commit -q -m "timed: gone" || bad "setup: remove the timed reminder"
 # byte for byte, also with a final newline, DEL and multi-byte characters
 clear_log
 printf '{"interface":"cg-notify","version":1,"date":"d","title":"t","text":"a\177 \303\251 \\u0007"}  \n\n' >"$T/odd"

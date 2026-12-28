@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- **Added:** prompts at a time. Once today's notice was sent, `cg remind notify` sends the reminders whose time has come since, once per reminder and time and in one payload per run. An overdue series is prompted on each day its rule falls on; an overdue one-off, and a series with `repeat-from: completion` that is overdue, only come in the day's notice. What was prompted is recorded in `<git common dir>/cg-reminders/prompted-<date>`.
+- **Changed:** the notify payload, still version 1, has `kind` (`day` or `prompt`) and a `time` for each item, and the day's `text` shows the time in front of the summary and sorts by it. A notifier written elsewhere that expects one payload a day has to look at `kind`. Only a workspace with a `due-time` gets prompts.
+- **Changed:** a later run on the same day now reads the landed state, so it can report invalid files or a missing landed branch again.
+- **Fixed:** when `awk` fails while a reminder is looked up, the command says so; before, it stopped without a message or said that no reminder matched. Error messages no longer need `awk`.
+- **Changed:** a wrong `CG_REMIND_NOW` stops only `done` and `notify`, which use it.
+
 ## 0.5.0
 
 - **Added:** a time of day for a reminder: `--time HH:MM` in `cg remind add` and `edit` (`edit --time ""` removes it), stored as `due-time: "HH:MM"`. `list`, `today` and the session agenda show it in front of the summary; within a day, reminders without a time come first, then by time. `list --json` and `today --json` give `due-time`, and the prompt of `cg remind start` a `time:` line. Whether a reminder is overdue still depends on its day alone, and `cg remind notify` doesn't use the time yet.

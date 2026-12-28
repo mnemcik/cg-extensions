@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- **Documented:** prompts at a reminder's time, which `reminders` 0.6.0 sends through this notifier: how late they come with the hourly examples, and what to change for a run every 5 minutes. No change to the commands or the default schedule.
+
 ## 0.1.0
 
 - **Added:** `cg notify send`, the notifier side of `cg/reminders`' [notify interface](../reminders/README.md#notify-interface): delivers one `cg-notify` version 1 payload to an [ntfy](https://ntfy.sh) topic (title and text; cut at whole lines to 4,096 bytes with a `+N more` line) or to any webhook (the JSON, unchanged). Exit 0 only on a 2xx answer.

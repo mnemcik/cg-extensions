@@ -444,7 +444,8 @@ add_r "T8 snoozed" --due 2026-12-01 --project p --time 19:00 --every day
 expect "T8 snooze" 0 env CG_REMIND_TODAY=2026-12-01 "$REMIND" snooze "$ID" --to 2026-12-02
 expect "T8 yesterday's, snoozed to today" 0 env CG_REMIND_NOW=08:00 "$REMIND" done "$ID"; same "T8 snoozed: tonight's is next" "$(due_of "$ID")" 2026-12-02
 file_lacks "T8 snoozed: recurrence-id gone" "reminders/$ID.md" '^recurrence-id:'
-for v in 8:00 24:00 noon 08:00:00; do expect "T8 CG_REMIND_NOW=$v" 1 env CG_REMIND_NOW="$v" "$REMIND" list; contains "T8 CG_REMIND_NOW=$v: says why" "CG_REMIND_NOW must be a time"; done
+for v in 8:00 24:00 noon 08:00:00; do expect "T8 CG_REMIND_NOW=$v" 1 env CG_REMIND_NOW="$v" "$REMIND" done "$ID"; contains "T8 CG_REMIND_NOW=$v: says why" "CG_REMIND_NOW must be a time"; done
+expect "T8 a bad CG_REMIND_NOW stops only what uses it" 0 env CG_REMIND_NOW=noon "$REMIND" list
 expect "T8 without the two variables" 0 env -u CG_REMIND_NOW -u CG_REMIND_TODAY "$REMIND" list
 
 # a failing awk stops every write with the right reason
@@ -473,6 +474,11 @@ for text in '/^x-/ { print }' 'fm == 2 { print' '## History['; do
   done
 done
 cmp -s reminders/2026-12-02-text-abcde2.md "$T/before" && ok || bad "a failed awk dropped the reminder's text"
+for text in 'index($2, ENVIRON["P"])' '{ print; exit }' '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s: %s'; do
+  expect "awk fails on '$text'" 1 env FAIL_TEXT="$text" PATH="$T/badtext:$PATH" "$REMIND" done 2026-12-02-text-abcde2
+  contains "awk fails on '$text': says so" "cannot read the reminders (awk failed)"
+done
+expect "every awk fails" 1 env FAIL_TEXT="" PATH="$T/badtext:$PATH" "$REMIND" done 2026-12-02-text-abcde2; contains "every awk fails: says so" "cg remind: cannot check the date (awk failed)"
 expect "awk fails on History: add" 1 env FAIL_TEXT='## History[' PATH="$T/badtext:$PATH" "$REMIND" add x --due today --project p
 same "awk fails on History: nothing is added" "$(ls reminders | wc -l)" "$n"
 
@@ -1475,6 +1481,7 @@ cat >"$NLOG/payload"
 # N_IGNORE: ignore TERM (only KILL stops it), and say so if it ever finishes
 [ -n "${N_IGNORE-}" ] && { trap '' TERM; sleep 8; : >"$NLOG/late"; }
 [ -n "${N_SLEEP-}" ] && { ( sleep "$N_SLEEP"; : >"$NLOG/late" ) & sleep "$N_SLEEP"; : >"$NLOG/late"; }
+[ -n "${N_SPOIL-}" ] && { rm -rf "$N_SPOIL"; mkdir "$N_SPOIL"; }
 [ -n "${N_ERR-}" ] && printf '%s\n' "$N_ERR" >&2
 [ -n "${N_OUT-}" ] && printf '%s\n' "$N_OUT"
 exit "${N_EXIT:-0}"
@@ -1507,12 +1514,12 @@ EOF
 import json, sys
 p = json.load(open(sys.argv[1])); a, b = sys.argv[2], sys.argv[3]
 assert p == {
-  "interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-02",
+  "interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-02", "kind": "day",
   "title": "2 reminders for 2026-12-02 (1 overdue)",
   "text": 'overdue 2d  Delete the "rollback" copy  (project-a)\ndue today  Water the plants  (areas garden, home)',
   "items": [
-    {"id": a, "summary": 'Delete the "rollback" copy', "due": "2026-11-30", "overdue_days": 2, "project": "project-a", "areas": []},
-    {"id": b, "summary": "Water the plants", "due": "2026-12-02", "overdue_days": 0, "project": None, "areas": ["garden", "home"]},
+    {"id": a, "summary": 'Delete the "rollback" copy', "due": "2026-11-30", "time": None, "overdue_days": 2, "project": "project-a", "areas": []},
+    {"id": b, "summary": "Water the plants", "due": "2026-12-02", "time": None, "overdue_days": 0, "project": None, "areas": ["garden", "home"]},
   ],
   "detail": "titles"}, p
 PY
@@ -1542,7 +1549,7 @@ PY
       python3 - "$NLOG/payload" <<'PY' && ok || bad "N4 counts payload: $(cat "$NLOG/payload")"
 import json, sys
 p = json.load(open(sys.argv[1]))
-assert p == {"interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-02",
+assert p == {"interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-02", "kind": "day",
   "title": "2 reminders for 2026-12-02 (1 overdue)", "text": "2 due, 1 overdue", "detail": "counts"}, p
 PY
     else
@@ -1657,6 +1664,110 @@ PY
       case "$(ls -ld "$sd")" in drwx------*) ok ;; *) chmod 700 "$sd"; bad "N6 state folder not repaired: $(ls -ld "$sd")" ;; esac
       [ -e "$sd/notified-2026-12-15" ] && ok || bad "N6 repaired state folder: no mark written"
     fi
+    # ---------------------------------------------------------------- D1-D8 prompts at a time
+    rm -rf "$T/pws"; cp -R "$T/nws" "$T/pws"; cd "$T/pws" || exit 1
+    git rm -rq --cached reminders; rm -rf reminders .git/cg-reminders; git commit -q -m empty
+    REC=.git/cg-reminders/prompted-2026-12-02
+    # at TIME [ARGS]: one run at TIME; the payload it sent, if any, is $NLOG/payload
+    at() { rm -f "$NLOG/payload"; local n=$1; shift; env CG_REMIND_NOW="$n" "$REMIND" notify "$@"; }
+    landed() { git add -A reminders && git commit -q -m reminders; }
+    # quiet NAME TIME: the run sends nothing
+    quiet() { expect "$1" 0 at "$2"; same "$1: says so" "$out" "already sent for 2026-12-02"; [ ! -e "$NLOG/payload" ] && ok || bad "$1: sent something"; }
+    sent() { sed 's/.*"items":\[//' "$NLOG/payload" | grep -o '"summary":"[^"]*"' | cut -d'"' -f4 | tr '\n' ','; }
+    add_r "Morning" --due today --project p --time 7:30 --every day; M=$ID
+    add_r "Evening" --due today --project p --time 19:00 --every day; E=$ID
+    add_r "Second evening" --due today --area home --time 19:30; F=$ID
+    add_r "No time" --due today --project p
+    add_r "Overdue one-off" --due 2026-12-01 --project p --time 18:00
+    add_r "Overdue daily" --due 2026-11-28 --project p --time 20:00 --every day; S=$ID
+    add_r "Overdue weekly, not today" --due 2026-11-26 --project p --time 20:00 --every week
+    add_r "Overdue, from completion" --due 2026-11-28 --project p --time 20:00 --every day --repeat-from completion
+    add_r "Overdue, ended yesterday" --due 2026-11-30 --project p --time 20:00 --every day --until 2026-12-01
+    landed
+    expect "D8 bad clock" 1 at 7pm; contains "D8 bad clock: says why" "CG_REMIND_NOW must be a time"
+    expect "D1 the day's notice" 0 at 08:00
+    contains "D1 says so" "sent the reminders for 2026-12-02 to phone (9 reminders for 2026-12-02 (5 overdue))"
+    same "D1 order" "$(sent)" "Overdue weekly, not today,Overdue daily,Overdue, from completion,Overdue, ended yesterday,Overdue one-off,No time,Morning,Evening,Second evening,"
+    case "$(cat "$NLOG/payload")" in *'"kind":"day"'*'overdue 1d  18:00 Overdue one-off  (p)\ndue today  No time  (p)\ndue today  07:30 Morning  (p)'*'"time":"07:30"'*) ok ;; *) bad "D1 payload: $(cat "$NLOG/payload")" ;; esac
+    same "D3 the notice covers what has come" "$(cat "$REC")" "$M 07:30"
+    case "$(ls -l "$REC")" in -rw-------*) ok ;; *) bad "D4 the record isn't private: $(ls -l "$REC")" ;; esac
+    quiet "D2 nothing has come since" 18:59
+    expect "D2 the first time" 0 at 19:00
+    same "D6 says so" "$out" "sent a prompt for 2026-12-02 to phone (1 reminder at 19:00)"
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$NLOG/payload" "$E" <<'PY' && ok || bad "D6 prompt payload: $(cat "$NLOG/payload")"
+import json, sys
+p = json.load(open(sys.argv[1]))
+assert p == {"interface": "cg-notify", "version": 1, "sender": "reminders", "date": "2026-12-02", "kind": "prompt",
+  "title": "1 reminder at 19:00", "text": "19:00 Evening  (p)",
+  "items": [{"id": sys.argv[2], "summary": "Evening", "due": "2026-12-02", "time": "19:00", "overdue_days": 0, "project": "p", "areas": []}],
+  "detail": "titles"}, p
+PY
+    else
+      skip "D6 prompt payload check (needs python3)"
+    fi
+    quiet "D2 not twice" 19:05
+    expect "D2 two times, and an overdue series" 0 at 20:00
+    contains "D6 two times: title" "(2 reminders, 19:30 to 20:00)"
+    same "D2 no overdue one-off, completion, ended or other weekday" "$(sent)" "Second evening,Overdue daily,"
+    case "$(cat "$NLOG/payload")" in *'"text":"19:30 Second evening  (areas home)\n20:00 Overdue daily  (p)"'*'"overdue_days":4'*) ok ;; *) bad "D6 text: $(cat "$NLOG/payload")" ;; esac
+    quiet "D2 all prompted" 20:05
+    same "D4 one line per reminder and time" "$(sort "$REC")" "$(printf '%s\n' "$M 07:30" "$E 19:00" "$F 19:30" "$S 20:00" | sort)"
+    # moved to a later time, added late, not landed, done or snoozed and landed
+    "$REMIND" edit "$F" --time 21:00 >/dev/null; quiet "D7 a change that hasn't landed" 21:10; landed
+    expect "D4 moved to a later time" 0 at 21:10; contains "D4 moved: prompted again" "(1 reminder at 21:00)"
+    add_r "Added late" --due today --project p --time 10:00; quiet "D7 not landed yet" 21:15; landed
+    expect "D2 landed after its time" 0 at 21:15; contains "D2 landed after its time: prompted" "(1 reminder at 10:00)"
+    add_r "Done before" --due today --project p --time 21:30; "$REMIND" done "$ID" >/dev/null
+    add_r "Snoozed before" --due today --project p --time 21:30; "$REMIND" snooze "$ID" --days 1 >/dev/null; landed
+    quiet "D7 done or snoozed before its time" 21:40
+    # a failed delivery records nothing
+    add_r "Fails first" --due today --project p --time 21:45; X=$ID; add_r "Same time" --due today --project p --time 21:45; landed
+    cp "$REC" "$T/rec"
+    expect "D4 a failed prompt" 1 env N_EXIT=3 CG_REMIND_NOW=21:45 "$REMIND" notify; contains "D4 a failed prompt: says so" "not delivered"
+    cmp -s "$REC" "$T/rec" && ok || bad "D4 a failed prompt was recorded"
+    expect "D4 the next run sends it" 0 at 21:50; contains "D6 one time, two reminders" "(2 reminders at 21:45)"
+    add_r "Secret title" --due today --project p --time 22:00; X=$ID; landed
+    expect "D6 counts" 0 at 22:00 --counts; contains "D6 counts: title" "(1 reminder now)"
+    case "$(cat "$NLOG/payload")" in *Secret*|*"$X"*|*22:00*|*items*) bad "D6 counts give something away: $(cat "$NLOG/payload")" ;; *'"kind":"prompt","title":"1 reminder now","text":"1 due","detail":"counts"}'*) ok ;; *) bad "D6 counts: $(cat "$NLOG/payload")" ;; esac
+    # --force sends the day's notice, and only adds to the record
+    cp "$REC" "$T/rec"; add_r "Covered by force" --due today --project p --time 22:10; X=$ID; landed
+    : >.git/cg-reminders/prompted-2026-10-01; : >.git/cg-reminders/prompted-2026-11-15
+    expect "D5 --force" 0 at 22:15 --force; contains "D5 --force: the day's notice" "sent the reminders for 2026-12-02"
+    same "D4 --force adds" "$(cat "$REC")" "$(cat "$T/rec"; echo "$X 22:10")"
+    [ ! -e .git/cg-reminders/prompted-2026-10-01 ] && [ -e .git/cg-reminders/prompted-2026-11-15 ] && ok || bad "D4 old records: $(ls .git/cg-reminders)"
+    # another day: its notice alone, which covers none of that day's times
+    expect "D5 tomorrow's notice" 0 at 22:20 --date tomorrow; contains "D5 tomorrow's notice: says so" "sent the reminders for 2026-12-03"
+    [ ! -e .git/cg-reminders/prompted-2026-12-03 ] && ok || bad "D3 a notice for tomorrow covered its times"
+    add_r "Not on another day" --due today --project p --time 22:20; landed; rm -f "$NLOG/payload"
+    expect "D5 no prompt for another day" 0 at 23:00 --date tomorrow; same "D5 another day: says so" "$out" "already sent for 2026-12-03"
+    expect "D3 tomorrow's prompts still come" 0 env CG_REMIND_TODAY=2026-12-03 CG_REMIND_NOW=08:00 "$REMIND" notify
+    contains "D3 tomorrow's prompt" "sent a prompt for 2026-12-03 to phone (1 reminder at 07:30)"
+    # the record: only a file of the user's own; nothing is sent otherwise
+    cp "$REC" "$T/rec"
+    for how in link folder unreadable; do
+      rm -rf "$REC"
+      case "$how" in
+        link) cp "$T/rec" "$T/rec-target"; ln -s "$T/rec-target" "$REC" ;;
+        folder) mkdir "$REC" ;;
+        unreadable) [ "$(id -u)" != 0 ] || continue; cp "$T/rec" "$REC"; chmod 000 "$REC" ;;
+      esac
+      expect "D4 record a $how" 1 at 23:10; contains "D4 record a $how: says so" "nothing was sent"
+      expect "D4 record a $how, --force" 1 at 23:10 --force
+      [ ! -e "$NLOG/payload" ] && ok || bad "D4 record a $how: sent"
+    done
+    rm -rf "$REC"; printf '%s' "$(cat "$T/rec")" >"$REC"   # cut off: no final newline
+    expect "D4 after a cut-off write" 0 at 23:10
+    same "D4 a line of its own" "$(sed '$d' "$REC")" "$(cat "$T/rec")"
+    # the record can't be written after the delivery
+    add_r "Spoiled" --due today --project p --time 23:15; landed; cp "$REC" "$T/rec"
+    expect "D4 record spoiled, prompt" 1 env N_SPOIL="$PWD/$REC" CG_REMIND_NOW=23:20 "$REMIND" notify
+    contains "D4 record spoiled: sent" "sent a prompt for 2026-12-02"; contains "D4 record spoiled: says so" "delivered, but cannot record it"
+    rm -rf "$REC" .git/cg-reminders/notified-2026-12-02; cp "$T/rec" "$REC"
+    expect "D4 record spoiled, day" 1 env N_SPOIL="$PWD/$REC" CG_REMIND_NOW=23:20 "$REMIND" notify
+    [ -e .git/cg-reminders/notified-2026-12-02 ] && ok || bad "D4 record spoiled: the day wasn't recorded"
+    rm -rf "$REC"
+    cd "$T/nws" || exit 1
     # no landed state at all
     rm -rf "$T/nws2"; mkdir "$T/nws2"; cp .cg.json "$T/nws2/"; cp -R .cg "$T/nws2/" 2>/dev/null
     ( cd "$T/nws2" && git init -q -b main && out=$("$REMIND" notify 2>&1); rc=$?

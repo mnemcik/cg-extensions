@@ -16,12 +16,19 @@ set -u
 LC_ALL=C
 export LC_ALL
 
-VERSION="0.5.0"
+VERSION="0.6.0"
 US=$'\037'
 
 # Messages can carry file names and values from the workspace: control bytes are shown as '?'.
-die()       { printf 'cg remind: %s\n' "$*" | noctl >&2; exit 1; }
-usage_die() { printf 'cg remind: %s\n' "$*" | noctl >&2; printf "Run 'cg remind help' for usage.\n" >&2; exit 2; }
+# When noctl fails (it needs awk), every byte that isn't plain ASCII text is.
+complain() {
+  local m
+  m=$(printf 'cg remind: %s\n' "$1" | noctl) && [ -n "$m" ] ||
+    m=$(printf 'cg remind: %s\n' "$1" | tr -d '\r' | tr '\001-\010\013-\037\177-\377' '?')
+  printf '%s\n' "$m" >&2
+}
+die()       { complain "$*"; exit 1; }
+usage_die() { complain "$*"; printf "Run 'cg remind help' for usage.\n" >&2; exit 2; }
 
 # ---------------------------------------------------------------- awk library
 # Shared by every awk program below. Dates are "YYYY-MM-DD" strings or day
@@ -679,7 +686,7 @@ resolve_id() {
   case "$want" in
     ''|.*|*[!a-z0-9-]*) die "'$want' is not a reminder id (ids use only a-z, 0-9 and '-')" ;;
   esac
-  matches=$(printf '%s\n' "$VIEW" | P="$want" awk -F"$US" '$2 != "" && !seen[$2]++ && ($2 == ENVIRON["P"] || index($2, ENVIRON["P"]) == 1) { print $2 }')
+  matches=$(printf '%s\n' "$VIEW" | P="$want" awk -F"$US" '$2 != "" && !seen[$2]++ && ($2 == ENVIRON["P"] || index($2, ENVIRON["P"]) == 1) { print $2 }') || die "cannot read the reminders (awk failed)"
   if printf '%s\n' "$matches" | grep -qxF -- "$want"; then printf '%s\n' "$want"; return; fi
   n=$(printf '%s' "$matches" | grep -c . || true)
   [ "$n" -eq 1 ] || {
@@ -692,11 +699,11 @@ resolve_id() {
 # record_of ID: the view's V line for ID, or exit naming why it is invalid.
 record_of() {
   local id=$1 errs
-  errs=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s: %s\n", $4, $5, $6 }')
+  errs=$(printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "X" && $2 == ENVIRON["I"] { printf "  %s: %s: %s\n", $4, $5, $6 }') || die "cannot read the reminders (awk failed)"
   [ -z "$errs" ] || die "$id is invalid, so cg remind won't act on it:
 $errs
 Fix the file (cg remind lint lists every error)."
-  printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "V" && $2 == ENVIRON["I"] { print; exit }'
+  printf '%s\n' "$VIEW" | I="$id" awk -F"$US" '$1 == "V" && $2 == ENVIRON["I"] { print; exit }' || die "cannot read the reminders (awk failed)"
 }
 
 # ---------------------------------------------------------------- dates and values
@@ -704,16 +711,18 @@ Fix the file (cg remind lint lists every error)."
 check_date() { calc valid "$1" || die "cannot check the date (awk failed); nothing was written"; }
 
 # clock: "<today> <time now>", both from one call of date(1), so midnight can't
-# fall between them.
+# fall between them. The time is checked by check_now, where it is used.
 clock() {
   local t=${CG_REMIND_TODAY:-} n=${CG_REMIND_NOW:-} d ok
   if [ -z "$t" ] || [ -z "$n" ]; then d=$(date '+%Y-%m-%d %H:%M'); t=${t:-${d% *}} n=${n:-${d#* }}; fi
   ok=$(check_date "$t") || exit $?
   [ "$ok" = 1 ] || die "CG_REMIND_TODAY must be a date YYYY-MM-DD, got '$t'"
-  case "$n" in [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;; *) die "CG_REMIND_NOW must be a time HH:MM, got '$n'" ;; esac
   printf '%s %s\n' "$t" "$n"
 }
 TODAY="" NOW=""
+check_now() {
+  case "$NOW" in [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;; *) die "CG_REMIND_NOW must be a time HH:MM, got '$NOW'" ;; esac
+}
 
 # read_time VALUE: a --time value as HH:MM.
 read_time() {
@@ -1068,6 +1077,7 @@ cmd_done() {
   done
   [ -n "$want" ] || usage_die "done: give the reminder's id"
   local given=$on
+  check_now
   if [ -n "$on" ]; then on=$(resolve_date --date "$on") || exit $?; else on=$TODAY; fi
   begin_write "$want"
   case "$R_STATUS" in
@@ -1698,44 +1708,68 @@ END {
 # ENVIRON["D"]; prints nothing when nothing is due. ENVIRON["COUNTS"] set:
 # counts only.
 NOTIFY_PROG='
-BEGIN { SEP = "\037"; FS = SEP; D = ENVIRON["D"]; dn0 = sdn(D); n = 0 }
+BEGIN {
+  SEP = "\037"; FS = SEP; D = ENVIRON["D"]; dn0 = sdn(D); n = 0
+  prompt = (ENVIRON["KIND"] == "prompt"); now = ENVIRON["NOW"]; nr = 0
+  # what was prompted already: "<id> <time>" lines
+  pf = ENVIRON["PROMPTED"]
+  if (pf != "") { while ((r = (getline pl < pf)) > 0) P[pl] = 1; if (r < 0) { bad = 1; exit } }
+}
+# comes_today: due today, or an overdue series counted from the schedule whose rule has an occurrence today
+function comes_today() {
+  if ($6 == D) return 1
+  return $9 != "" && $11 != "completion" && nextocc($9, sdn($10), dn0 - 1) == dn0
+}
 $1 == "V" && $5 == "needs-action" && $6 != "" && $6 <= D {
-  n++; id[n] = $2; due[n] = $6; pr[n] = $7; ar[n] = $8; su[n] = $16
-  over[n] = dn0 - sdn($6); key[n] = $6 SEP $2
+  t = $19
+  # LIVE: the run is for today, so a time that has come is prompted (or covered by the notice of the day)
+  ripe = (ENVIRON["LIVE"] != "" && t != "" && ("" t) <= ("" now) && !(($2 " " t) in P) && comes_today())
+  if (prompt && !ripe) next
+  if (ripe) rec[++nr] = $2 " " t
+  n++; id[n] = $2; due[n] = $6; pr[n] = $7; ar[n] = $8; su[n] = $16; tm[n] = t
+  over[n] = dn0 - sdn($6); key[n] = (prompt ? t : $6 (t == "" ? "" : " " t)) SEP $2
 }
 END {
+  if (bad) exit 3
   if (!n) exit
-  # insertion sort by due date, then id: overdue first, oldest first
+  # insertion sort by due date, time and id (overdue first, oldest first); a prompt by time and id
   for (i = 2; i <= n; i++) {
-    k = key[i]; a1 = id[i]; a2 = due[i]; a3 = pr[i]; a4 = ar[i]; a5 = su[i]; a6 = over[i]
-    for (j = i - 1; j >= 1 && key[j] > k; j--) { key[j + 1] = key[j]; id[j + 1] = id[j]; due[j + 1] = due[j]; pr[j + 1] = pr[j]; ar[j + 1] = ar[j]; su[j + 1] = su[j]; over[j + 1] = over[j] }
-    key[j + 1] = k; id[j + 1] = a1; due[j + 1] = a2; pr[j + 1] = a3; ar[j + 1] = a4; su[j + 1] = a5; over[j + 1] = a6
+    k = key[i]; a1 = id[i]; a2 = due[i]; a3 = pr[i]; a4 = ar[i]; a5 = su[i]; a6 = over[i]; a7 = tm[i]
+    for (j = i - 1; j >= 1 && key[j] > k; j--) { key[j + 1] = key[j]; id[j + 1] = id[j]; due[j + 1] = due[j]; pr[j + 1] = pr[j]; ar[j + 1] = ar[j]; su[j + 1] = su[j]; over[j + 1] = over[j]; tm[j + 1] = tm[j] }
+    key[j + 1] = k; id[j + 1] = a1; due[j + 1] = a2; pr[j + 1] = a3; ar[j + 1] = a4; su[j + 1] = a5; over[j + 1] = a6; tm[j + 1] = a7
   }
   no = 0; for (i = 1; i <= n; i++) if (over[i] > 0) no++
   title = n " reminder" (n == 1 ? "" : "s") " for " D (no ? " (" no " overdue)" : "")
   counts = (ENVIRON["COUNTS"] != "")
+  if (prompt) {
+    title = n " reminder" (n == 1 ? "" : "s")
+    if (counts) title = title " now"
+    else title = title (tm[1] == tm[n] ? " at " tm[1] : ", " tm[1] " to " tm[n])
+  }
   # jt: the JSON string of text, its lines joined with \n by concatenation
   # (values hold no control characters; jstr escapes quotes and backslashes)
-  if (counts) jt = jstr(n " due" (no ? ", " no " overdue" : ""))
+  if (counts) jt = jstr(n " due" (no && !prompt ? ", " no " overdue" : ""))
   else {
     jt = ""
     for (i = 1; i <= n; i++) {
       where = pr[i]; if (ar[i] != "") { a = ar[i]; gsub(/,/, ", ", a); where = where (where != "" ? "; " : "") "areas " a }
-      l = jstr((over[i] > 0 ? "overdue " over[i] "d" : "due today") "  " su[i] (where != "" ? "  (" where ")" : ""))
+      l = jstr((prompt ? "" : (over[i] > 0 ? "overdue " over[i] "d" : "due today") "  ") (tm[i] == "" ? "" : tm[i] " ") su[i] (where != "" ? "  (" where ")" : ""))
       jt = jt (i > 1 ? "\\n" : "") substr(l, 2, length(l) - 2)
     }
     jt = "\"" jt "\""
   }
-  printf "{\"interface\":\"cg-notify\",\"version\":1,\"sender\":\"reminders\",\"date\":%s,\"title\":%s,\"text\":%s", jstr(D), jstr(title), jt
+  printf "{\"interface\":\"cg-notify\",\"version\":1,\"sender\":\"reminders\",\"date\":%s,\"kind\":%s,\"title\":%s,\"text\":%s", jstr(D), jstr(prompt ? "prompt" : "day"), jstr(title), jt
   if (!counts) {
     printf ",\"items\":["
     for (i = 1; i <= n; i++) {
       m = split(ar[i], al, ","); a = ""; for (j = 1; j <= m; j++) a = a (j > 1 ? "," : "") jstr(al[j])
-      printf "%s{\"id\":%s,\"summary\":%s,\"due\":%s,\"overdue_days\":%d,\"project\":%s,\"areas\":[%s]}", (i > 1 ? "," : ""), jstr(id[i]), jstr(su[i]), jstr(due[i]), over[i], (pr[i] != "" ? jstr(pr[i]) : "null"), a
+      printf "%s{\"id\":%s,\"summary\":%s,\"due\":%s,\"time\":%s,\"overdue_days\":%d,\"project\":%s,\"areas\":[%s]}", (i > 1 ? "," : ""), jstr(id[i]), jstr(su[i]), jstr(due[i]), (tm[i] != "" ? jstr(tm[i]) : "null"), over[i], (pr[i] != "" ? jstr(pr[i]) : "null"), a
     }
     printf "]"
   }
   printf ",\"detail\":%s}\n", jstr(counts ? "counts" : "titles")
+  # after the payload: what a delivery records as prompted
+  for (i = 1; i <= nr; i++) print rec[i]
 }'
 
 # new_tmp FILE: an empty scratch file of our own, created under noclobber
@@ -1905,6 +1939,22 @@ send_payload() {
 }
 
 # cg remind notify [--date D] [--force] [--counts] (N1-N8)
+# check_prompted FILE: the record of what was prompted on a day is a regular file
+# of the user's own that can be read and written, or not there.
+check_prompted() {
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  if [ -L "$1" ] || [ ! -f "$1" ]; then die "$1 is not a regular file; refusing to use it, nothing was sent"; fi
+  [ -O "$1" ] || die "$1 is not owned by you; refusing to use it, nothing was sent"
+  { [ -r "$1" ] && [ -w "$1" ]; } || die "$1 can't be read and written; nothing was sent"
+}
+
+# add_prompted FILE LINES: adds LINES, on a line of their own also after a write that was cut off.
+add_prompted() {
+  ( [ ! -L "$1" ] && [ -f "$1" ] || exit 1
+    if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then printf '\n' >>"$1" || exit 1; fi
+    printf '%s\n' "$2" >>"$1" ) 2>/dev/null
+}
+
 cmd_notify() {
   local day="" dayset="" force="" counts=""
   while [ "$#" -gt 0 ]; do
@@ -1916,19 +1966,42 @@ cmd_notify() {
     esac
   done
   if [ -n "$dayset" ]; then day=$(resolve_date --date "$day") || exit $?; else day=$TODAY; fi
+  check_now
   find_notifier
   if [ -z "$NOTIFIER" ]; then echo "no notifier installed"; return 0; fi
-  local sd mark
+  local sd mark kind=day live="" record="" new="" recorded=1
   sd=$(notify_state_dir) || exit 1
   mark="$sd/notified-$day"
-  if [ -z "$force" ] && { [ -e "$mark" ] || [ -L "$mark" ]; }; then echo "already sent for $day"; return 0; fi
+  # today's notice was sent: only a prompt is left, for the times that have come since
+  if [ -z "$force" ] && { [ -e "$mark" ] || [ -L "$mark" ]; }; then
+    if [ "$day" != "$TODAY" ]; then echo "already sent for $day"; return 0; fi
+    kind=prompt
+  fi
+  if [ "$day" = "$TODAY" ]; then
+    live=1 record="$sd/prompted-$day"
+    check_prompted "$record"
+  fi
   [ -n "$LANDED" ] || die "no landed state to read: $LANDED_REF doesn't exist here (cg remind notify reads only the landed state, and never fetches)"
   LANDED_ONLY=1
   load_view
   report_invalid
-  local payload
-  payload=$(printf '%s\n' "$VIEW" | D="$day" COUNTS="$counts" awk "$AWK_LIB$NOTIFY_PROG") || die "cannot build the notification (awk failed)"
-  if [ -z "$payload" ]; then echo "nothing due on $day"; return 0; fi
+  local payload out prompted=""
+  [ ! -e "$record" ] || prompted=$record
+  out=$(printf '%s\n' "$VIEW" | D="$day" COUNTS="$counts" KIND="$kind" LIVE="$live" NOW="$NOW" PROMPTED="$prompted" awk "$AWK_LIB$NOTIFY_PROG") ||
+    die "cannot build the notification (awk failed); nothing was sent"
+  if [ -z "$out" ]; then
+    if [ "$kind" = prompt ]; then echo "already sent for $day"; else echo "nothing due on $day"; fi
+    return 0
+  fi
+  # the payload is the first line; the rest is what to record as prompted
+  IFS= read -r payload <<EOF
+$out
+EOF
+  new=${out:$((${#payload} + 1))}
+  if [ -n "$new" ] && [ ! -e "$record" ]; then
+    ( umask 077; set -C; : >"$record" ) 2>/dev/null || die "cannot create $record; nothing was sent"
+    check_prompted "$record"
+  fi
   write_tmp "$TMPLIST.payload" "$payload"
   send_payload "$TMPLIST.payload"
   # the notifier's output is data: control characters are shown as '?'
@@ -1939,17 +2012,28 @@ cmd_notify() {
     if [ "$SEND_HOW" = timeout ]; then die "not delivered: $NOTIFIER's notify send didn't finish within $SEND_LIMIT seconds; nothing recorded, the next run sends again"; fi
     die "not delivered: $NOTIFIER's notify send exited $SEND_RC; nothing recorded, the next run sends again"
   fi
+  if [ -n "$new" ] && ! add_prompted "$record" "$new"; then
+    recorded=""
+    complain "delivered, but cannot record it in $record; a later run can prompt for the same reminders again"
+  fi
+  if [ "$kind" = prompt ]; then
+    printf 'sent a prompt for %s to %s (%s)\n' "$day" "$NOTIFIER" "$(printf '%s' "$payload" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')" | noctl
+    [ -n "$recorded" ] || exit 1
+    return 0
+  fi
   rm -f "$mark"
-  # marks of days more than 31 days before this one are no longer needed
+  # marks and prompt records of days more than 31 days before this one are no longer needed
   local old f
   # counted from the earlier of the day and today: a run for a later day never removes recent marks
   old=$day; [ "$TODAY" \< "$old" ] && old=$TODAY
   old=$(calc add "$old" -31)
-  for f in "$sd"/notified-*; do
-    case "${f##*/notified-}" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) [ "${f##*/notified-}" \< "$old" ] && rm -f "$f" ;; esac
+  for f in "$sd"/notified-* "$sd"/prompted-*; do
+    f=${f##*/}
+    case "${f#*-}" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) [ "${f#*-}" \< "$old" ] && rm -f "$sd/$f" ;; esac
   done
   ( set -C; printf '%s\n' "$day" >"$mark" ) 2>/dev/null || printf 'cg remind: delivered, but cannot record it in %s; the next run for %s sends again\n' "$mark" "$day" | noctl >&2
   printf 'sent the reminders for %s to %s (%s)\n' "$day" "$NOTIFIER" "$(printf '%s' "$payload" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')" | noctl
+  [ -n "$recorded" ] || exit 1
 }
 
 cmd_help() {
@@ -2011,7 +2095,9 @@ hook's agenda; CG_REMIND_SESSION=off turns it off.
 notify hands the due set of a day (default today), read from the landed
 state only, to the installed notifier extension (the one declaring
 cg notify send), once a day; --force sends again, --counts sends counts
-only. With no notifier installed it does nothing.
+only. Once today's was sent, a run sends a prompt for the reminders whose time
+has come since, once per reminder and time. With no notifier installed it does
+nothing.
 
 Exit codes: 0 ok, 1 error, 2 usage; notify exits 130, 129 or 143 when
 interrupted (INT, HUP, TERM) while it waits for the notifier.
@@ -2037,7 +2123,7 @@ main() {
     case "$cmd" in list|ls|show|lint|today|session-start|start|notify) init_root read ;; *) init_root write ;; esac
   fi
   TODAY=$(clock) || exit 1
-  NOW=${TODAY#* } TODAY=${TODAY% *}
+  NOW=${TODAY#* } TODAY=${TODAY%% *}
   tmp_list
   case "$cmd" in lint) ;; *) init_landed ;; esac
   case "$cmd" in

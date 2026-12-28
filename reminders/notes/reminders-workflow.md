@@ -76,7 +76,7 @@ A session started with `cg remind start` gets a prompt with the reminder as data
 
 ## Notifications outside a session
 
-`cg remind notify` hands the day's due set to a **notifier extension** when the workspace has one installed (an extension declaring `cg notify send`, for example one that pushes to a phone); with none installed it prints `no notifier installed` and does nothing. It reads the landed state only, sends at most once a day per machine (`--force` sends again; `--counts` sends counts without titles), and is run by the notifier's own daily trigger, not by you or a session hook. The contract a notifier implements is in the extension's README, "Notify interface".
+`cg remind notify` hands the day's due set to a **notifier extension** when the workspace has one installed (an extension declaring `cg notify send`, for example one that pushes to a phone); with none installed it prints `no notifier installed` and does nothing. It reads the landed state only, sends the day's list once a day per machine, and on later runs a prompt for each reminder with a `due-time` that has come since, also on every day an overdue series falls on (`--force` sends the list again; `--counts` sends counts without titles), and is run by the notifier's own trigger, not by you or a session hook. The contract a notifier implements is in the extension's README, "Notify interface".
 
 ## How views are read
 

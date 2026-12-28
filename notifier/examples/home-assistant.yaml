@@ -18,7 +18,7 @@
 # and use https:// in the URLs, since the webhook ID is then the only protection.
 
 input_text:
-  cg_notifier_pushed: # the last day a notice was pushed
+  cg_notifier_pushed: # the last day a notice (or a prompt at a time) was pushed
     name: "cg notifier: last pushed day"
   cg_notifier_missing: # the last day of the "nothing pushed" warning
     name: "cg notifier: last missing-notice warning"
@@ -64,6 +64,7 @@ automation:
                 target: { entity_id: input_text.cg_notifier_failed }
                 data: { value: "{{ now().date() }}" }
 
+          # also a prompt at a time (kind: prompt), which comes after the day's notice
           - alias: "The notice: push it, then remember the day"
             conditions:
               - condition: template

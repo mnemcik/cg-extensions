@@ -1,6 +1,6 @@
 # notifier
 
-A Consigliere extension that sends the day's due reminders to your phone once a day, through [ntfy](https://ntfy.sh) or any webhook. It is a notifier for [`reminders`](../reminders/).
+A Consigliere extension that sends the day's due reminders to your phone once a day, and those with a time of day again when it comes, through [ntfy](https://ntfy.sh) or any webhook. It is a notifier for [`reminders`](../reminders/).
 
 ## Problem
 
@@ -11,7 +11,7 @@ A Consigliere extension that sends the day's due reminders to your phone once a 
 A scheduler you set up runs `cg notify run` every hour from 07:00 to 21:00. Each run:
 
 1. checks the settings and tools, and with `--pull` updates the checkout from `origin`;
-2. counts what is due, and calls `cg remind notify`, which hands the day's list to `cg notify send` once a day: the first run that works sends the notice, and later ones find the day already sent;
+2. counts what is due, and calls `cg remind notify`, which hands the day's list to `cg notify send` once a day: the first run that works sends the notice, and later ones find the day already sent, or send a [prompt](#prompts-at-a-time) for a reminder whose time has come;
 3. when all of it worked, sends a **sign of life**, so a monitoring service can warn you when the runs stop. When something failed it sends none, and calls the failure URL if you set one.
 
 | Contribution | What |
@@ -30,7 +30,7 @@ A request takes at most 30 seconds, and redirects aren't followed. A run stopped
 ## Install
 
 ```sh
-cg extension install cg/reminders   # 0.3.0 or later
+cg extension install cg/reminders   # 0.3.0 or later; prompts at a time need 0.6.0
 cg extension install cg/notifier
 ```
 
@@ -200,6 +200,36 @@ tail -F ~/Library/Logs/cg-notify.log   # Ctrl-C when the run has reported
 - **On a laptop, set no failure URL.** It often wakes before the network is up, and the next run succeeds.
 - A Mac that sleeps misses runs, so give the monitoring service a whole day before it warns.
 
+## Prompts at a time
+
+A reminder with a time of day (`cg remind add … --time 19:00`) is in the day's notice, and is sent once more, on its own, when its time has come. This needs `reminders` 0.6.0 or later, and nothing here has to be set.
+
+**A prompt comes with the first run after its time.** With the hourly examples that is up to an hour late, and a time after the last run (21:00) gets no prompt. For closer times, run every 5 minutes from 07:00 to 23:55:
+
+- **systemd:** in `cg-notify.timer`, `OnCalendar=*-*-* 07..23:00/5`.
+- **launchd** has no ranges. In `cg-notify.plist`, replace the entries of `StartCalendarInterval` with twelve that have only a minute, so it starts every 5 minutes all day, and `ProgramArguments` with a command that does nothing before 07:00:
+
+  ```xml
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>[ "$(date +%H)" -lt 7 ] || exec /Users/you/.local/bin/cg notify run</string>
+  </array>
+  ```
+  ```xml
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Minute</key><integer>5</integer></dict>
+    <!-- … 10 to 50 the same way … -->
+    <dict><key>Minute</key><integer>55</integer></dict>
+  </array>
+  ```
+
+- **The monitoring** has to know the new window: with Healthchecks the cron schedule `*/5 7-23 * * *`, in the Home Assistant example `21:10` in the second automation becomes `23:59`. The time to wait before a warning can stay.
+- **Don't start at midnight.** The first run of the day sends the day's notice, so it would arrive in the night.
+
 ## Notice when it stops
 
 "Nothing arrived" also means "nothing is due", so set `heartbeat-url`. How long to wait before a warning: on a server about 2 hours within the day's window, on a laptop a whole day.
@@ -226,7 +256,8 @@ If Home Assistant is down, nothing warns you: use a monitor that runs elsewhere 
 ## Limits
 
 - One destination at a time.
-- One notice a day. A reminder that lands after it was sent comes the next day.
+- One notice a day. A reminder that lands after it was sent comes the next day, unless it has a time that day: then the next run after that time sends a prompt.
+- A prompt's time is the local time of the machine that runs `cg notify run`. One missed on its day (the machine was off) isn't sent later.
 - A delivery is confirmed by the destination, not by the phone.
 - The number in the sign of life is what `cg remind today` shows in this checkout: what has landed, plus this checkout's own changes. The notice has only what has landed. So in a checkout you work in, a reminder you haven't landed (or ticked off without landing it) makes the two differ, and the Home Assistant example may warn that nothing was pushed. With `--pull` they are the same, since the checkout is clean.
 - Two runs at the same time can both send ([#96](https://github.com/mnemcik/cg-extensions/issues/96)). The examples never overlap.
