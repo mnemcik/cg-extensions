@@ -1623,9 +1623,9 @@ expect "K4 views don't read it" 0 "$REMIND" today; lacks "K4 views: no word" kin
 expect "K4 --notice works meanwhile" 0 "$REMIND" edit "$ID" --notice 1w
 rm -f reminders/*.md
 printf 'passport: 7m,1m\n' >"$T/kinds-target"
-for how in link folder dangling; do
+for how in link folder dangling fifo; do
   rm -rf reminders/kinds
-  case $how in link) ln -s "$T/kinds-target" reminders/kinds ;; folder) mkdir reminders/kinds ;; dangling) ln -s "$T/nowhere" reminders/kinds ;; esac
+  case $how in link) ln -s "$T/kinds-target" reminders/kinds ;; folder) mkdir reminders/kinds ;; dangling) ln -s "$T/nowhere" reminders/kinds ;; fifo) mkfifo reminders/kinds ;; esac
   expect "K3 $how" 1 "$REMIND" add x --due 2031-11-30 --project p --kind passport; contains "K3 $how: says so" "reminders/kinds: not a regular file"
   expect "K4 lint $how" 1 "$REMIND" lint
 done
@@ -1634,6 +1634,30 @@ if [ "$(id -u)" != 0 ]; then
   chmod 000 reminders/kinds; expect "K3 unreadable" 1 "$REMIND" add x --due 2031-11-30 --project p --kind passport; contains "K3 unreadable: says so" "reminders/kinds: the file can't be read"; chmod 644 reminders/kinds
 fi
 nothing_written "K3 not a file to read"
+# a kind that looks like a number is a name: 01 is not 1
+printf '01: 7m\n1e1: 3m\n' >reminders/kinds
+for k in 1 10; do expect "K3 $k is not there" 1 "$REMIND" add x --due 2031-11-30 --project p --kind $k; contains "K3 $k: lists them" "no kind '$k' in reminders/kinds (it has: 01, 1e1)"; done
+nothing_written "K3 a number"
+printf '01: 7m\n1: 1m\n' >reminders/kinds; expect "K4 lint: 01 and 1" 0 "$REMIND" lint
+add_r "K2 one" --due 2031-11-30 --project p --kind 1; same "K2 1 beside 01" "$(field "$ID" notice)" 1m; rm -f reminders/*.md
+# edit: a refusal leaves the reminder as it is
+add_r "Kept" --due 2031-11-30 --project p --notice 5m; cp "reminders/$ID.md" "$T/before"
+printf 'passport: 7m,1m\n' >reminders/kinds
+expect "K3 edit: unknown" 1 "$REMIND" edit "$ID" --kind visa; contains "K3 edit: unknown: lists them" "(it has: passport)"
+expect "K3 edit: empty" 2 "$REMIND" edit "$ID" --kind ""
+expect "K2 edit: with --notice" 2 "$REMIND" edit "$ID" --kind passport --notice 1m
+expect "K2 edit: with an empty --notice" 2 "$REMIND" edit "$ID" --notice "" --kind passport; contains "K2 edit: says so" "not both"
+expect "K3 edit: awk fails" 1 bad_awk kinds edit "$ID" --kind passport; contains "K3 edit: awk fails: says so" "cannot read reminders/kinds (awk failed)"
+expect "K4 lint: awk fails" 1 bad_awk kinds lint; contains "K4 lint: awk fails: says so" "cannot read reminders/kinds (awk failed)"
+printf 'passport: 7m,1m\nx\n' >reminders/kinds
+expect "K3 edit: a wrong line" 1 "$REMIND" edit "$ID" --kind passport; contains "K3 edit: a wrong line: the line" "reminders/kinds: line 2: not"
+rm -f reminders/kinds; expect "K3 edit: no file" 1 "$REMIND" edit "$ID" --kind passport; contains "K3 edit: no file: says so" "has no reminders/kinds"
+cmp -s "reminders/$ID.md" "$T/before" && ok || bad "K3 edit: a refusal changed the reminder"
+# edit --kind does what edit --notice does, also for a series snoozed without one
+printf 'passport: 7m,1m\n' >reminders/kinds; snoozed_series; cp "reminders/$ID.md" "$T/before"
+"$REMIND" edit "$ID" --notice 7m,1m >/dev/null || bad "K2 series --notice"; cp "reminders/$ID.md" "$T/with-notice"; cp "$T/before" "reminders/$ID.md"
+expect "K2 edit: a snoozed series" 0 "$REMIND" edit "$ID" --kind passport; cmp -s "reminders/$ID.md" "$T/with-notice" && ok || bad "K2 edit: --kind and --notice differ"
+rm -f reminders/*.md
 # K4: the file of the work tree that is written to
 git add reminders; git commit -q --allow-empty -m kinds; git worktree add -q -b s "$T/wkinds"; printf 'passport: 3m\n' >"$T/wkinds/reminders/kinds"
 ( cd "$T/wkinds" && "$REMIND" add "In the session" --due 2031-11-30 --project p --kind passport >/dev/null ) || bad "K4 add in a worktree"

@@ -784,39 +784,52 @@ check_notice() {
   [ "$ok" = 1 ] || usage_die "--notice: '$1' is not a list of periods before the due date (e.g. 7m,1m: 1-999 and d, w, m or y, separated by commas)"
 }
 
-# kinds_records: reminders/kinds, one "<kind>: <periods>" per line, as records:
-# K, kind, periods; or X, what is wrong (with its line). Nothing when there is no
-# such file. A wrong line's own text is never printed.
+# kinds_file [KIND]: reads reminders/kinds, one "<kind>: <periods>" per line, in one
+# awk call. Without KIND it prints what is wrong, one problem per line, or nothing.
+# With KIND it prints one record: "X", the first problem; "K", the periods of KIND; or
+# "N", the kinds there are. A wrong line's own text is never printed. Fails when awk
+# fails; with no such file it prints nothing.
 KINDS=reminders/kinds
-kinds_records() {
+kinds_file() {
+  local p=""
+  [ -z "${1-}" ] || p=X$US
   [ -e "$KINDS" ] || [ -L "$KINDS" ] || return 0
-  if [ -L "$KINDS" ] || [ ! -f "$KINDS" ]; then printf 'X%snot a regular file (a symbolic link or special file is never read)\n' "$US"; return 0; fi
-  [ -r "$KINDS" ] || { printf 'X%sthe file can'"'"'t be read\n' "$US"; return 0; }
-  awk -v SEP="$US" "$AWK_LIB"'
+  if [ -L "$KINDS" ] || [ ! -f "$KINDS" ]; then printf '%snot a regular file (a symbolic link or special file is never read)\n' "$p"; return 0; fi
+  [ -r "$KINDS" ] || { printf "%sthe file can't be read\n" "$p"; return 0; }
+  OP=kinds WANT=${1-} awk -v SEP="$US" "$AWK_LIB"'
+    function bad(m) { nbad++; if (want == "") print "line " NR ": " m; else if (nbad == 1) first = "line " NR ": " m }
+    BEGIN { want = ENVIRON["WANT"] "" }
     { sub(/\r$/, "") }
     /^[ \t]*$/ || /^#/ { next }
     {
-      c = index($0, ":"); k = substr($0, 1, c - 1); p = substr($0, c + 1)
-      if (c == 0 || k !~ /^[a-z0-9][a-z0-9-]*$/ || p !~ /^[ \t]/) { print "X" SEP "line " NR ": not \"<kind>: <periods>\", e.g. passport: 7m,1m (a kind is a slug: a-z, 0-9 and -)"; next }
-      p = trim(p)
-      if (!notice_ok(p)) print "X" SEP "line " NR ": the periods must be like 7m,1m (1-999 and d, w, m or y, separated by commas)"
-      else if (k in seen) print "X" SEP "line " NR ": the kind is already on line " seen[k]
-      else print "K" SEP k SEP p
+      c = index($0, ":"); k = substr($0, 1, c - 1); v = substr($0, c + 1)
+      if (c == 0 || !isslug(k) || v !~ /^[ \t]/) { bad("not \"<kind>: <periods>\", e.g. passport: 7m,1m (a kind is a slug: a-z, 0-9 and -)"); next }
+      v = trim(v)
+      if (!notice_ok(v)) bad("the periods must be like 7m,1m (1-999 and d, w, m or y, separated by commas)")
+      else if (k in seen) bad("the kind is already on line " seen[k])
+      else { period[k] = v; all = all (all == "" ? "" : ", ") k }
       if (!(k in seen)) seen[k] = NR
+    }
+    END {
+      if (want == "") exit
+      if (nbad) print "X" SEP first
+      else if (want in period) print "K" SEP period[want]
+      else print "N" SEP (all == "" ? "none" : all)
     }' "$KINDS"
 }
 
 # notice_of_kind KIND: the periods of a --kind value, or exit.
 notice_of_kind() {
-  local recs bad all
+  local rec
   valid_slug "$1" || usage_die "--kind: '$1' is not a slug ([a-z0-9][a-z0-9-]*)"
-  [ -e "$KINDS" ] || [ -L "$KINDS" ] || die "--kind $1: this workspace has no $KINDS; add the file with a line such as \"$1: 7m,1m\", or give --notice"
-  recs=$(kinds_records) || die "cannot read $KINDS (awk failed); nothing was written"
-  bad=$(printf '%s\n' "$recs" | awk -F"$US" '$1 == "X" { print $2; exit }')
-  [ -z "$bad" ] || die "$KINDS: $bad; nothing was written"
-  printf '%s\n' "$recs" | K="$1" awk -F"$US" '$1 == "K" && $2 == ENVIRON["K"] { print $3; f = 1 } END { exit !f }' && return 0
-  all=$(printf '%s\n' "$recs" | awk -F"$US" '$1 == "K" { s = s (s == "" ? "" : ", ") $2 } END { print s }')
-  die "--kind: no kind '$1' in $KINDS (it has: ${all:-none})"
+  rec=$(kinds_file "$1") || die "cannot read $KINDS (awk failed); nothing was written"
+  case "$rec" in
+    "K$US"?*) printf '%s\n' "${rec#*"$US"}" ;;
+    "X$US"*) die "$KINDS: ${rec#*"$US"}; nothing was written" ;;
+    "N$US"*) die "--kind: no kind '$1' in $KINDS (it has: ${rec#*"$US"})" ;;
+    '') die "--kind $1: this workspace has no $KINDS; add the file with a line such as \"$1: 7m,1m\", or give --notice" ;;
+    *) die "cannot read $KINDS; nothing was written" ;;
+  esac
 }
 
 # resolve_date WHAT VALUE: YYYY-MM-DD, today, tomorrow, +Nd or +Nw as a date.
@@ -1589,9 +1602,7 @@ $(session_files)
 EOF
     out=$(validate_set "" ${files[@]+"${files[@]}"}) || die "cannot read the reminders (awk failed)"
     nfiles=${#files[@]}
-    kinds=$(kinds_records) || die "cannot read $KINDS (awk failed)"
-    kinds=$(printf '%s\n' "$kinds" | K="$KINDS" awk -F"$US" '$1 == "X" { print ENVIRON["K"] ": " $2 }')
-    [ -z "$kinds" ] || nkinds=$(printf '%s\n' "$kinds" | grep -c .)
+    kinds=$(kinds_file) || die "cannot read $KINDS (awk failed)"
     if [ -d projects ]; then
       local todos=()
       for f in projects/*/todo.md; do [ -f "$f" ] && [ ! -L "$f" ] && todos+=("$f"); done
@@ -1610,8 +1621,11 @@ $dups"
   if [ -n "$warns" ]; then
     printf '%s\n' "$warns" | sed "s/: open todo/: warning: open todo/" | noctl
   fi
-  if [ "$nkinds" -gt 0 ]; then
-    printf '%s\n' "$kinds"
+  if [ -n "$kinds" ]; then
+    local k
+    while IFS= read -r k; do printf '%s: %s\n' "$KINDS" "$k"; nkinds=$((nkinds + 1)); done <<EOF
+$kinds
+EOF
     printf 'cg remind lint: %d error(s) in %s\n' "$nkinds" "$KINDS" >&2
     [ "$nerr" -gt 0 ] || return 1
   fi
