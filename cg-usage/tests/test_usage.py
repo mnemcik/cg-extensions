@@ -365,10 +365,10 @@ class Unreadable(Case):  # [6]
         os.symlink(target, os.path.join(self.project, SID, "subagents", "agent-link.jsonl"))
         os.mkfifo(os.path.join(self.project, SID, "subagents", "agent-fifo.jsonl"))
         os.chmod(closed, 0)
-        root = os.geteuid() == 0  # root can read it all the same
+        readable = os.access(closed, os.R_OK)  # as root, mostly
         shown = self.json()
-        self.assertEqual(shown["requests"], 2 if root else 1)
-        self.assertEqual(shown["unread"], {"logs": 0 if root else 1, "lines": 0})
+        self.assertEqual(shown["requests"], 2 if readable else 1)
+        self.assertEqual(shown["unread"], {"logs": 0 if readable else 1, "lines": 0})
 
     def test_a_linked_main_log_or_folder(self):
         log, moved = os.path.join(self.project, SID + ".jsonl"), os.path.join(self.config, "elsewhere", SID + ".jsonl")
