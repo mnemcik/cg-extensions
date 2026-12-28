@@ -10,8 +10,8 @@
     "line": { "type": "string", "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]*$", "description": "One line: no control characters (C0, DEL, C1), no Unicode bidi controls and no line or paragraph separators." },
     "rrule": {
       "type": "string",
-      "description": "The supported RRULE subset, parts in this order: FREQ, then INTERVAL (1-999), then one BY part. WEEKLY takes BYDAY weekdays; MONTHLY takes BYMONTHDAY (1..31, -1 for the last day) or ordinal BYDAY (1MO..5SU, -1MO..-5SU); DAILY and YEARLY take no BY part.",
-      "pattern": "^FREQ=(?:(?:DAILY|YEARLY)(?:;INTERVAL=[1-9][0-9]{0,2})?|WEEKLY(?:;INTERVAL=[1-9][0-9]{0,2})?(?:;BYDAY=(?:MO|TU|WE|TH|FR|SA|SU)(?:,(?:MO|TU|WE|TH|FR|SA|SU))*)?|MONTHLY(?:;INTERVAL=[1-9][0-9]{0,2})?(?:;BYMONTHDAY=(?:-1|[1-9]|[12][0-9]|3[01])(?:,(?:-1|[1-9]|[12][0-9]|3[01]))*|;BYDAY=-?[1-5](?:MO|TU|WE|TH|FR|SA|SU)(?:,-?[1-5](?:MO|TU|WE|TH|FR|SA|SU))*)?)$"
+      "description": "The supported RRULE subset, parts in this order: FREQ, then INTERVAL (1-999), then one BY part, then UNTIL=YYYYMMDD, the last day the series may fall on (a day its month does not have reads as the end of the month). WEEKLY takes BYDAY weekdays; MONTHLY takes BYMONTHDAY (1..31, -1 for the last day) or ordinal BYDAY (1MO..5SU, -1MO..-5SU); DAILY and YEARLY take no BY part.",
+      "pattern": "^FREQ=(?:(?:DAILY|YEARLY)(?:;INTERVAL=[1-9][0-9]{0,2})?|WEEKLY(?:;INTERVAL=[1-9][0-9]{0,2})?(?:;BYDAY=(?:MO|TU|WE|TH|FR|SA|SU)(?:,(?:MO|TU|WE|TH|FR|SA|SU))*)?|MONTHLY(?:;INTERVAL=[1-9][0-9]{0,2})?(?:;BYMONTHDAY=(?:-1|[1-9]|[12][0-9]|3[01])(?:,(?:-1|[1-9]|[12][0-9]|3[01]))*|;BYDAY=-?[1-5](?:MO|TU|WE|TH|FR|SA|SU)(?:,-?[1-5](?:MO|TU|WE|TH|FR|SA|SU))*)?)(?:;UNTIL=(?!0000)[0-9]{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))?$"
     }
   },
   "properties": {
@@ -63,7 +63,8 @@
       "else": { "not": { "required": ["completed"] } }
     },
     {
-      "if": { "required": ["rrule"] },
+      "$comment": "Only a series with an end (UNTIL) can be completed.",
+      "if": { "required": ["rrule"], "properties": { "rrule": { "not": { "pattern": ";UNTIL=" } } } },
       "then": { "properties": { "status": { "not": { "const": "completed" } } } }
     },
     {

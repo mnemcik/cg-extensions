@@ -112,8 +112,8 @@ expect "W1 unknown option" 2 "$REMIND" add thing --due today --project p --colou
 expect "W1 repeat-from without rule" 2 "$REMIND" add thing --due today --project p --repeat-from completion
 expect "W1 --on without --every" 2 "$REMIND" add thing --due today --project p --on MO
 expect "W1 every and rrule" 2 "$REMIND" add thing --due today --project p --every day --rrule FREQ=DAILY
-expect "W1 unsupported rule part" 2 "$REMIND" add thing --due today --project p --rrule "FREQ=DAILY;COUNT=3"
-contains "W1 names the part" "COUNT is not supported"
+expect "W1 unsupported rule part" 2 "$REMIND" add thing --due today --project p --rrule "FREQ=DAILY;BYHOUR=9"
+contains "W1 names the part" "BYHOUR is not supported"
 expect "W1 outside subset" 2 "$REMIND" add thing --due today --project p --rrule "FREQ=DAILY;BYDAY=MO"
 expect "W1 bad --every" 2 "$REMIND" add thing --due today --project p --every fortnight
 expect "W1 interval 0" 2 "$REMIND" add thing --due today --project p --every day --interval 0
@@ -218,6 +218,131 @@ add_r "No more" --due 2027-02-10 --project p --rrule 'FREQ=MONTHLY;INTERVAL=12;B
 expect "R1 no further occurrence" 1 "$REMIND" done "$ID"
 contains "R1 names the fix" "has no occurrence after"
 rm -f "reminders/$ID.md"
+
+# ================================================================ U1-U9 series that end (#105)
+rule_of() { field "$1" rrule; }
+# until_of RULE DUE [EXTRA ADD ARGS]: the stored rule of a new reminder.
+until_of() {
+  local rule=$1 due=$2; shift 2
+  add_r "end" --due "$due" --project p --rrule "$rule" "$@"
+  rule_of "$ID"; rm -f "reminders/$ID.md"
+}
+same "U3 daily, 7 times"          "$(until_of FREQ=DAILY 2026-12-07 --count 7)" 'FREQ=DAILY;UNTIL=20261213'
+same "U2 daily, until"            "$(until_of FREQ=DAILY 2026-12-07 --until 2026-12-13)" 'FREQ=DAILY;UNTIL=20261213'
+same "U2 until as +Nd"            "$(until_of FREQ=DAILY 2026-12-02 --until +3d)" 'FREQ=DAILY;UNTIL=20261205'
+same "U2 COUNT in the rule"       "$(until_of 'COUNT=7;FREQ=DAILY' 2026-12-07)" 'FREQ=DAILY;UNTIL=20261213'
+same "U2 UNTIL in any place"      "$(until_of 'freq=weekly;until=20261231;byday=mo' 2026-12-07)" 'FREQ=WEEKLY;BYDAY=MO;UNTIL=20261231'
+same "U3 once"                    "$(until_of FREQ=DAILY 2026-12-07 --count 1)" 'FREQ=DAILY;UNTIL=20261207'
+same "U3 weekly days"             "$(until_of 'FREQ=WEEKLY;BYDAY=MO,TH' 2026-12-07 --count 3)" 'FREQ=WEEKLY;BYDAY=MO,TH;UNTIL=20261214'
+same "U3 first due off the rule"  "$(until_of 'FREQ=WEEKLY;BYDAY=MO' 2026-12-02 --count 2)" 'FREQ=WEEKLY;BYDAY=MO;UNTIL=20261207'
+same "U3 monthly 31 skips"        "$(until_of FREQ=MONTHLY 2027-01-31 --count 3)" 'FREQ=MONTHLY;UNTIL=20270531'
+same "U3 yearly 29 February"      "$(until_of FREQ=YEARLY 2024-02-29 --count 2)" 'FREQ=YEARLY;UNTIL=20280229'
+same "U3 interval"                "$(until_of 'FREQ=DAILY;INTERVAL=3' 2026-12-07 --count 3)" 'FREQ=DAILY;INTERVAL=3;UNTIL=20261213'
+same "U3 999 times"               "$(until_of FREQ=DAILY 2026-12-07 --count 999)" 'FREQ=DAILY;UNTIL=20290831'
+
+# every refusal writes nothing
+n=$(ls reminders | wc -l)
+# no_add NAME TEXT ARGS...: add is refused as a usage error that says TEXT.
+no_add() { local name=$1 text=$2; shift 2; expect "$name" 2 "$REMIND" add x --project p "$@"; contains "$name: says why" "$text"; }
+no_add "U2 both"               "not both"                --due 2026-12-07 --every day --until 2026-12-13 --count 7
+no_add "U2 until without rule" "need a recurrence"       --due 2026-12-07 --until 2026-12-13
+no_add "U2 count without rule" "need a recurrence"       --due 2026-12-07 --count 7
+no_add "U2 count 0"            "whole number 1-999"      --due 2026-12-07 --every day --count 0
+no_add "U2 count 1000"         "whole number 1-999"      --due 2026-12-07 --every day --count 1000
+no_add "U2 count text"         "whole number 1-999"      --due 2026-12-07 --every day --count seven
+no_add "U2 empty until"        "is not a date"           --due 2026-12-07 --every day --until ""
+no_add "U2 no such day"        "not a real date"         --due 2026-12-07 --every day --until 2027-02-30
+no_add "U1 no such day typed"  "not a real date"         --due 2026-12-07 --rrule 'FREQ=DAILY;UNTIL=20270230'
+no_add "U2 UNTIL with a time"  "without a time"          --due 2026-12-07 --rrule 'FREQ=DAILY;UNTIL=20261213T190000Z'
+no_add "U2 UNTIL and COUNT"    "not both"                --due 2026-12-07 --rrule 'FREQ=DAILY;UNTIL=20261213;COUNT=7'
+no_add "U2 rule COUNT=0"       "whole number 1-999"      --due 2026-12-07 --rrule 'FREQ=DAILY;COUNT=0'
+no_add "U2 two ends"           "already has an end"      --due 2026-12-07 --rrule 'FREQ=DAILY;UNTIL=20261213' --count 7
+no_add "U2 two ends, COUNT"    "already has an end"      --due 2026-12-07 --rrule 'FREQ=DAILY;COUNT=7' --until 2026-12-13
+no_add "U3 count, completion"  "give --until"            --due 2026-12-07 --every day --repeat-from completion --count 7
+no_add "U3 COUNT, completion"  "give --until"            --due 2026-12-07 --rrule 'FREQ=DAILY;COUNT=7' --repeat-from completion
+no_add "U3 too few"            "fewer than 999"          --due 2027-01-31 --rrule 'FREQ=MONTHLY;INTERVAL=999' --count 999
+no_add "U5 end before due"     "before its due date"     --due 2026-12-07 --every day --until 2026-12-06
+same "U2-U5 refused adds write nothing" "$(ls reminders | wc -l)" "$n"
+
+# seven days, ticked each day
+add_r "Seven days" --due 2026-12-07 --project p --every day --count 7
+f="reminders/$ID.md"
+for d in 07 08 09 10 11 12; do
+  expect "U6 day $d" 0 env CG_REMIND_TODAY=2026-12-$d "$REMIND" done "$ID"
+  contains "U6 day $d goes on" "next due 2026-12-$(printf '%02d' $((10#$d + 1)))"
+done
+expect "U9 show on the last day" 0 "$REMIND" show "$ID"
+contains "U9 nothing after it" "Next occurrences: none, the series ends on 2026-12-13"
+expect "U6 the last day" 0 env CG_REMIND_TODAY=2026-12-13 "$REMIND" done "$ID"
+same "U6 says so" "$out" "done $ID; the series has ended"
+for l in 'status: completed' 'completed: 2026-12-13' 'last-done: 2026-12-13' 'due: 2026-12-13' 'dtstart: 2026-12-07' 'rrule: FREQ=DAILY;UNTIL=20261213' '- 2026-12-13: done; the series has ended'; do file_has "U6 file" "$f" "$l"; done
+expect "U7 a completed series is valid" 0 "$REMIND" lint
+expect "U6 done twice" 1 "$REMIND" done "$ID"
+contains "U6 done twice: says so" "already completed"
+cp "$f" "$T/ended"
+for a in '--due 2026-12-20' '--until 2026-12-20' '--count 3' '--every day' '--no-rrule' '--dtstart 2026-12-01' '--repeat-from schedule'; do
+  expect "U7 not reopened: $a" 1 "$REMIND" edit "$ID" $a
+  contains "U7 not reopened: $a: says so" "can't be reopened"
+done
+expect "U7 end not removed" 1 "$REMIND" edit "$ID" --until ""
+cmp -s "$f" "$T/ended" && ok || bad "U7: a refused edit wrote the file"
+expect "U7 other fields can change" 0 "$REMIND" edit "$ID" --summary "Seven days done"
+
+# late, early, snoozed, and an end between two occurrences
+add_r "Late" --due 2026-12-07 --project p --every day --count 7
+expect "U6 late, days left" 0 "$REMIND" done "$ID" --date 2026-12-10; same "U6 late skips" "$(due_of "$ID")" 2026-12-11
+expect "U6 after the end" 0 "$REMIND" done "$ID" --date 2026-12-20
+same "U6 after the end: says so" "$out" "done $ID (on 2026-12-20); the series has ended"
+same "U6 after the end: due stays" "$(due_of "$ID")" 2026-12-11
+add_r "Between" --due 2026-12-07 --project p --every week --until 2026-12-18
+expect "U6 between: first" 0 "$REMIND" done "$ID" --date 2026-12-07; same "U6 between: next" "$(due_of "$ID")" 2026-12-14
+expect "U6 between: last" 0 "$REMIND" done "$ID" --date 2026-12-14; same "U6 between: ended" "$(field "$ID" status)" completed
+add_r "Monthly end" --due 2026-12-31 --project p --every month --day -1 --until 2027-01-31
+expect "U6 on the end day" 0 "$REMIND" done "$ID" --date 2026-12-31; same "U6 on the end day: next" "$(due_of "$ID")" 2027-01-31
+expect "U6 monthly: last" 0 "$REMIND" done "$ID" --date 2027-01-31; same "U6 monthly: ended" "$(field "$ID" status)" completed
+add_r "Yearly end" --due 2026-12-24 --project p --every year --count 2
+expect "U6 yearly" 0 "$REMIND" done "$ID" --date 2026-12-24; same "U6 yearly: next" "$(due_of "$ID")" 2027-12-24
+expect "U6 yearly: last" 0 "$REMIND" done "$ID" --date 2027-12-24; same "U6 yearly: ended" "$(field "$ID" status)" completed
+add_r "Snoozed last" --due 2026-12-07 --project p --every day --count 1
+expect "U8 snooze past the end" 0 "$REMIND" snooze "$ID" --to 2026-12-10
+expect "U8 done" 0 "$REMIND" done "$ID" --date 2026-12-10
+same "U6 snoozed: its own date is back" "$(due_of "$ID") $(field "$ID" status)" "2026-12-07 completed"
+file_lacks "U6 snoozed: recurrence-id gone" "reminders/$ID.md" '^recurrence-id:'
+add_r "Completion end" --due 2026-12-07 --project p --rrule 'FREQ=DAILY;INTERVAL=10' --repeat-from completion --until 2026-12-20
+expect "U9 show, completion" 0 env CG_REMIND_TODAY=2026-12-11 "$REMIND" show "$ID"
+contains "U9 completion: none" "Next due if done today: none, the series ends on 2026-12-20"
+expect "U6 completion" 0 "$REMIND" done "$ID" --date 2026-12-08; same "U6 completion: next" "$(due_of "$ID")" 2026-12-18
+expect "U6 completion: last" 0 "$REMIND" done "$ID" --date 2026-12-18; same "U6 completion: ended" "$(field "$ID" status)" completed
+add_r "Show some" --due 2026-12-07 --project p --every day --count 3
+expect "U9 show" 0 "$REMIND" show "$ID"; contains "U9 only up to the end" "Next occurrences: 2026-12-08, 2026-12-09"; lacks "U9 not beyond" "2026-12-10"
+
+# edit
+add_r "Edit the end" --due 2026-12-07 --project p --every day --count 3
+f="reminders/$ID.md"
+expect "U4 change the end" 0 "$REMIND" edit "$ID" --until 2026-12-20; same "U4 changed" "$(rule_of "$ID")" 'FREQ=DAILY;UNTIL=20261220'
+file_has "U4 history" "$f" '- 2026-12-02: edited: until 2026-12-20'
+expect "U4 count from the due date" 0 "$REMIND" edit "$ID" --count 2; same "U4 counted" "$(rule_of "$ID")" 'FREQ=DAILY;UNTIL=20261208'
+expect "U4 count with a new due date" 0 "$REMIND" edit "$ID" --due 2026-12-10 --count 2; same "U4 counted from it" "$(rule_of "$ID")" 'FREQ=DAILY;UNTIL=20261211'
+cp "$f" "$T/before"
+expect "U5 due after the end" 2 "$REMIND" edit "$ID" --due 2026-12-12; contains "U5 says why" "before its due date"
+expect "U5 end before due" 2 "$REMIND" edit "$ID" --until 2026-12-09
+cmp -s "$f" "$T/before" && ok || bad "U5: a refused edit wrote the file"
+expect "U4 remove the end" 0 "$REMIND" edit "$ID" --until ""; same "U4 removed" "$(rule_of "$ID")" FREQ=DAILY
+file_has "U4 removed: history" "$f" '- 2026-12-02: edited: no end'
+expect "U4 new rule with an end" 0 "$REMIND" edit "$ID" --every week --count 2; same "U4 new rule" "$(rule_of "$ID")" 'FREQ=WEEKLY;UNTIL=20261214'
+expect "U4 new rule drops the end" 0 "$REMIND" edit "$ID" --every day; same "U4 dropped" "$(rule_of "$ID")" FREQ=DAILY
+"$REMIND" snooze "$ID" --to 2026-12-15 >/dev/null
+expect "U3 count of a snoozed one" 0 "$REMIND" edit "$ID" --count 3; same "U3 from its own date" "$(rule_of "$ID")" 'FREQ=DAILY;UNTIL=20261212'
+expect "U2 no-rrule with an end" 2 "$REMIND" edit "$ID" --no-rrule --until 2026-12-20
+add_r "One-off" --due 2026-12-07 --project p
+expect "U4 until on a one-off" 2 "$REMIND" edit "$ID" --until 2026-12-20; contains "U4 one-off: says why" "need a recurrence"
+"$REMIND" done "$ID" >/dev/null
+expect "U7 a completed one-off gets no series" 1 "$REMIND" edit "$ID" --every day --until 2026-12-20
+
+# U1: a day the month doesn't have, written in a file, is the month's end
+printf -- '---\nschema: 1\nsummary: "Feb"\nstatus: needs-action\ndue: 2027-02-27\nproject: p\ncreated: 2026-12-02\nrrule: FREQ=DAILY;UNTIL=20270230\ndtstart: 2027-02-27\n---\n' >reminders/2026-12-02-feb-abcde1.md
+expect "U1 month end" 0 "$REMIND" done 2026-12-02-feb-abcde1 --date 2027-02-27; same "U1 last day" "$(due_of 2026-12-02-feb-abcde1)" 2027-02-28
+expect "U1 month end: last" 0 "$REMIND" done 2026-12-02-feb-abcde1 --date 2027-02-28; contains "U1 ended" "the series has ended"
 
 # ================================================================ W3 snooze, W4 cancel, W5 edit
 add_r "Snooze me" --due 2026-12-01 --project p

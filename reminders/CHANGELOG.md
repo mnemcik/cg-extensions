@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- **Added:** a recurring reminder can end: `--until <date>` (the last day it may fall on) or `--count N` (N occurrences from the due date on) in `cg remind add` and `edit`, and `UNTIL=YYYYMMDD` or `COUNT=N` in `--rrule`. The end is stored as `UNTIL` in `rrule`; a count is turned into that date. `edit --until ""` removes it.
+- **Changed:** `cg remind done` on the last occurrence of such a series completes the reminder. An ended series can't be reopened. `cg remind show` lists occurrences only up to the end.
+- **Compatibility:** existing reminders are unaffected. A version before 0.4.0 treats a reminder with an end as invalid: it leaves it out, says so, and refuses to commit it.
+
 ## 0.3.1
 
 - **Fixed:** a failed read or sort in `cg remind list` (and `today --json`, which runs it) fails the command instead of printing `No reminders.`, an empty line or nothing with exit status 0; and a failure while the paths the session changed are collected fails every command that reads the view instead of silently leaving those changes out.

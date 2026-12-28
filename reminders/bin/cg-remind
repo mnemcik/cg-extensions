@@ -16,7 +16,7 @@ set -u
 LC_ALL=C
 export LC_ALL
 
-VERSION="0.3.1"
+VERSION="0.4.0"
 US=$'\037'
 
 # Messages can carry file names and values from the workspace: control bytes are shown as '?'.
@@ -83,8 +83,13 @@ function jstr(s,   o, i) {
   return "\"" o s "\""
 }
 
-# The rrule subset, in its written order: FREQ, then INTERVAL, then one BY part.
+# The rrule subset, in its written order: FREQ, then INTERVAL, then one BY part,
+# then UNTIL=YYYYMMDD (year 0001 on, month 01-12, day 01-31, as in the schema).
 function rr_ok(r,   N, D, M, O) {
+  if (r ~ /;UNTIL=/) {
+    if (r !~ /;UNTIL=[0-9][0-9][0-9][0-9](0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])$/ || r ~ /;UNTIL=0000/) return 0
+    r = substr(r, 1, length(r) - 15)
+  }
   N = "[1-9]([0-9]([0-9])?)?"
   D = "(MO|TU|WE|TH|FR|SA|SU)"
   M = "(-1|[1-9]|[12][0-9]|3[01])"
@@ -95,17 +100,25 @@ function rr_ok(r,   N, D, M, O) {
   return 0
 }
 function rr_parse(r,   n, p, i, k, v) {
-  RF = ""; RI = 1; RBD = ""; RBMD = ""
+  RF = ""; RI = 1; RBD = ""; RBMD = ""; RU = ""
   n = split(r, p, ";")
   for (i = 1; i <= n; i++) {
     k = p[i]; v = k; sub(/=.*/, "", k); sub(/^[^=]*=/, "", v)
     if (k == "FREQ") RF = v; else if (k == "INTERVAL") RI = v + 0
     else if (k == "BYDAY") RBD = v; else if (k == "BYMONTHDAY") RBMD = v
+    else if (k == "UNTIL") RU = untildn(v)
   }
 }
+# untildn(v): the day number of an UNTIL value; a day its month does not have
+# reads as the end of the month.
+function untildn(v,   y, m, d) {
+  y = substr(v, 1, 4) + 0; m = substr(v, 5, 2) + 0; d = substr(v, 7, 2) + 0
+  return dn(y, m, d > mlen(y, m) ? mlen(y, m) : d)
+}
 # canon(r): the canonical form of a rule typed in any part order and case, or
-# "ERR:<why>".
-function canon(r,   n, p, i, k, v, seen, f, iv, bd, bm, out) {
+# "ERR:<why>". A COUNT comes back as a last part ";COUNT=N", which is never
+# stored: apply_end turns it into an UNTIL.
+function canon(r,   n, p, i, k, v, seen, f, iv, bd, bm, un, ct, out) {
   r = toupper(r); sub(/^RRULE:/, "", r)
   if (r == "") return "ERR:the rule is empty"
   n = split(r, p, ";")
@@ -116,7 +129,8 @@ function canon(r,   n, p, i, k, v, seen, f, iv, bd, bm, out) {
     seen[k] = 1
     if (k == "FREQ") f = v; else if (k == "INTERVAL") iv = v
     else if (k == "BYDAY") bd = v; else if (k == "BYMONTHDAY") bm = v
-    else return "ERR:" k " is not supported (only FREQ, INTERVAL, BYDAY and BYMONTHDAY)"
+    else if (k == "UNTIL") un = v; else if (k == "COUNT") ct = v
+    else return "ERR:" k " is not supported (only FREQ, INTERVAL, BYDAY, BYMONTHDAY, UNTIL and COUNT)"
   }
   if (f == "") return "ERR:FREQ is missing"
   if (bd != "" && bm != "") return "ERR:give BYDAY or BYMONTHDAY, not both"
@@ -124,7 +138,17 @@ function canon(r,   n, p, i, k, v, seen, f, iv, bd, bm, out) {
   if (iv != "" && iv != "1") out = out ";INTERVAL=" iv
   if (bd != "") out = out ";BYDAY=" bd
   if (bm != "") out = out ";BYMONTHDAY=" bm
+  if (un != "" && ct != "") return "ERR:give UNTIL or COUNT, not both"
+  if (un != "") {
+    if (un !~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$/) return "ERR:UNTIL must be a date without a time, YYYYMMDD"
+    if (!isdate(substr(un, 1, 4) "-" substr(un, 5, 2) "-" substr(un, 7, 2))) return "ERR:UNTIL=" un " is not a real date (YYYYMMDD)"
+    out = out ";UNTIL=" un
+  }
   if (!rr_ok(out)) return "ERR:" out " is outside the supported subset"
+  if (ct != "") {
+    if (ct !~ /^[1-9]([0-9]([0-9])?)?$/) return "ERR:COUNT must be a whole number 1-999"
+    out = out ";COUNT=" ct
+  }
   return out
 }
 # mcands(y, m, d0): the occurrence day numbers of month y-m, for the parsed
@@ -147,10 +171,11 @@ function mcands(y, m, d0,   n, l, i, v, ml, first, last, w, ord, k, x) {
 }
 # nextocc(r, ds, after): the first occurrence of rule r anchored at day number
 # ds that is after day number after (and not before ds); -999999999 when
-# there is none up to 9999-12-31 (day numbers are negative before 1970, so
+# there is none up to its UNTIL, or up to 9999-12-31 (day numbers are negative before 1970, so
 # "none" must lie below the day number of 0001-01-01).
 function nextocc(r, ds, after,   x) {
   x = nextocc0(r, ds, after)
+  if (x != -999999999 && RU != "" && x > RU) return -999999999
   return (x != -999999999 && x > dn(9999, 12, 31)) ? -999999999 : x
 }
 function nextocc0(r, ds, after,   start, k, w0, d, n, l, i, WS, y0, m0, d0, mi, mi0, it, best, y, m, x) {
@@ -205,7 +230,7 @@ function addfreq(f, n, z,   y, m, d, mi) {
 
 # calc OP ARG... — one date or rule computation, printed on stdout.
 #   valid D | add D N | next RULE DTSTART AFTER COUNT | addfreq FREQ N D |
-#   canon RULE | week D (Monday of its ISO week and the ISO week label)
+#   canon RULE | until RULE (its last day; nothing without an UNTIL)
 calc() {
   OP=$1 A1=${2-} A2=${3-} A3=${4-} A4=${5-} awk "$AWK_LIB"'
   BEGIN {
@@ -214,6 +239,7 @@ calc() {
     if (op == "add") { print civ(sdn(a1) + a2); exit }
     if (op == "addfreq") { x = addfreq(a1, a2 + 0, sdn(a3)); if (x <= dn(9999, 12, 31)) print civ(x); exit }
     if (op == "canon") { print canon(a1); exit }
+    if (op == "until") { rr_parse(a1); if (RU != "") print civ(RU); exit }
     if (op == "next") {
       after = sdn(a3)
       for (i = 0; i < a4 + 0; i++) { x = nextocc(a1, sdn(a2), after); if (x == -999999999) exit; print civ(x); after = x }
@@ -335,9 +361,9 @@ function finish(   base, id, i, ar, n, s, j, json, k, line) {
     if (fv("status") == "completed" && !("completed" in F)) err("completed", "required when status is completed")
     if (fv("status") != "completed") absent("completed", "only allowed when status is completed")
     if ("rrule" in F) {
-      if (given("rrule") && !rr_ok(fv("rrule"))) err("rrule", "outside the supported subset: FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, then INTERVAL=N, then BYDAY (weekly days, or monthly 1MO..-1SU) or BYMONTHDAY (1..31, -1), in that order")
+      if (given("rrule") && !rr_ok(fv("rrule"))) err("rrule", "outside the supported subset: FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, then INTERVAL=N, then BYDAY (weekly days, or monthly 1MO..-1SU) or BYMONTHDAY (1..31, -1), then UNTIL=YYYYMMDD, in that order")
       if (!("dtstart" in F)) err("dtstart", "required with rrule")
-      if (fv("status") == "completed") err("status", "a recurring reminder is never completed: done moves its due date; cancel ends the series")
+      if (fv("status") == "completed" && fv("rrule") !~ /;UNTIL=/) err("status", "a recurring reminder without an end (UNTIL) is never completed: done moves its due date; cancel ends the series")
     } else {
       absent("dtstart", "only allowed with rrule"); absent("repeat-from", "only allowed with rrule")
       absent("recurrence-id", "only allowed with rrule"); absent("last-done", "only allowed with rrule")
@@ -869,8 +895,40 @@ rule_interval() {
   case "$R_RRULE" in *";INTERVAL="*) local i=${R_RRULE#*;INTERVAL=}; printf '%s\n' "${i%%;*}" ;; *) echo 1 ;; esac
 }
 
+# ended_by DATE: the rule of R_RRULE has an end, and DATE is after it. Compared
+# as digits, so an UNTIL day its month does not have works as the month's end.
+ended_by() {
+  case "$R_RRULE" in *";UNTIL="*) [ "${1//-/}" \> "${R_RRULE##*;UNTIL=}" ] ;; *) return 1 ;; esac
+}
+# apply_end UNTIL COUNT FIRST: gives R_RRULE the end UNTIL (a date), or the date of
+# the COUNTth occurrence where FIRST is the first; with neither, keeps its end.
+# Then refuses an end before FIRST.
+apply_end() {
+  local until=$1 count=$2 first=$3
+  if [ -n "$count" ]; then
+    [ "${R_REPEAT:-schedule}" != completion ] || usage_die "a count needs the dates in advance, and with --repeat-from completion they depend on when it is done; give --until <date>"
+    [ -n "$first" ] || die "a count needs a due date"
+    R_RRULE=${R_RRULE%;UNTIL=*}
+    until=$first
+    if [ "$count" -gt 1 ]; then
+      until=$(calc next "$R_RRULE" "$R_DTSTART" "$first" "$((count - 1))" | awk -v n="$((count - 1))" 'NR == n')
+      [ -n "$until" ] || usage_die "$R_RRULE has fewer than $count occurrences from $first"
+    fi
+  fi
+  [ -z "$until" ] || R_RRULE="${R_RRULE%;UNTIL=*};UNTIL=${until//-/}"
+  if [ -n "$first" ] && ended_by "$first"; then
+    usage_die "the series would end on $(calc until "$R_RRULE"), before its due date $first"
+  fi
+}
+# check_count N: a --count value.
+check_count() {
+  case "$1" in ''|*[!0-9]*|0*) usage_die "--count must be a whole number 1-999" ;; esac
+  [ "${#1}" -le 3 ] || usage_die "--count must be a whole number 1-999"
+}
+
 # ---------------------------------------------------------------- rules from options
-# build_rule EVERY INTERVAL ON DAY RRULE: the canonical rule, or exit.
+# build_rule EVERY INTERVAL ON DAY RRULE: the canonical rule, or exit. A COUNT in
+# RRULE is still its last part, for split_count.
 build_rule() {
   local every=$1 interval=$2 on=$3 day=$4 rrule=$5 r out
   if [ -n "$rrule" ]; then
@@ -897,9 +955,18 @@ build_rule() {
   printf '%s\n' "$out"
 }
 
+# split_count RULE HAS_END: RULE_BASE and RULE_COUNT from a build_rule result.
+# HAS_END: --until or --count was given too, so the rule can't have an end.
+RULE_BASE="" RULE_COUNT=""
+split_count() {
+  RULE_BASE=${1%;COUNT=*} RULE_COUNT=""
+  [ "$RULE_BASE" = "$1" ] || RULE_COUNT=${1##*;COUNT=}
+  [ -z "$2" ] || case "$1" in *";COUNT="*|*";UNTIL="*) usage_die "the --rrule already has an end; leave out --until and --count" ;; esac
+}
+
 # ---------------------------------------------------------------- commands
 cmd_add() {
-  local summary="" due="" project="" areas="" source="" every="" interval="" on="" day="" rrule="" repeat="" dtstart=""
+  local summary="" due="" project="" areas="" source="" every="" interval="" on="" day="" rrule="" repeat="" dtstart="" until="" count="" has_end=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --due)         [ "$#" -ge 2 ] || usage_die "--due needs a value"; due=$2; shift 2 ;;
@@ -913,6 +980,8 @@ cmd_add() {
       --rrule)       [ "$#" -ge 2 ] || usage_die "--rrule needs a value"; rrule=$2; shift 2 ;;
       --repeat-from) [ "$#" -ge 2 ] || usage_die "--repeat-from needs a value"; repeat=$2; shift 2 ;;
       --dtstart)     [ "$#" -ge 2 ] || usage_die "--dtstart needs a value"; dtstart=$2; shift 2 ;;
+      --until)       [ "$#" -ge 2 ] || usage_die "--until needs a value"; until=$2; has_end="$has_end u"; shift 2 ;;
+      --count)       [ "$#" -ge 2 ] || usage_die "--count needs a value"; count=$2; has_end="$has_end c"; shift 2 ;;
       --) shift; summary="$summary${summary:+ }$*"; break ;;
       -*) usage_die "add: unknown option $1" ;;
       *) summary="$summary${summary:+ }$1"; shift ;;
@@ -925,11 +994,21 @@ cmd_add() {
   [ -z "$project" ] || valid_slug "$project" || usage_die "project: '$project' is not a slug ([a-z0-9][a-z0-9-]*)"
   due=$(resolve_date --due "$due") || exit $?
   R_RRULE=$(build_rule "$every" "$interval" "$on" "$day" "$rrule") || exit $?
+  case "$has_end" in *u*c*|*c*u*) usage_die "give --until or --count, not both" ;; esac
+  split_count "$R_RRULE" "$has_end"
+  R_RRULE=$RULE_BASE
   if [ -z "$R_RRULE" ]; then
     [ -z "$repeat$dtstart" ] || usage_die "--repeat-from and --dtstart need a recurrence (--every or --rrule)"
+    [ -z "$has_end" ] || usage_die "--until and --count need a recurrence (--every or --rrule)"
   else
     if [ -n "$dtstart" ]; then dtstart=$(resolve_date --dtstart "$dtstart") || exit $?; else dtstart=$due; fi
     case "$repeat" in ''|schedule|completion) ;; *) usage_die "--repeat-from must be schedule or completion" ;; esac
+    case "$has_end" in
+      *u*) until=$(resolve_date --until "$until") || exit $? ;;
+      *c*) check_count "$count" ;;
+    esac
+    R_DTSTART=$dtstart R_REPEAT=$repeat
+    apply_end "$until" "${count:-$RULE_COUNT}" "$due"
   fi
   R_SUMMARY=$summary R_STATUS=needs-action R_DUE=$due R_PROJECT=$project R_AREAS=$areas
   R_SOURCE=$(oneline "$source") R_DTSTART=$dtstart R_REPEAT=$repeat R_RECID="" R_LASTDONE=""
@@ -941,6 +1020,14 @@ cmd_add() {
   save
   printf 'added %s\n' "$R_ID"
   printf '  %s\n' "reminders/$R_ID.md"
+}
+
+# end_series ON WHEN CUR: done on the last occurrence, CUR, of a series with an end.
+end_series() {
+  R_STATUS=completed R_COMPLETED=$1 R_LASTDONE=$1 R_DUE=$3 R_RECID=""
+  add_history "done$2; the series has ended"
+  save
+  printf 'done %s%s; the series has ended\n' "$R_ID" "$2"
 }
 
 cmd_done() {
@@ -964,10 +1051,12 @@ cmd_done() {
     local cur=${R_RECID:-$R_DUE} after next
     if [ "${R_REPEAT:-schedule}" = completion ]; then
       next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$on")
+      if ended_by "${next:-9999-99-99}"; then end_series "$on" "$when" "$cur"; return; fi
       [ -n "$next" ] || die "$R_RRULE counted from $on has no occurrence up to 9999-12-31; cancel the reminder or change its rule (cg remind edit)"
     else
       after=$on; [ "$cur" \> "$after" ] && after=$cur
       next=$(calc next "$R_RRULE" "$R_DTSTART" "$after" 1)
+      if ended_by "${next:-9999-99-99}"; then end_series "$on" "$when" "$cur"; return; fi
       [ -n "$next" ] || die "$R_RRULE from $R_DTSTART has no occurrence after $after; cancel the reminder or change its rule (cg remind edit)"
     fi
     R_DUE=$next R_RECID="" R_LASTDONE=$on
@@ -1038,6 +1127,7 @@ cmd_edit() {
   local want="" changed="" v
   local set_summary="" set_due="" set_project="" set_areas="" set_source="" every="" interval="" on="" day="" rrule=""
   local set_repeat="" set_dtstart="" no_rrule="" has_s=0 has_d=0 has_p=0 has_a=0 has_src=0 has_rep=0 has_dts=0
+  local until="" count="" has_end=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --summary)     [ "$#" -ge 2 ] || usage_die "--summary needs a value"; set_summary=$2; has_s=1; shift 2 ;;
@@ -1054,6 +1144,8 @@ cmd_edit() {
       --rrule)       [ "$#" -ge 2 ] || usage_die "--rrule needs a value"; rrule=$2; shift 2 ;;
       --repeat-from) [ "$#" -ge 2 ] || usage_die "--repeat-from needs a value"; set_repeat=$2; has_rep=1; shift 2 ;;
       --dtstart)     [ "$#" -ge 2 ] || usage_die "--dtstart needs a value"; set_dtstart=$2; has_dts=1; shift 2 ;;
+      --until)       [ "$#" -ge 2 ] || usage_die "--until needs a value"; until=$2; has_end="$has_end u"; shift 2 ;;
+      --count)       [ "$#" -ge 2 ] || usage_die "--count needs a value"; count=$2; has_end="$has_end c"; shift 2 ;;
       --no-rrule)    no_rrule=1; shift ;;
       -*) usage_die "edit: unknown option $1" ;;
       *) [ -z "$want" ] || usage_die "edit: give one reminder id"; want=$1; shift ;;
@@ -1062,15 +1154,27 @@ cmd_edit() {
   [ -n "$want" ] || usage_die "edit: give the reminder's id"
   local newrule=""
   newrule=$(build_rule "$every" "$interval" "$on" "$day" "$rrule") || exit $?
-  [ -z "$no_rrule" ] || [ -z "$newrule$set_repeat$set_dtstart" ] || usage_die "--no-rrule can't be combined with a new rule, --repeat-from or --dtstart"
-  [ "$has_s$has_d$has_p$has_a$has_src$has_rep$has_dts" != 0000000 ] || [ -n "$newrule$no_rrule" ] ||
-    usage_die "edit: nothing to change (give --summary, --due, --project, --area, --source, a rule, --repeat-from, --dtstart or --no-rrule)"
+  case "$has_end" in *u*c*|*c*u*) usage_die "give --until or --count, not both" ;; esac
+  split_count "$newrule" "$has_end"
+  newrule=$RULE_BASE
+  [ -z "$no_rrule" ] || [ -z "$newrule$set_repeat$set_dtstart$has_end" ] || usage_die "--no-rrule can't be combined with a new rule, --repeat-from, --dtstart, --until or --count"
+  [ "$has_s$has_d$has_p$has_a$has_src$has_rep$has_dts" != 0000000 ] || [ -n "$newrule$no_rrule$has_end" ] ||
+    usage_die "edit: nothing to change (give --summary, --due, --project, --area, --source, a rule, --repeat-from, --dtstart, --until, --count or --no-rrule)"
+  case "$has_end" in
+    *u*) [ -z "$until" ] || until=$(resolve_date --until "$until") || exit $? ;;
+    *c*) check_count "$count" ;;
+  esac
+  [ -n "$count" ] || count=$RULE_COUNT
   if [ "$has_s" = 1 ]; then set_summary=$(trimmed "$(oneline "$set_summary")"); [ -n "$set_summary" ] || usage_die "--summary can't be empty"; fi
   [ "$has_d" = 0 ] || { set_due=$(resolve_date --due "$set_due") || exit $?; }
   [ "$has_dts" = 0 ] || { set_dtstart=$(resolve_date --dtstart "$set_dtstart") || exit $?; }
   [ "$has_p" = 0 ] || [ -z "$set_project" ] || valid_slug "$set_project" || usage_die "project: '$set_project' is not a slug ([a-z0-9][a-z0-9-]*)"
   case "$set_repeat" in ''|schedule|completion) ;; *) usage_die "--repeat-from must be schedule or completion" ;; esac
   begin_write "$want"
+  if [ "$R_STATUS" = completed ] && { [ -n "$newrule$no_rrule$has_end" ] || [ "$has_d$has_rep$has_dts" != 000 ]; }; then
+    [ -z "$R_RRULE" ] || die "$R_ID is a series that has ended, and it can't be reopened; add a new reminder instead"
+    [ -z "$newrule" ] || die "$R_ID is completed, so it can't get a recurrence; add a new reminder instead"
+  fi
   [ "$has_s" = 0 ] || { R_SUMMARY=$set_summary; changed="$changed, summary"; }
   [ "$has_d" = 0 ] || { R_DUE=$set_due; changed="$changed, due $set_due"; }
   [ "$has_p" = 0 ] || { R_PROJECT=$set_project; changed="$changed, project"; }
@@ -1093,6 +1197,15 @@ cmd_edit() {
   if [ -n "$R_RRULE" ] && [ -z "$R_DTSTART" ]; then
     [ -n "$R_DUE" ] || die "a recurrence needs a due date or --dtstart"
     R_DTSTART=$R_DUE
+  fi
+  if [ -n "$has_end" ]; then
+    [ -n "$R_RRULE" ] || usage_die "--until and --count need a recurrence (the reminder has none; give --every or --rrule)"
+    if [ -z "$until$count" ]; then R_RRULE=${R_RRULE%;UNTIL=*}; changed="$changed, no end"; fi
+  fi
+  if [ -n "$R_RRULE" ] && { [ -n "$newrule$until$count" ] || [ "$has_d" = 1 ]; }; then
+    # the first occurrence: the due date given here, else the current occurrence's own date
+    if [ "$has_d" = 1 ]; then apply_end "$until" "$count" "$R_DUE"; else apply_end "$until" "$count" "${R_RECID:-$R_DUE}"; fi
+    [ -z "$until$count" ] || changed="$changed, until $(calc until "$R_RRULE")"
   fi
   add_history "edited: ${changed#, }"
   save
@@ -1205,13 +1318,19 @@ cmd_show() {
   line=$(record_of "$id") || exit 1
   load_record "$line"
   if [ -n "$R_RRULE" ] && [ "$R_STATUS" = needs-action ]; then
+    local next none=none
+    case "$R_RRULE" in *";UNTIL="*) none="none, the series ends on $(calc until "$R_RRULE")" ;; esac
     if [ "${R_REPEAT:-schedule}" = completion ]; then
-      printf '\nNext due if done today: %s\n' "$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY" | grep . || echo none)"
+      next=$(calc addfreq "$(rule_freq)" "$(rule_interval)" "$TODAY")
+      if [ -z "$next" ] || ended_by "$next"; then next=$none; fi
+      printf '\nNext due if done today: %s\n' "$next"
     else
       local from=$R_DUE
       # A snoozed occurrence: the next ones come after the later of the two dates.
       if [ -n "$R_RECID" ] && [ "$R_RECID" \> "$R_DUE" ]; then from=$R_RECID; fi
-      printf '\nNext occurrences: %s\n' "$(calc next "$R_RRULE" "$R_DTSTART" "$from" 3 | tr '\n' ' ' | sed 's/ $//; s/ /, /g')"
+      next=$(calc next "$R_RRULE" "$R_DTSTART" "$from" 3 | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
+      [ -n "$next" ] || case "$none" in *,*) next=$none ;; esac
+      printf '\nNext occurrences: %s\n' "$next"
     fi
   fi
 }
@@ -1789,12 +1908,14 @@ Usage:
                 [--source <url or path>]
                 [--every day|week|month|year [--interval N] [--on MO,TU,…|1MO,-1FR]
                  [--day N[,N…]] | --rrule <rule>]
+                [--until <date> | --count N]
                 [--repeat-from schedule|completion] [--dtstart <date>]
   cg remind done <id> [--date <date>]
   cg remind snooze <id> (--to <date> | --days N)
   cg remind cancel <id> [--reason <text>]
   cg remind edit <id> [--summary <s>] [--due <date>] [--project <slug>] [--area <slug>...]
                 [--source <s>] [--every … | --rrule <rule> | --no-rrule]
+                [--until <date> | --count N]
                 [--repeat-from schedule|completion] [--dtstart <date>]
   cg remind list [--status needs-action|completed|cancelled|all] [--project <slug>]
                 [--area <slug>] [--overdue] [--due-before <date>] [--due-after <date>]
@@ -1810,6 +1931,10 @@ Usage:
 Dates: YYYY-MM-DD, today, tomorrow, +Nd or +Nw; --due-before and --due-after
 leave out the day itself. Ids can be shortened to any unique prefix.
 CG_REMIND_TODAY=YYYY-MM-DD sets the day cg remind takes as today.
+
+--until is the last day a series may fall on, --count N ends it with its Nth
+occurrence from the due date on (stored as that date); edit --until "" removes
+the end. done on the last occurrence completes the reminder.
 
 today lists what is due today and overdue. start opens a new agent session
 for one reminder (through cg start, in the main worktree) when run in a

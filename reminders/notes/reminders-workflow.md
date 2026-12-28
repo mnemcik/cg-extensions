@@ -39,6 +39,7 @@ cg remind add "Renew the domain" --due 2027-01-15 --project website
 cg remind add "Check the backups" --due +1w --area website --every month --day -1
 cg remind add "Weekly review" --due tomorrow --project life --every week --on MO,FR
 cg remind add "Change the filter" --due 2027-03-01 --project garden --every month --interval 3 --repeat-from completion
+cg remind add "Read the meter" --due 2026-12-07 --area home --every day --count 7
 cg remind list                         # open reminders, sorted by due date
 cg remind list --overdue
 cg remind list --project website --by week
@@ -60,8 +61,9 @@ Dates are `YYYY-MM-DD`, `today`, `tomorrow`, `+Nd` or `+Nw`; `--due-before` and 
 
 ## Recurrence and snooze
 
-- A rule is `--every day|week|month|year`, with `--interval N`, `--on MO,TU,…` (weekly days, or monthly ordinal days such as `1MO` or `-1FR`) and `--day 1,15,-1` (monthly days, `-1` the last day), or `--rrule` with the same subset of iCalendar `RRULE` (`FREQ`, `INTERVAL`, one `BYDAY` or `BYMONTHDAY`). Anything else (`COUNT`, `UNTIL`, times, time zones) is refused. A date that doesn't exist (31 April) is skipped.
-- **Done** on a recurring reminder moves `due` to the next occurrence after both the done date and the current occurrence, so finishing early never repeats an occurrence and occurrences missed while it was overdue or snoozed are skipped, not stacked. With `repeat-from: completion`, the next date is the done date plus the interval (a month end is clamped). A recurring reminder never becomes `completed`; `cancel` ends the series.
+- A rule is `--every day|week|month|year`, with `--interval N`, `--on MO,TU,…` (weekly days, or monthly ordinal days such as `1MO` or `-1FR`) and `--day 1,15,-1` (monthly days, `-1` the last day), or `--rrule` with the same subset of iCalendar `RRULE` (`FREQ`, `INTERVAL`, one `BYDAY` or `BYMONTHDAY`, and an end). Anything else (times, time zones) is refused. A date that doesn't exist (31 April) is skipped.
+- **Done** on a recurring reminder moves `due` to the next occurrence after both the done date and the current occurrence, so finishing early never repeats an occurrence and occurrences missed while it was overdue or snoozed are skipped, not stacked. With `repeat-from: completion`, the next date is the done date plus the interval (a month end is clamped). `cancel` ends the series. To tick an occurrence of an earlier day without skipping today's, give that day: `cg remind done <id> --date <date>`.
+- **An end:** `--until <date>` is the last day the series may fall on; `--count N` ends it with the Nth occurrence, the due date being the first. It is stored as `UNTIL` in `rrule` (a count too, as the date it comes to, because missed occurrences are skipped), and a count doesn't work with `repeat-from: completion`. `cg remind edit <id> --until <date>` or `--count N` changes the end, `--until ""` removes it, and a new rule replaces it. **Done** on the last occurrence makes the reminder `completed`; an ended series isn't reopened. A series without an end never becomes `completed`.
 - **Snooze** moves `due` to a later day. On a recurring reminder it records the original date (`recurrence-id`) once, so the series doesn't shift.
 
 ## The session agenda
