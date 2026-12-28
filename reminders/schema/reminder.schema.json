@@ -23,6 +23,8 @@
     },
     "due": { "$ref": "#/$defs/date" },
     "due-time": { "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", "description": "A time of day on the due date, HH:MM, always written in double quotes: the local time of the machine that reads it, and the same on every occurrence of a series." },
+    "notice": { "type": "string", "pattern": "^[1-9][0-9]{0,2}[dwmy](?:,[1-9][0-9]{0,2}[dwmy])*$", "description": "How long before due the reminder starts to show: one or more periods, each 1-999 and d, w, m or y (7m,1m). A month end is clamped." },
+    "snoozed-until": { "$ref": "#/$defs/date", "description": "The day a snoozed reminder with a notice shows again; due stays the deadline." },
     "status": { "enum": ["needs-action", "completed", "cancelled"] },
     "project": { "$ref": "#/$defs/slug", "description": "Only the pattern is checked, not that the project exists." },
     "areas": { "type": "array", "items": { "$ref": "#/$defs/slug" } },
@@ -42,6 +44,8 @@
   "required": ["schema", "summary", "status", "created"],
   "dependentRequired": {
     "due-time": ["due"],
+    "notice": ["due"],
+    "snoozed-until": ["notice"],
     "rrule": ["dtstart"],
     "dtstart": ["rrule"],
     "repeat-from": ["rrule"],
@@ -63,6 +67,10 @@
       "if": { "required": ["status"], "properties": { "status": { "const": "completed" } } },
       "then": { "required": ["completed"] },
       "else": { "not": { "required": ["completed"] } }
+    },
+    {
+      "$comment": "With a notice, a snooze is kept in snoozed-until and never moves due.",
+      "not": { "required": ["notice", "recurrence-id"] }
     },
     {
       "$comment": "Only a series with an end (UNTIL) can be completed.",

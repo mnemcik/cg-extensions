@@ -94,7 +94,7 @@ automation:
               - action: notify.mobile_app_your_phone
                 data:
                   title: "Reminders: nothing was pushed"
-                  message: "{{ trigger.json.due }} due today, but no notice arrived here. Check the url setting, or land the reminders of the checkout the runs use."
+                  message: "{{ trigger.json.due }} due or coming up, but no notice arrived here. Check the url setting, or land the reminders of the checkout the runs use."
               - action: input_text.set_value
                 target: { entity_id: input_text.cg_notifier_missing }
                 data: { value: "{{ trigger.json.date }}" }

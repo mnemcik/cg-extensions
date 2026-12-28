@@ -11,7 +11,7 @@ A Consigliere extension that sends the day's due reminders to your phone once a 
 A scheduler you set up runs `cg notify run` every hour from 07:00 to 21:00. Each run:
 
 1. checks the settings and tools, and with `--pull` updates the checkout from `origin`;
-2. counts what is due, and calls `cg remind notify`, which hands the day's list to `cg notify send` once a day: the first run that works sends the notice, and later ones find the day already sent, or send a [prompt](#prompts-at-a-time) for a reminder whose time has come;
+2. counts what is due (with `reminders` 0.7.0, also what has a [notice before its deadline](../reminders/README.md#a-notice-before-a-deadline)), and calls `cg remind notify`, which hands the day's list to `cg notify send` once a day: the first run that works sends the notice, and later ones find the day already sent, or send a [prompt](#prompts-at-a-time) for a reminder whose time has come;
 3. when all of it worked, sends a **sign of life**, so a monitoring service can warn you when the runs stop. When something failed it sends none, and calls the failure URL if you set one.
 
 | Contribution | What |
@@ -202,7 +202,7 @@ tail -F ~/Library/Logs/cg-notify.log   # Ctrl-C when the run has reported
 
 ## Prompts at a time
 
-A reminder with a time of day (`cg remind add … --time 19:00`) is in the day's notice, and is sent again in a prompt when its time has come. There is no prompt for a time that had already come when the notice was sent, nor for an overdue one-off reminder or an overdue series that counts from completion: those are only in the notice. This needs `reminders` 0.6.0 or later, and nothing here has to be set.
+A reminder with a time of day (`cg remind add … --time 19:00`) is in the day's notice, and is sent again in a prompt when its time has come. There is no prompt for a time that had already come when the notice was sent, nor for an overdue one-off reminder or an overdue series that counts from completion: those are only in the notice. With a notice before its deadline (`--notice`), a reminder is in the day's notice every day until it is done or snoozed, without a prompt before the deadline, and a snooze past the deadline ends with a prompt on its day. This needs `reminders` 0.6.0 or later, and nothing here has to be set.
 
 **A prompt comes with the first run after its time.** With the hourly examples that is up to an hour late, and a time after the last run (21:00) gets no prompt. For closer times, run every 5 minutes from 07:00 to 23:55:
 

@@ -30,7 +30,7 @@ usage() {
     '       cg notify run [--pull]' \
     '' \
     'send delivers one cg-notify payload (cg remind notify calls it).' \
-    'run delivers what is due today, once a day, then sends a sign of life;' \
+    'run delivers the reminders of today, once a day, then sends a sign of life;' \
     '--pull first updates this checkout from origin. Meant for a scheduler.' \
     'Settings and set-up: the README of the notifier extension.'
 }

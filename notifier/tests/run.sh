@@ -188,6 +188,19 @@ same "#105 prompt: ntfy text" "$(cat "$(req /topic).body")" "19:00 Evening readi
 set_file detail counts; rm -f "$(git rev-parse --git-common-dir)"/cg-reminders/prompted-*; clear_log
 expect "#105 prompt: counts" 0 env CG_REMIND_NOW=19:00 cg notify run
 same "#105 prompt: counts give no time" "$(header /topic x-title) $(cat "$(req /topic).body")" "1 reminder now 1 due"
+# a notice before a deadline (#117): in the day's notice, and counted by the sign of life
+set_file detail titles; cg remind add "Renew the passport" --due 2027-06-30 --notice 7m --project project-a >/dev/null && git add reminders && git commit -q -m notice || bad "setup: a reminder with a notice"
+fresh_day
+expect "#117 notice: ntfy" 0 cg notify run
+same "#117 notice: ntfy title" "$(header /topic x-title)" "4 reminders for 2026-12-02 (1 overdue, 1 coming up)"
+contains_file() { if grep -qF -- "$3" "$2"; then ok; else bad "$1: $(cat "$2")"; fi; }
+contains_file "#117 notice: ntfy text" "$(req /topic).body" "due in 210d  Renew the passport  (project-a)"
+contains_file "#117 notice: the sign of life counts it" "$(req /alive).body" '"due":4}'
+use_webhook; fresh_day
+expect "#117 notice: webhook" 0 cg notify run
+yes "#117 notice: the payload" jq -e '.items[3].due_in_days == 210 and .items[3].overdue_days == 0 and (.items | length) == 4' "$(req /push).body" >/dev/null
+contains_file "#117 notice: webhook, the same count" "$(req /alive).body" '"due":4}'
+git rm -q reminders/*renew-the-passport* && git commit -q -m "notice: gone" || bad "setup: remove the reminder with a notice"
 use_webhook; git rm -q reminders/*evening-reading* && git commit -q -m "timed: gone" || bad "setup: remove the timed reminder"
 # byte for byte, also with a final newline, DEL and multi-byte characters
 clear_log

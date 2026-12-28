@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- **Changed:** texts only, for reminders with a notice before their deadline (`reminders` 0.7.0): the usage text, the README, and the warning in the Home Assistant example, which now says "due or coming up".
+
 ## 0.1.1
 
 - **Documented:** prompts at a reminder's time, which `reminders` 0.6.0 sends through this notifier: how late they come with the hourly examples, and what to change for a run every 5 minutes. No change to the commands or the default schedule.

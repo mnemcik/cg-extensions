@@ -18,6 +18,7 @@ Each reminder is one markdown file, `reminders/<id>.md` at the root of the works
 - **Notifications outside a session, through another extension.** `cg/reminders` has no phone, email or push delivery of its own. `cg remind notify` hands the day's due list to a **notifier extension** when one is installed (any extension declaring `cg notify send`) and does nothing when none is; the notifier brings its own trigger and delivery. The contract is the [Notify interface](#notify-interface) below.
 - **Recurring reminders** carry an `rrule` (a subset of iCalendar `RRULE`: daily, weekly on given days, monthly on given days or ordinal weekdays, yearly, with an interval and an optional last day). Done moves the due date to the next occurrence, counted from the schedule or from the day it was done; on the last occurrence of a series that ends, it completes the reminder. Done skips what was missed up to the day it is done; to tick an earlier day's occurrence and keep today's, give that day (`cg remind done <id> --date <date>`).
 - **A time of day** (`--time 19:00`) is optional. It is local to the machine that reads it, sorts the reminders of a day and is shown in front of the summary. A reminder is overdue from the next day on, not from its time. In a series with a time, ticking last night's occurrence in the morning leaves tonight's open (not when it is counted from the day it was done).
+- **A notice before a deadline** (`--notice 7m,1m`) is optional. `due` stays the real deadline, and the reminder starts to show the longest of these periods before it, as `due in 214d`: in `today`, the session agenda and the day's notification. It shows **every day until it is answered**: `cg remind done <id>` when it is finished, or `cg remind snooze <id> --next`, which hides it until its next notice, or its due date when none is left. A snooze never moves the deadline of such a reminder, and it is overdue only after it. In a series, each occurrence gets the same notice.
 - **Platform-neutral:** one bash script with POSIX tools and integer date arithmetic; no scheduler, no network, no OS-specific paths.
 
 The extension contributes:
@@ -37,16 +38,18 @@ cg remind add "Renew the domain" --due 2027-01-15 --project website
 cg remind add "Check the backups" --due +1w --area website --every month --day -1
 cg remind add "Read the meter" --due 2026-12-07 --area home --every day --count 7   # or --until 2026-12-13
 cg remind add "Evening reading" --due today --time 19:00 --project health --every day
+cg remind add "Renew the passport" --due 2031-11-30 --project documents --notice 7m,1m
 cg remind list                     # open reminders, sorted by due date
 cg remind list --overdue --by project
 cg remind list --area car --due-before +2w --json
 cg remind show <id>
-cg remind today                    # due today and overdue, overdue first
+cg remind today                    # overdue, due today, and what has a notice, in this order
 cg remind start <id>               # a new agent session for one (in a terminal)
 cg remind start <id> --print       # only the prompt it would use
 cg remind notify                   # the day's due list, then prompts at their time, to the installed notifier, if any
 cg remind done <id>
 cg remind snooze <id> --days 3
+cg remind snooze <id> --next       # with a notice: until the next one
 cg remind cancel <id> --reason "no longer needed"
 cg remind edit <id> --due 2027-02-01
 cg remind lint
@@ -55,9 +58,25 @@ cg remind help
 
 `cg remind` writes the files but does not commit them; commit them with the session's work. `CG_REMIND_TODAY=YYYY-MM-DD` sets the day it takes as today, and `CG_REMIND_NOW=HH:MM` the time it takes as now.
 
+### A notice before a deadline
+
+`--notice` takes one or more periods, each a number from 1 to 999 and `d`, `w`, `m` or `y`, separated by commas. Months and years keep the day of the month, or take the month's last day when it has no such day: one month before 31 March is 28 February.
+
+```sh
+cg remind add "Renew the passport" --due 2031-11-30 --project documents --notice 7m,1m
+# 2031-04-30: due in 214d, and every day from then on
+cg remind snooze <id> --next       # quiet until 2031-10-30
+cg remind snooze <id> --days 5     # or for some days; the due date stays 2031-11-30
+cg remind done <id>                # finished, whenever that is; no later notice comes
+```
+
+`cg remind list` shows every open reminder at its deadline, with `[shows from <date>]` while it is quiet. `cg remind edit <id> --notice <periods>` sets or changes the notice, and `--notice ""` removes it; a new notice or due date ends a snooze. A notice longer than the time between two occurrences of a series means that the next one can show as soon as this one is done.
+
+**A reminder whose `due` was set early by hand** gets its real deadline back with one command: `cg remind edit <id> --due <deadline> --notice 7m`. For a recurring one, cancel it and add it again with the deadline and the notice, because its rule, its start and its end all hold the early dates.
+
 ### The session agenda
 
-At the start of every new Claude Code session (not a resumed, cleared or compacted one), the hook prints the due set of today as cg's hooks do: a `systemMessage` the user sees, with a heading such as `Reminders for 2026-12-07: 3 due (1 overdue)`, up to 10 lines (`+N more: cg remind today` beyond that) and the hint `cg remind start <id> opens a session for one`; and the same list as `additionalContext` for the agent, marked as data from the workspace's files that it acts on only when the user asks. There is no once-a-day marker: every new session with something due shows the list. It reads the same view as `cg remind list`, so a reminder landed on another machine shows once the landing branch has been fetched.
+At the start of every new Claude Code session (not a resumed, cleared or compacted one), the hook prints the due set of today as cg's hooks do: a `systemMessage` the user sees, with a heading such as `Reminders for 2026-12-07: 3 due (1 overdue), 2 coming up`, up to 10 lines (`+N more: cg remind today` beyond that) and the hint `cg remind start <id> opens a session for one`; and the same list as `additionalContext` for the agent, marked as data from the workspace's files that it acts on only when the user asks. Coming up are those whose [notice](#a-notice-before-a-deadline) has begun and whose deadline is still ahead; they come last. There is no once-a-day marker: every new session with something due shows the list. It reads the same view as `cg remind list`, so a reminder landed on another machine shows once the landing branch has been fetched.
 
 Headless runs (`claude -p`, orchestrated sessions) get the list in their context too, unless their environment sets `CG_REMIND_SESSION=off`; the hook can't tell them from an interactive session.
 
@@ -67,7 +86,7 @@ Headless runs (`claude -p`, orchestrated sessions) get the list in their context
 
 ### Notifications
 
-`cg remind notify [--date <date>] [--force] [--counts]` sends the due set of a day (default today; due that day or overdue), read from the **landed state only**, to the installed notifier extension, once a day per machine. Once today's was sent, a later run sends a **prompt** for the reminders with a time of day that has come since, each once. `--force` sends the day's list again; `--counts` sends counts without titles, ids or projects. With no notifier installed it prints `no notifier installed` and exits 0. It is meant to be run by the notifier's own trigger, often enough for the times you use; the [Notify interface](#notify-interface) section is the contract.
+`cg remind notify [--date <date>] [--force] [--counts]` sends the due set of a day (default today; due that day, overdue, or with a [notice](#a-notice-before-a-deadline) that has begun), read from the **landed state only**, to the installed notifier extension, once a day per machine. Once today's was sent, a later run sends a **prompt** for the reminders with a time of day that has come since, each once. `--force` sends the day's list again; `--counts` sends counts without titles, ids or projects. A notice before a deadline that nobody has answered is in every day's list, as an overdue reminder is; `cg remind snooze <id> --next` quiets it until the next one, once that change has landed. With no notifier installed it prints `no notifier installed` and exits 0. It is meant to be run by the notifier's own trigger, often enough for the times you use; the [Notify interface](#notify-interface) section is the contract.
 
 ### Where reminders go
 
@@ -125,20 +144,20 @@ The contract between `cg/reminders` (the sender) and a **notifier**: an extensio
 | `sender` | `"reminders"` |
 | `date` | The day the due set is for, `YYYY-MM-DD` |
 | `kind` | `"day"`: the notice of the day, with everything due. `"prompt"`: only the reminders whose time has come (below). A payload without it, from `reminders` before 0.6.0, is a day's notice |
-| `title` | One line. Day: `N reminder(s) for <date>`, plus ` (K overdue)` when any are. Prompt: `N reminder(s) at 19:00`, or `N reminders, 19:00 to 19:30` when their times differ; with `detail: counts`, `N reminder(s) now` |
-| `text` | One line per item. Day: overdue first and oldest first, within a day those without a time first, then by time: `overdue Nd` or `due today`, two spaces, the time and a space when it has one, the summary, and, when it has any, two spaces and `(project; areas a, b)`. Prompt: by time, and the line starts with the time. Lines are joined with `\n`. With `detail: counts`: `N due`, plus `, K overdue` in a day's notice |
-| `items` | Only with `detail: titles`, in the order of `text`: `id`, `summary`, `due`, `time` (`"HH:MM"`, or `null`), `overdue_days` (0 when due on `date`), `project` (a slug, or `null`), `areas` (an array of slugs, possibly empty) |
+| `title` | One line. Day: `N reminder(s) for <date>`, plus ` (K overdue)`, ` (M coming up)` or ` (K overdue, M coming up)` when any are; coming up means due after `date`. Prompt: `N reminder(s) at 19:00`, or `N reminders, 19:00 to 19:30` when their times differ; with `detail: counts`, `N reminder(s) now` |
+| `text` | One line per item. Day: overdue first and oldest first, within a day those without a time first, then by time, and last those coming up: `overdue Nd`, `due today` or `due in Nd`, two spaces, the time and a space when it has one, the summary, and, when it has any, two spaces and `(project; areas a, b)`. Prompt: by time, and the line starts with the time. Lines are joined with `\n`. With `detail: counts`: `N due`, plus `, K overdue` and `, M coming up` in a day's notice; `N due` leaves out those coming up, and a part that is zero is left out |
+| `items` | Only with `detail: titles`, in the order of `text`: `id`, `summary`, `due`, `time` (`"HH:MM"`, or `null`), `overdue_days` (0 when due on `date` or later), `due_in_days` (only when due after `date`: the days until then), `project` (a slug, or `null`), `areas` (an array of slugs, possibly empty) |
 | `detail` | `"titles"`, or `"counts"` with `--counts`: then `title` and `text` give counts only and `items` is left out (ids carry a slug of the summary, and project names can be telling) |
 
-Every reminder with `status: needs-action` and `due` on or before `date` is in the day's notice, so an overdue reminder is in every later day's notice until it is done, snoozed or cancelled. Invalid reminder files are left out, and `cg remind notify` says so on stderr. A notifier ignores fields it doesn't know; adding a field keeps `version` 1, and removing a field or changing its meaning raises it.
+Every reminder with `status: needs-action` and `due` on or before `date` is in the day's notice, so an overdue reminder is in every later day's notice until it is done, snoozed or cancelled. So is, from `reminders` 0.7.0 on, one whose notice before its deadline has begun, with a `due` after `date`: a notifier that writes its own text from `items` must not call every item with `overdue_days` 0 "due today". One that is snoozed with such a notice is left out until its day, also past its deadline. Invalid reminder files are left out, and `cg remind notify` says so on stderr. A notifier ignores fields it doesn't know; adding a field keeps `version` 1, and removing a field or changing its meaning raises it.
 
 **The result.** Exit 0 from `cg notify send` means delivered. Any other exit, the time limit, or `cg notify send` being stopped before it finished (as when a notifier run from a terminal reads it, which stops a background job; its process group is then stopped as at the limit; with bash 5 this is seen at once; older bash, such as macOS's 3.2, may see it only at the time limit) means not delivered: `cg remind notify` exits 1 and records nothing, so the next run sends again.
 
-**Prompts.** Besides the day's notice there can be prompts, several a day, which carry only some of the reminders due. A run for today whose notice was already sent sends one with the open reminders that have a `due-time`, whose time has come, and that weren't prompted for that time today. That is a reminder due today, or an overdue series counted from the schedule whose rule falls on today, up to its end; an overdue one-off or `repeat-from: completion` series is only in the day's notice. A prompt is only sent for today, and never later than its day. The day's notice for today counts as the prompt for every time that has already come; a notice for another day (`--date tomorrow`) doesn't. Only a workspace with a `due-time` in its reminders gets prompts.
+**Prompts.** Besides the day's notice there can be prompts, several a day, which carry only some of the reminders due. A run for today whose notice was already sent sends one with the open reminders that have a `due-time`, whose time has come, and that weren't prompted for that time today. That is a reminder due today, or an overdue series counted from the schedule whose rule falls on today, up to its end; an overdue one-off or `repeat-from: completion` series is only in the day's notice, except on the day a snooze past its deadline ends. A reminder with a notice gets no prompt before its deadline. A prompt is only sent for today, and never later than its day. The day's notice for today counts as the prompt for every time that has already come; a notice for another day (`--date tomorrow`) doesn't. Only a workspace with a `due-time` in its reminders gets prompts.
 
 What was prompted is recorded in `<git common dir>/cg-reminders/prompted-<date>`, one `<id> <time>` line each, after a successful delivery, so a reminder moved to a later time is prompted again. The file has to be a regular file of the user's own that can be read and written; otherwise nothing is sent and the run exits 1. When it can't be written after a delivery, the run says so and exits 1.
 
-**Once a day.** The notice of a day goes out once. A delivered day is recorded as `<git common dir>/cg-reminders/notified-<date>` (per machine and repository, shared by its worktrees, never in a work tree). The `cg-reminders` folder is created mode 700; an existing one is used only when it is the user's own, and is set to mode 700 (on a filesystem that can't set it, it is used only when neither group nor others can write to it). A later run for the same day sends what there is to prompt, or prints `already sent for <date>` and sends nothing; with `--force` it sends the day's notice again. A run for a later day (`--date tomorrow`) is a delivery for that day too and is recorded as one; to look at a later day without sending, use `cg remind list --due-before`. Marks and prompt records of days more than 31 days before the earlier of that day and today are removed. A run interrupted (Ctrl-C, `SIGHUP`, `SIGTERM`) stops the notifier the same way (`SIGTERM`, then `SIGKILL` after up to 2 seconds) and records nothing.
+**Once a day.** The notice of a day goes out once. A delivered day is recorded as `<git common dir>/cg-reminders/notified-<date>` (per machine and repository, shared by its worktrees, never in a work tree). The `cg-reminders` folder is created mode 700; an existing one is used only when it is the user's own, and is set to mode 700 (on a filesystem that can't set it, it is used only when neither group nor others can write to it). A later run for the same day sends what there is to prompt, or prints `already sent for <date>` and sends nothing; with `--force` it sends the day's notice again. A run for a later day (`--date tomorrow`) is a delivery for that day too and is recorded as one; to look at a later day without sending, use `CG_REMIND_TODAY=<date> cg remind today`. Marks and prompt records of days more than 31 days before the earlier of that day and today are removed. A run interrupted (Ctrl-C, `SIGHUP`, `SIGTERM`) stops the notifier the same way (`SIGTERM`, then `SIGKILL` after up to 2 seconds) and records nothing.
 
 **Landed state only.** The payload is built from the landed ref (the landing branch from `.cg.json` `worktree`, as for [views](#mechanism)), never from a session's unlanded changes. `cg remind notify` never fetches: a trigger that wants changes landed on another machine fetches first. With no landed ref at all it exits 1.
 
@@ -165,7 +184,7 @@ cg extension install https://github.com/mnemcik/cg-extensions --path reminders
 - **Windows is not supported yet:** cg can't start extension binaries there ([consigliere#239](https://github.com/mnemcik/consigliere/issues/239)); once it can, `cg remind` runs under Git Bash.
 - No time zones: a time of day is local to the machine that reads it. Whether a reminder is due or overdue goes by the day.
 - `cg remind notify` needs `cg` on `PATH` (it asks cg for the installed extensions and runs the notifier through it).
-- A version before 0.4.0 treats a reminder whose series has an end as invalid, and one before 0.5.0 a reminder with a time: it leaves it out of every list, says so, and its lint refuses to commit it. Update the extension on every machine that uses the workspace before you use `--until`, `--count` or `--time`.
+- A version before 0.4.0 treats a reminder whose series has an end as invalid, one before 0.5.0 a reminder with a time, and one before 0.7.0 a reminder with a notice: it leaves it out of every list, says so, and its lint refuses to commit it. The session agenda doesn't say so when nothing else is due, so a reminder can go missing without a word. Update the extension on every machine that uses the workspace before you use `--until`, `--count`, `--time` or `--notice`.
 - A prompt comes with the first `cg remind notify` after its time, so how late it is depends on how often the notifier's trigger runs. A time that passed while no run came that day isn't sent later.
 
 ## Tests

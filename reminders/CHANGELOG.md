@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- **Added:** a notice before a deadline: `--notice 7m,1m` in `cg remind add` and `edit` (`edit --notice ""` removes it), stored as `notice`. `due` stays the real deadline; the reminder shows from the longest period before it, as `due in Nd`, every day until it is done or snoozed, in `today`, the session agenda (counted apart, `2 coming up`) and the day's notification. `list` shows `[shows from <date>]` while it is quiet, and `--json` gives `notice`, `snoozed-until` and `shows_from`.
+- **Added:** `cg remind snooze <id> --next` hides such a reminder until its next notice, or its due date. Any snooze of a reminder with a notice is stored as `snoozed-until` and leaves `due` alone; without a notice, snooze moves `due` as before.
+- **Changed:** the notify payload, still version 1: in a workspace that uses `--notice`, the day's notice also has reminders whose `due` is after `date`, with `due_in_days`. A notifier written elsewhere that calls every item with `overdue_days` 0 "due today" has to look at it.
+- **Compatibility:** existing reminders are unaffected. A version before 0.7.0 treats a reminder with a notice as invalid: it leaves it out, says so (the session agenda only when something else is due), and refuses to commit it.
+
 ## 0.6.0
 
 - **Added:** prompts at a time. Once today's notice was sent, `cg remind notify` sends the reminders whose time has come since, once per reminder and time and in one payload per run. An overdue series is prompted on each day its rule falls on; an overdue one-off, and a series with `repeat-from: completion` that is overdue, only come in the day's notice. What was prompted is recorded in `<git common dir>/cg-reminders/prompted-<date>`.
