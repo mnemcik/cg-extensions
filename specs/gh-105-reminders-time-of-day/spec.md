@@ -65,9 +65,10 @@ that time comes. A recurring reminder can have an end (`--until 2026-12-13`, `--
 - **T6** `list --json` and `today --json` give `due-time` when it is set. The prompt of `cg remind start` gets a line
   `time: 19:00`.
 - **T7** History names the time where it names a due date that `add` or `edit` set, and `edit` names a changed time.
-- **T8** `done` without `--date` on an overdue timed series doesn't skip an occurrence whose time hasn't come. Last night's
+- **T8** `done` without `--date` on a timed series counted from the schedule, when the occurrence's own date
+  (`recurrence-id`, else `due`) is before today, doesn't skip today's occurrence while its time hasn't come. Last night's
   reading ticked at 08:00 makes tonight's the next one, and doesn't end a series whose last reading is tonight. Ticking
-  today's own occurrence before its time moves on to the next, as now, and so does `--date`. `CG_REMIND_NOW=HH:MM`
+  today's own occurrence before its time moves on to the next, as now, and so does `--date`. `repeat-from: completion` keeps its rule, the done date plus the interval. `CG_REMIND_NOW=HH:MM`
   replaces the clock, as `CG_REMIND_TODAY` does the day; anything else in it is an error. A series without a time
   keeps today's rule (what was missed up to the done date is skipped); the README names `--date` for ticking an earlier day.
 - **T9** Until PR 3, `cg remind notify` sends timed reminders as it does others, without their time.
@@ -134,7 +135,7 @@ that time comes. A recurring reminder can have an end (`--until 2026-12-13`, `--
 5. Every refusal in U2-U5 and U7 writes nothing and names the reason; `edit` keeps, changes and removes an end (U4).
 6. A morning and an evening reminder on one day are two lines in time order in `list`, `today`, the agenda and `--json`
    (T3, T4, T6); without times the output is identical to 0.3.1 (C1, T3). `done` in the morning on yesterday's evening
-   reminder leaves today's, also on the last day of a series (T8).
+   reminder leaves today's, also on the last day of a series, and when yesterday's was snoozed to today (T8).
 7. Against a fake notifier: the day's notice, then one prompt per time as the clock moves; nothing twice; nothing for a
    time covered by the notice; again after a failed delivery; none for an overdue one-off, or for one done or snoozed and
    landed. A daily one last ticked days ago is still prompted today, and not after its end. A notice sent the evening

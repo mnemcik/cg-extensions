@@ -49,8 +49,8 @@ and "UNTIL", and the links to and from this issue. No other tracker was searched
 2. **Two prompts a day are two reminders.** One reminder with a list of times would need a separate "done" for each time.
 3. **Times are local** to the machine that reads them, with no time zone ("floating" in iCalendar). "19:00 before dinner"
    moves with the owner. A server that sends must have the owner's time zone; the hours of its timer already depend on it.
-4. **Overdue stays a matter of days.** At 20:00 a reminder for 19:00 is still "due today". Only `done`
-   on an overdue series and delivery look at the clock.
+4. **Overdue stays a matter of days.** At 20:00 a reminder for 19:00 is still "due today". Only delivery
+   looks at the clock, and `done` on a series whose current occurrence is from an earlier day.
 5. **The end of a series is stored as `UNTIL`, a date, inside `rrule`.** A count is turned into that date when it is
    entered. A stored `COUNT` would be ambiguous here, because missed occurrences are skipped, not made up.
 6. **Delivery at the time is part of this item.** Without it the evening reading still isn't prompted, which is the first
