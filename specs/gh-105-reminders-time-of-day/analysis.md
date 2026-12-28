@@ -31,7 +31,7 @@ and "UNTIL", and the links to and from this issue. No other tracker was searched
 | Issue | In common | What happens to it |
 |---|---|---|
 | #115, a routine's missed day shows as overdue | It asks for an end date for a series; most clock-bound reminders are routines | The end date is solved here. Lapsing stays there; it is decided here that a passed time doesn't make a reminder overdue on its own day, so #115 can define lapsing by the day |
-| #117, advance notice before a deadline | Also adds a date rule to a reminder and more than one notice for it | Stays. Its advance periods are in days, and don't depend on a time. A timed prompt goes out only on the due day |
+| #117, advance notice before a deadline | Also adds a date rule to a reminder and more than one notice for it | Stays. Its advance periods are in days, and don't depend on a time. A timed prompt goes out only on a day the reminder falls on |
 | #118, a series limited to a season | Also extends the recurrence rule | Stays. `UNTIL` ends a series for good; a season comes back. The rule's order leaves room for another part |
 | #116, the agenda is hard to scan | Same lines | Stays. The time goes in front of the summary; lines without a time don't change |
 | #82 (closed), phone delivery | Its spec says clock-bound reminders need more than one delivery a day, "a change of the interface first" | That change is made here, as an addition to version 1 |
@@ -49,7 +49,8 @@ and "UNTIL", and the links to and from this issue. No other tracker was searched
 2. **Two prompts a day are two reminders.** One reminder with a list of times would need a separate "done" for each time.
 3. **Times are local** to the machine that reads them, with no time zone ("floating" in iCalendar). "19:00 before dinner"
    moves with the owner. A server that sends must have the owner's time zone; the hours of its timer already depend on it.
-4. **Overdue stays a matter of days.** At 20:00 a reminder for 19:00 is still "due today".
+4. **Overdue stays a matter of days.** At 20:00 a reminder for 19:00 is still "due today". Only `done`
+   on an overdue series and delivery look at the clock.
 5. **The end of a series is stored as `UNTIL`, a date, inside `rrule`.** A count is turned into that date when it is
    entered. A stored `COUNT` would be ambiguous here, because missed occurrences are skipped, not made up.
 6. **Delivery at the time is part of this item.** Without it the evening reading still isn't prompted, which is the first

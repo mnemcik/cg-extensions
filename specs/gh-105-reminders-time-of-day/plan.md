@@ -16,7 +16,8 @@ updated by a pull request there, as for earlier releases.
 
 1. `due-time` in the validator, the schema, the record passed between the steps, and the file writer. Fixtures.
 2. `--time` in `add` and `edit`.
-3. `list`, `today`, the agenda, `--json` and `cg remind start` (T3-T6). A comparison of the output without times against
+3. The clock in `done` (T8).
+4. `list`, `today`, the agenda, `--json` and `cg remind start` (T3-T6). A comparison of the output without times against
    0.3.1.
 
 ## PR 3: delivery at the time (`reminders` 0.6.0, `notifier` 0.1.1)

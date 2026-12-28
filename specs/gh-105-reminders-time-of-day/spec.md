@@ -9,7 +9,9 @@ that time comes. A recurring reminder can have an end (`--until 2026-12-13`, `--
 ## Compatibility
 
 - **C1** `schema` stays `1`. Every file that is valid today stays valid, means the same, and is never rewritten for this.
-  In a workspace that uses neither feature, output for the user doesn't change; the notify payload gains fields (D6).
+  In a workspace that uses neither feature, output for the user doesn't change, with one exception: a `cg remind notify` after the day's notice now reads the
+  landed state to look for prompts, so it can report invalid files or a missing landed branch again. The notify payload
+  gains fields (D6).
 - **C2** A version before this one refuses a file that uses either feature, as it does any invalid file: reading commands
   leave it out and count it in "N invalid reminder(s) skipped", and its lint refuses a commit that stages it. It never
   shows such a reminder with the time or the end missing. The README says so. The workspace's `.cg.json` records the
@@ -63,7 +65,12 @@ that time comes. A recurring reminder can have an end (`--until 2026-12-13`, `--
 - **T6** `list --json` and `today --json` give `due-time` when it is set. The prompt of `cg remind start` gets a line
   `time: 19:00`.
 - **T7** History names the time where it names a due date that `add` or `edit` set, and `edit` names a changed time.
-- **T8** Until PR 3, `cg remind notify` sends timed reminders as it does others, without their time.
+- **T8** `done` without `--date` on an overdue timed series doesn't skip an occurrence whose time hasn't come. Last night's
+  reading ticked at 08:00 makes tonight's the next one, and doesn't end a series whose last reading is tonight. Ticking
+  today's own occurrence before its time moves on to the next, as now, and so does `--date`. `CG_REMIND_NOW=HH:MM`
+  replaces the clock, as `CG_REMIND_TODAY` does the day; anything else in it is an error. A series without a time
+  keeps today's rule (what was missed up to the done date is skipped); the README names `--date` for ticking an earlier day.
+- **T9** Until PR 3, `cg remind notify` sends timed reminders as it does others, without their time.
 
 ## Delivery at the time (PR 3, `reminders` 0.6.0, `notifier` 0.1.1)
 
@@ -87,7 +94,8 @@ that time comes. A recurring reminder can have an end (`--until 2026-12-13`, `--
     there and be created; a link or anything else is an error, and nothing is sent.
   - It is written after a successful delivery, before `notified-<date>` for a day's notice. A failed delivery records
     nothing, exits 1 as now, and the next run sends again.
-  - If writing it fails after the delivery, the run says so and exits 1.
+  - If writing it fails after the delivery, the run says so and exits 1. After a day's notice, `notified-<date>` is still
+    written, so the notice itself doesn't repeat.
   - Files of days more than 31 days back are removed with the `notified-` ones.
 - **D5** A prompt is only ever sent for today. `--date` with another day sends that day's notice alone, and `--force`
   sends the day's notice again, as now. A time missed on its day (the machine was off) isn't sent later.
@@ -98,8 +106,7 @@ that time comes. A recurring reminder can have an end (`--until 2026-12-13`, `--
   notice. The run prints `sent a prompt for <date> to <notifier> (<title>)`.
 - **D7** Like the day's notice, a prompt is built from the landed state only: a reminder ticked off and landed before its
   time isn't sent.
-- **D8** The clock is read once per run, together with the day. `CG_REMIND_NOW=HH:MM` replaces the time, as
-  `CG_REMIND_TODAY` does the day; anything else in it is an error. A run that `cg notify run` started just before midnight
+- **D8** The clock is read once per run, together with the day (T8). A run that `cg notify run` started just before midnight
   and that asks after it sends no prompt.
 - **D9** No change to the notifier's code or its default schedule. A prompt comes with the first run after its time, so
   with the hourly examples up to an hour late, and never for a time after the last run. Its README says this, and that
@@ -126,7 +133,8 @@ that time comes. A recurring reminder can have an end (`--until 2026-12-13`, `--
    on an occurrence; `repeat-from: completion` ends too (U3, U6, U9).
 5. Every refusal in U2-U5 and U7 writes nothing and names the reason; `edit` keeps, changes and removes an end (U4).
 6. A morning and an evening reminder on one day are two lines in time order in `list`, `today`, the agenda and `--json`
-   (T3, T4, T6); without times the output is identical to 0.3.1 (C1, T3).
+   (T3, T4, T6); without times the output is identical to 0.3.1 (C1, T3). `done` in the morning on yesterday's evening
+   reminder leaves today's, also on the last day of a series (T8).
 7. Against a fake notifier: the day's notice, then one prompt per time as the clock moves; nothing twice; nothing for a
    time covered by the notice; again after a failed delivery; none for an overdue one-off, or for one done or snoozed and
    landed. A daily one last ticked days ago is still prompted today, and not after its end. A notice sent the evening
