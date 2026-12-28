@@ -119,9 +119,17 @@ class Requests(Case):
                          (5, 7, 9, 112, 10))
         self.assertEqual((tokens["text"], tokens["tool_calls"]), (96, 6))  # 102 tokens over 100 and 6 characters
 
+    def test_tool_calls_of_all_lines(self):  # [1]
+        log = Log().user()
+        for _ in range(3):
+            log.request("m1", [{"type": "tool_use", "name": "Bash", "input": {}}], out=36)
+        log.request("m1", [{"type": "text", "text": "x" * 18}], out=36)
+        self.assertEqual(self.json(log)["tokens"]["tool_calls"], 18)
+
     def test_synthetic_and_lines_without_tokens(self):  # [1]
         log = Log().user().request("m1", inp=1).request("s1", model="<synthetic>", inp=50).request("m2", usage={"input_tokens": 0})
-        self.assertEqual(self.json(log)["requests"], 1)
+        shown = self.json(log)
+        self.assertEqual((shown["requests"], shown["unread"]["lines"]), (1, 0))
 
     def test_a_repeated_line_counts_once(self):
         log = Log().user().request("m1", [{"type": "text", "text": "abcd"}], inp=1, out=10)
@@ -146,6 +154,15 @@ class Requests(Case):
         shown = self.json()
         self.assertEqual((shown["requests"], shown["subagents"][0]["requests"]), (2, 1))
 
+    def test_subagent_lines_in_the_main_log(self):
+        log = Log().user().request("m1", inp=1).user("<task-notification>", isSidechain=True)
+        log.request("s1", w1=5000, isSidechain=True).request("s2", inp=1, isSidechain=True).request("m2", inp=1)
+        self.write(log)
+        self.write(Log().request("s1", w1=5000), agent="agent-a", kind="Explore")
+        shown = self.json()
+        self.assertEqual({s["type"]: s["requests"] for s in shown["subagents"]}, {"Explore": 1, "(unknown)": 1})
+        self.assertEqual((shown["context"]["largest_request"], shown["short_wakes"]["count"]), (1, 0))
+
     def test_subagent_without_a_type(self):
         self.write(Log().user().request("m1", inp=1))
         self.write(Log().request("s1", inp=1), agent="agent-a")
@@ -169,7 +186,9 @@ class Projects(Case):
             "here-document": ("cat <<EOF\n" + good + "\nEOF", done, False),
             "here-document, quoted delimiter": ("cat > x <<-'EOF'\n" + good + "\n\tEOF\ntrue", done, False),
             "here-document in quotes": ('git commit -m "$(cat <<\'EOF\'\nsay "hi\n' + good + '\nEOF\n)"', done, False),
-            "comment": ("# x\n#" + good, done, False),
+            "comment": ("# x\n# ; " + good, done, False),
+            "help": (good + " --help", "", False),
+            "very deep": ("$(" * 5000 + "\n" + good, done, False),
             "an argument": ("echo " + good, done, False),
             "invalid project": ("cg session set-context --area tools --project Other", done, False),
             "invalid area": ("cg session set-context --area 'a,,b' --project other", done, False),
@@ -197,6 +216,9 @@ class Projects(Case):
             "in a $( )": ("x=$(" + plain + ")", "", False),
             "in a group": ("(cd /w; " + plain + ")", done, False),
             "in an if": ("if " + plain + "; then true; fi", done, False),
+            "after arithmetic": ("((x = 1<<2))\nfor ((i=0;i<(1<<3);i++)); do :; done\ny=$((1<<2))\n" + plain, done, False),
+            "after a redirection": ("2>/dev/null >x " + plain, "", False),
+            "after a here-document with CRLF": ("cat <<EOF\r\nx\r\nEOF\r\n" + plain, done, False),
             "in a case": ("case x in\nx) " + plain + ";;\nesac", done, False),
         }
         for name, (command, result, error) in cases.items():
@@ -239,6 +261,11 @@ class Findings(Case):
         self.assertEqual(self.finding(self.idle(187_500, other=424_999)), ["idle_rewrites"])
         self.assertEqual(self.finding(self.idle(187_500, other=425_001)), [])
 
+    def test_exactly_15_percent(self):
+        log = Log().user().request("m0", [{"type": "tool_use", "name": "x"}], inp=5, out=424_999).wait(hours=1).request("m1", w1=187_500)
+        self.assertEqual(self.finding(log), ["idle_rewrites"])
+        self.assertEqual(self.json()["cost"]["total"], 10)
+
     def test_idle_rewrite_rules(self):
         def count(**how):
             return self.json(self.idle(**how))["idle_rewrites"]["count"]
@@ -252,10 +279,20 @@ class Findings(Case):
             log = Log().user().request("m0", inp=1).wait(seconds=wait).request("m1", w1=50_000)
             self.assertEqual(self.json(log)["idle_rewrites"]["count"], count)
 
+    def test_gap_starts_at_the_last_line_of_the_request_before(self):
+        log = Log().user().request("m0", inp=1).wait(minutes=10).request("m0", inp=1).wait(minutes=50).request("m1", w1=50_000)
+        self.assertEqual(self.json(log)["idle_rewrites"]["count"], 0)
+
+    def test_a_compaction_excuses_only_the_next_request(self):
+        log = self.idle(compact=True).wait(minutes=56).request("m10", w1=50_000)
+        self.assertEqual(self.json(log)["idle_rewrites"]["count"], 1)
+
     def wake(self, requests=5, written=25_000):
+        """A wake whose requests each run a tool, after which a skill's text and a meta line follow."""
         log = Log().user().request("m0", inp=1).user("<task-notification>x")
         for k in range(requests):
-            log.request("w{}".format(k), w1=written)
+            log.request("w{}".format(k), w1=written).user([{"type": "tool_result", "tool_use_id": "t", "content": "x"}])
+            log.user("Base directory for this skill: /x").user("x", isMeta=True)
         return log
 
     def test_short_wake(self):
@@ -307,11 +344,19 @@ class Prices(Case):
         shown = self.text(log.request("m2", out=100_000))
         self.assertIn("$2.00", shown)
         self.assertIn("note: claude-next-9 isn't", shown)
+        shown = self.json(log.request("m3", model="claude-next-9", inp=300))
+        self.assertEqual(shown["unpriced"][0]["tokens"]["input"], 1500)
 
     def test_each_kind(self):
         log = Log().user().request("m1", inp=1_000_000, w5=1_000_000, w1=1_000_000, read=1_000_000, out=1_000_000)
         cost = self.json(log)["cost"]
         self.assertEqual((cost["input"], cost["cache_write"], cost["cache_read"], cost["output"], cost["total"]), (4, 13, 0.2, 20, 37.2))
+
+    def test_cache_writes_by_lifetime(self):
+        for written, five, expected in ((10, 4, (4, 6)), (10, 30, (10, 0)), (10, None, (0, 10))):
+            usage = {"cache_creation_input_tokens": written, "cache_creation": {"ephemeral_5m_input_tokens": five}}
+            tokens = self.json(Log().user().request("m1", usage=usage))["tokens"]
+            self.assertEqual((tokens["cache_write_5m"], tokens["cache_write_1h"]), expected)
 
     def test_fast_mode(self):  # [13]
         self.assertEqual(self.json(Log().user().request("m1", read=1_000_000, out=1_000_000, speed="fast"))["cost"]["total"], 40.4)
@@ -332,7 +377,16 @@ class Prices(Case):
         with unittest.mock.patch.dict(cg_usage.PRICES, {OPUS: cg_usage._prices(4000, 200, 30000)}):
             self.assertEqual(cg_usage.figures(requests)["cost"]["total"] - before, 10 * cg_usage.DOLLAR)
 
-    def test_table(self):  # P1: rows of the price page
+    def test_table(self):  # P1: the price page, input / cache read / output of every model
+        page = """fable-5-2 8 .2 40, mythos-5-2 8 .2 40, fable-5-1 10 .25 50, mythos-5-1 10 .25 50, fable-5 10 1 50, mythos-5 10 1 50,
+            opus-5-6 4 .2 20, opus-5-5 4 .2 20, opus-5 5 .5 25, opus-4-8 5 .5 25, opus-4-7 5 .5 25, opus-4-6 5 .5 25, opus-4-5 5 .5 25,
+            opus-4-5-20251101 5 .5 25, opus-4-1-20250805 15 1.5 75, opus-4-20250514 15 1.5 75, sonnet-5-6 2 .1 10, sonnet-5-5 2 .1 10,
+            sonnet-5 2 .2 10, sonnet-4-6 3 .3 15, sonnet-4-5 3 .3 15, sonnet-4-5-20250929 3 .3 15, sonnet-4-20250514 3 .3 15,
+            haiku-5-5 .1 .01 .5, haiku-4-5-20251001 1 .1 5"""
+        rows = {"claude-" + name: tuple(round(1000 * float(v)) for v in values) for name, *values in map(str.split, page.split(","))}
+        self.assertEqual({m: (p["standard"][0],) + p["standard"][3:] for m, p in cg_usage.PRICES.items()}, rows)
+        self.assertEqual({m for m, p in cg_usage.PRICES.items() if p["fast"]},
+                         {"claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5"})
         for model, speed, row in (("claude-fable-5-1", "standard", (10000, 12500, 20000, 250, 50000)),
                                   ("claude-opus-5", "standard", (5000, 6250, 10000, 500, 25000)),
                                   ("claude-sonnet-5-6", "standard", (2000, 2500, 4000, 100, 10000)),
@@ -349,13 +403,22 @@ class Unreadable(Case):  # [6]
         bad.request("b4", usage={"input_tokens": 1.5}).request("b5", usage=[1]).request("b6", content="x", inp=1, timestamp="yesterday")
         bad.request("b7", content=[1], inp=1).request("b8", content=[{"type": "tool_use", "input": "x"}], inp=1)
         bad.request(7, inp=1).request("b9", model="a model\nwith text", inp=1).add(type="user", message="x")
-        path = self.write(bad.request("m1", inp=3))
+        bad.request("c1", inp=1, timestamp="0001-01-01T00:00:00+14:00").request("c2", inp=1, timestamp="9999-12-31T23:59:59-14:00")
+        bad.request("c3", inp=1, speed=[1]).request("c4", inp=1, isSidechain="no").user("x", isMeta="no").request("c5", inp=1, uuid=5)
+        bad.request("m1", inp=3).request("m1", inp=9, model="words of the session")
+        path = self.write(bad)
         with open(path, "ab") as f:
             f.write(b'{"type": "\xff"}\n')
         shown = self.json()
         self.assertEqual((shown["requests"], shown["tokens"]["input"]), (1, 3))
-        self.assertEqual(shown["unread"], {"logs": 0, "lines": 16})
-        self.assertIn("note: couldn't read 16 lines\n", self.text())
+        self.assertEqual(shown["unread"], {"logs": 0, "lines": 23})
+        self.assertIn("note: couldn't read 23 lines\n", self.text())
+
+    def test_a_broken_line_leaves_no_trace(self):
+        call = [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "cg session set-context --area a --project other"}}]
+        log = Log().user().request(5, call, inp=1).user([{"type": "tool_result", "tool_use_id": "t", "content": ""}])
+        log.request("m1", inp="1", uuid="same").request("m1", inp=1, uuid="same")
+        self.assertEqual(self.projects(log), {"(none)": 1})
 
     def test_links_and_unreadable_logs(self):
         self.write(Log().user().request("m1", inp=1))
@@ -447,6 +510,13 @@ class Output(Case):
     def test_characters_in_names(self):
         self.write(Log().add(type="custom-title", customTitle="a\x1b[31m\u202eb\ud800é").user().request("m1", inp=1))
         self.assertTrue(self.run_usage(SID, LC_ALL="C").startswith("a?[31m?b?é · "))
+
+    def test_long_names(self):
+        log = Log().add(type="custom-title", customTitle="n" * 5000).add(type="agent-setting", agentSetting="r" * 5000)
+        self.write(log.user().request("m1", inp=1))
+        self.write(Log().request("s1", inp=1), agent="agent-a", kind="k" * 5000)
+        shown = self.json()
+        self.assertEqual([len(shown["name"]), len(shown["role"]), len(shown["subagents"][0]["type"])], [200] * 3)
 
     def test_closed_pipe(self):
         self.write(Log().user().request("m1", inp=1))

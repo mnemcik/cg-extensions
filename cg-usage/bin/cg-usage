@@ -96,6 +96,9 @@ INVISIBLE_RE = re.compile(
     "\ufff0-\ufffb\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]")
 
 
+MAX_NAME = 200
+
+
 class Failure(Exception):
     """An error for the user: printed without a traceback, exit code 1."""
 
@@ -105,13 +108,21 @@ class Malformed(Exception):
 
 
 def clean(text):
+    """Text for the terminal. The joiners and variation selectors stay, as in session-overview: ordinary text needs them."""
     text = INVISIBLE_RE.sub("?", text)
     return "".join("?" if unicodedata.category(c) in ("Cc", "Cs") else c for c in text)
+
+
+def name_of(text):
+    """A session's or an agent's name, as it is shown: a name of any length could hold any text."""
+    text = clean(text)
+    return text if len(text) <= MAX_NAME else text[:MAX_NAME - 1] + "…"
 
 
 # --- project and area: `cg session set-context` in a shell command (R7) ---
 
 KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
+PLAIN_RE = re.compile(r"""[^\s\\'"$<>&;|()`]*""")
 ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", re.S)
 
 
@@ -144,21 +155,31 @@ class Shell:
     def _list(self, commands):
         """Reads commands up to the ")" that closes this list, or the end."""
         source, n = self.source, len(self.source)
-        words, word, heredoc = [], None, None
+        words, word, heredoc, target = [], None, None, False
 
         def end_word():
-            nonlocal word, heredoc
+            nonlocal word, heredoc, target
             if word is not None:
-                if heredoc is None:
-                    words.append(word)
-                else:
+                if heredoc is not None:
                     self.heredocs.append((word, heredoc))
                     heredoc = None
+                elif not target:
+                    words.append(word)
+                target = False
                 word = None
 
-        def end_command():
-            nonlocal words
+        def redirect(length):
+            """An operator; the word after it is its target, and digits right before it are a file number."""
+            nonlocal word, target
+            if word is not None and word.isdigit():
+                word = None
             end_word()
+            self.i += length
+
+        def end_command():
+            nonlocal words, target
+            end_word()
+            target = False
             if words:
                 commands.append(words)
             words = []
@@ -195,17 +216,20 @@ class Shell:
                 self._until("\n", i)
                 self.i -= 1
             elif source.startswith("<<<", i):
-                end_word()
-                self.i += 3
+                redirect(3)
+                target = True
             elif source.startswith("<<", i):
-                end_word()
-                heredoc = source.startswith("-", i + 2)
-                self.i += 3 if heredoc else 2
+                redirect(2)
+                heredoc = source.startswith("-", self.i)
+                self.i += heredoc
             elif c in "<>" or source.startswith("&>", i):
-                end_word()
-                self.i += 1
+                redirect(1)
                 while self.i < n and source[self.i] in "<>&|":
                     self.i += 1
+                target = True
+            elif source.startswith("((", i) and word is None and "))" in source[i:]:
+                end_command()
+                self._until("))", i)  # arithmetic
             elif c == "(":
                 end_command()
                 self.i += 1
@@ -215,8 +239,8 @@ class Shell:
                 end_command()
                 self.i += 1
             else:
-                word = (word or "") + c
-                self.i += 1
+                self.i = PLAIN_RE.match(source, i + 1).end()
+                word = (word or "") + source[i:self.i]
         end_command()
 
     def _double_quoted(self):
@@ -242,6 +266,7 @@ class Shell:
         for delimiter, tabs in self.heredocs:
             while self.i < len(self.source):
                 line = self._until("\n", self.i)
+                line = line.rstrip("\r")
                 if (line.lstrip("\t") if tabs else line) == delimiter:
                     break
         self.heredocs.clear()
@@ -257,13 +282,17 @@ def set_context_calls(source):
     if "set-context" not in source:
         return []
     calls = []
-    for words in Shell(source).parse():
+    try:
+        commands = Shell(source).parse()
+    except RecursionError:
+        return []
+    for words in commands:
         while words and (words[0] in KEYWORDS or ASSIGNMENT_RE.fullmatch(words[0])):
             words = words[1:]
         if not words or words[0].rsplit("/", 1)[-1] != "cg":
             continue
         args = [w for w in words[1:] if not w.startswith("--no-auto-update")]
-        if args[:2] != ["session", "set-context"]:
+        if args[:2] != ["session", "set-context"] or "--help" in args or "-h" in args:
             continue
         flags, i = {}, 2
         while i < len(args):
@@ -296,8 +325,10 @@ def seconds(value):
     """A log's time (RFC 3339) as seconds since 1970."""
     try:
         moment = datetime.fromisoformat(re.sub(r"Z$", "+00:00", typed(value, str, optional=False)))
-        return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
-    except (ValueError, OverflowError):
+        when = (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+        datetime.fromtimestamp(when, timezone.utc)  # it can be shown in UTC too
+        return when
+    except (ValueError, OverflowError, OSError):
         raise Malformed from None
 
 
@@ -387,19 +418,19 @@ class Session:
                     continue
                 try:
                     entry = typed(json.loads(line), dict, optional=False)
-                    uid = entry.get("uuid")
-                    if isinstance(uid, str):
-                        if uid in seen:
-                            continue  # the same line again
-                        seen.add(uid)
+                    uid = typed(entry.get("uuid"), str)
+                    if uid is not None and uid in seen:
+                        continue  # the same line again
                     self._entry(entry, agent)
+                    seen.add(uid)
                 except (ValueError, RecursionError, Malformed):
                     self.unread_lines += 1
         return True
 
     def finish(self):
         """What needs the whole log: turns' lengths, name, item, project and area."""
-        self.name = self._custom_title or self._agent_name
+        self.name = name_of(self._custom_title or self._agent_name or "") or None
+        self.role = name_of(self.role or "") or None
         self.item = self._first_item if self.role else None
         lengths = {}
         for r in self.requests:
@@ -434,7 +465,7 @@ class Session:
 
     def _assistant(self, entry, agent):
         message = typed(entry.get("message"), dict, optional=False)
-        model = typed(message.get("model"), str)
+        model, message_id = typed(message.get("model"), str), typed(message.get("id"), str)
         if model == "<synthetic>":
             return
         # Everything is checked before anything is kept, so a malformed line leaves no trace.
@@ -454,19 +485,19 @@ class Session:
                         calls.append((part["id"], found))
         usage = typed(message.get("usage"), dict)
         tokens = usage_tokens(usage) if usage else None
-        side = entry.get("isSidechain") is True
+        speed = typed((usage or {}).get("speed"), str)
+        side = typed(entry.get("isSidechain"), bool)
+        if (model is not None and not MODEL_RE.fullmatch(model)) or (tokens is not None and not (message_id and model)):
+            raise Malformed
         if agent is None and side:
             agent = UNKNOWN_AGENT  # a subagent's line in the main log
         if agent is None:
             for call_id, found in calls:
                 self._pending[call_id] = (when, found)
-        message_id = typed(message.get("id"), str)
         known = self._by_id.get(message_id)
         if known is None:
             if tokens is None:
                 return
-            if not message_id or not model or not MODEL_RE.fullmatch(model):
-                raise Malformed
             known = {"id": message_id, "time": when, "agent": agent, "log": self._log, "text_chars": 0, "tool_chars": 0}
             if agent is None:
                 known.update(
@@ -478,24 +509,25 @@ class Session:
             self._by_id[message_id] = known
             self.requests.append(known)
         elif known["log"] != self._log:
+            if known["agent"] == UNKNOWN_AGENT and agent is not None:
+                known["agent"] = agent  # the main log had this line of the subagent
             return  # a subagent's log that starts with a copy of another log
         known["text_chars"] += text
         known["tool_chars"] += tools
         if tokens is not None:
-            known.update(tokens, model=model or known["model"],
-                         speed="fast" if usage.get("speed") == "fast" else "standard")
+            known.update(tokens, model=model, speed="fast" if speed == "fast" else "standard")
         known["end"] = when
         if agent is None:
             self._previous_end = when
 
     def _user(self, entry):
-        if entry.get("isSidechain") is True:
-            return
+        side, meta = typed(entry.get("isSidechain"), bool), typed(entry.get("isMeta"), bool)
         parts = blocks(typed(entry.get("message"), dict, optional=False))
+        if side:
+            return
         results = [p for p in parts if p.get("type") == "tool_result"]
         for part in results:
-            when, calls = self._pending.pop(part.get("tool_use_id"), (None, [])) \
-                if isinstance(part.get("tool_use_id"), str) else (None, [])
+            when, calls = self._pending.pop(typed(part.get("tool_use_id"), str), (None, []))
             text = result_text(part) if calls else ""
             for project, area in calls:
                 if self._succeeded(part, text, project):
@@ -503,7 +535,7 @@ class Session:
         if results:
             return
         text = text_of(parts)
-        if entry.get("isMeta") is True or text.startswith("Base directory for this skill"):
+        if meta or text.startswith("Base directory for this skill"):
             return
         if not self._asked:
             self._asked = True
@@ -572,7 +604,7 @@ def agent_type(log):
             with meta:
                 name = json.load(meta).get("agentType")
             if isinstance(name, str) and name:
-                return name
+                return name_of(name)
     except (OSError, ValueError, AttributeError, RecursionError):
         pass
     return UNKNOWN_AGENT
@@ -754,7 +786,7 @@ def print_session(session, figure):
     head.append(duration(last - first) if session.requests else "no requests yet")
     if session.requests:
         head.append("no price" if figure["unpriced"] and not total else money(total))
-    print(" · ".join(clean(part) for part in head))
+    print(" · ".join(head))
     if total:
         kinds = [(cost[key], label) for key, label in
                  (("cache_write", "cache write"), ("cache_read", "cache read"), ("input", "input")) if key != "input"
@@ -841,8 +873,13 @@ def session_command(args):
         print_session(session, figure)
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(clean(message))
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="cg usage", description="What Claude Code sessions used, from its local logs.")
+    parser = Parser(prog="cg usage", description="What Claude Code sessions used, from its local logs.")
     commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
     session = commands.add_parser(
         "session", help="what one session used",
