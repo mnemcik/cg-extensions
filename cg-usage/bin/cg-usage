@@ -124,7 +124,7 @@ def name_of(text):
 
 KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
 PLAIN_RE = re.compile(r"""[^\s\\'"$<>&;|()`]*""")
-# Arithmetic on one line, with one more level of parentheses in it. Anything else that starts with "((" is read as a group.
+# Arithmetic on one line, with one more level of parentheses in it; quotes aren't looked at. Anything else that starts with "((" is read as a group.
 ARITHMETIC_RE = re.compile(r"\$?\(\((?:[^()\n]|\([^()\n]*\))*\)\)")
 ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", re.S)
 
@@ -298,8 +298,10 @@ def set_context_calls(source):
     except RecursionError:
         return []
     for words in commands:
-        while words and (words[0] in KEYWORDS or ASSIGNMENT_RE.fullmatch(words[0])):
-            words = words[1:]
+        first = 0
+        while first < len(words) and (words[first] in KEYWORDS or ASSIGNMENT_RE.fullmatch(words[first])):
+            first += 1
+        words = words[first:]
         if not words or words[0].rsplit("/", 1)[-1] != "cg":
             continue
         args = [w for w in words[1:] if not w.startswith("--no-auto-update")]

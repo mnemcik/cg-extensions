@@ -230,11 +230,12 @@ class Projects(Case):
                 self.assertEqual(self.projects(Log().user().bash("m2", command, result, error)), {"other": 1})
 
     def test_a_long_command_takes_no_time(self):
-        call = " cg session set-context"
-        for command in ("((" * 100_000, "((a)" * 50_000, "$((1" * 50_000, '"$((' * 50_000, "((x (y) " * 50_000, "a" * 500_000):
-            start = time.process_time()
-            cg_usage.set_context_calls(command + call)
-            self.assertLess(time.process_time() - start, 5)
+        call = "cg session set-context --area a --project p"
+        for part, times in (("((a);a)\n", 100_000), ("((1))\n", 100_000), ('"$((1))" ', 100_000), ("if ", 100_000), ("A=1 ", 100_000), ("a", 500_000)):
+            with self.subTest(part):
+                start = time.process_time()
+                self.assertEqual(cg_usage.set_context_calls(part * times + "\n" + call), [("p", "a")])
+                self.assertLess(time.process_time() - start, 5)
 
     def test_several_areas(self):
         log = Log().user().bash("m1", "cg session set-context --area 'tools, web' --project other", "Session badge set: [tools, web/other] (x)")
