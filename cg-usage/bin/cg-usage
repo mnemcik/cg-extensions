@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+"""cg usage: what a Claude Code session used, from Claude Code's local logs.
+
+Read-only: no network, and no file is written. It prints numbers, times, ids and
+names, never text from a session. The log format is internal to Claude Code
+(checked on 2.1.358). Definitions: specs/gh-97-usage-record/spec.md; the rules
+in brackets below (R1, S2, P3, ...) are the rules there.
+"""
+import argparse
+import json
+import os
+import re
+import stat
+import sys
+import unicodedata
+from datetime import datetime, timezone
+
+if sys.version_info < (3, 9):
+    sys.exit("cg usage: needs Python 3.9 or later")
+
+# --- prices (P1) ---
+# Thousandths of a dollar per million tokens, so that a cost is a whole number
+# of billionths of a dollar: input, cache write for 5 minutes, cache write for
+# 1 hour, cache read, output.
+PRICES_CHECKED = "2026-12-28"
+PRICES_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
+
+
+def _prices(base, read, output, fast=False, above=None):
+    """The page's multipliers: a cache write costs 1.25 (5 minutes) or 2 (1 hour)
+    times the input price. Fast mode doubles every price of the models that have it."""
+    row = (base, base * 5 // 4, base * 2, read, output)
+    return {"standard": row, "fast": tuple(2 * p for p in row) if fast else None, "above": above}
+
+
+_FABLE_5_2 = _prices(8000, 200, 40000, fast=True)
+_FABLE_5_1 = _prices(10000, 250, 50000)
+_FABLE_5 = _prices(10000, 1000, 50000)
+_OPUS_5_5 = _prices(4000, 200, 20000, fast=True)
+_OPUS_4_5 = _prices(5000, 500, 25000)
+_OPUS_4 = _prices(15000, 1500, 75000)
+_SONNET_5_5 = _prices(2000, 100, 10000)
+_SONNET_4 = _prices(3000, 300, 15000)
+
+PRICES = {
+    "claude-fable-5-2": _FABLE_5_2,
+    "claude-mythos-5-2": _FABLE_5_2,
+    "claude-fable-5-1": _FABLE_5_1,
+    "claude-mythos-5-1": _FABLE_5_1,
+    "claude-fable-5": _FABLE_5,
+    "claude-mythos-5": _FABLE_5,
+    "claude-opus-5-6": _OPUS_5_5,
+    "claude-opus-5-5": _OPUS_5_5,
+    "claude-opus-5": _prices(5000, 500, 25000, fast=True),
+    "claude-opus-4-8": _OPUS_4_5,
+    "claude-opus-4-7": _OPUS_4_5,
+    "claude-opus-4-6": _OPUS_4_5,
+    "claude-opus-4-5": _OPUS_4_5,
+    "claude-opus-4-5-20251101": _OPUS_4_5,
+    "claude-opus-4-1-20250805": _OPUS_4,
+    "claude-opus-4-20250514": _OPUS_4,
+    "claude-sonnet-5-6": _SONNET_5_5,
+    "claude-sonnet-5-5": _SONNET_5_5,
+    "claude-sonnet-5": _prices(2000, 200, 10000),
+    "claude-sonnet-4-6": _SONNET_4,
+    "claude-sonnet-4-5": _SONNET_4,
+    "claude-sonnet-4-5-20250929": _SONNET_4,
+    "claude-sonnet-4-20250514": _SONNET_4,
+    # A request of more than 100,000 tokens, cache included, has its own prices.
+    "claude-haiku-5-5": _prices(100, 10, 500, above=(100_000, (500, 625, 1000, 50, 2500))),
+    "claude-haiku-4-5-20251001": _prices(1000, 100, 5000),
+}
+
+# --- thresholds ---
+IDLE_SECONDS = 55 * 60       # R5
+IDLE_WRITTEN = 40_000
+LARGE_SIZE = 200_000         # R4
+SHORT_WAKE_REQUESTS = 5      # R6
+FINDING_PERCENT = 15         # S3
+DOLLAR = 10 ** 9             # a cost is in billionths of a dollar
+
+NO_PROJECT = "(none)"
+UNKNOWN_AGENT = "(unknown)"
+
+ID_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,199}")
+CG_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+DEVICE_RE = re.compile(r"(con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0-9])(\..*)?")
+ITEM_RE = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/(issues|pull)/[0-9]+")
+WAKE_RE = re.compile(r"<(cross-session|agent)-message[ >]")
+
+# Characters that print nothing and can hide or reorder text (the list of
+# session-overview); control characters come from their Unicode category.
+INVISIBLE_RE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0"
+    "\ufff0-\ufffb\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]")
+
+
+class Failure(Exception):
+    """An error for the user: printed without a traceback, exit code 1."""
+
+
+class Malformed(Exception):
+    """A log line with a field of the wrong type (R9)."""
+
+
+def clean(text):
+    text = INVISIBLE_RE.sub("?", text)
+    return "".join("?" if unicodedata.category(c) in ("Cc", "Cs") else c for c in text)
+
+
+# --- project and area: `cg session set-context` in a shell command (R7) ---
+
+KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
+ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", re.S)
+
+
+class Shell:
+    """The simple commands of a shell command line, each as its list of words.
+
+    Only as much shell as R7 needs: quotes, comments, here-documents, separators
+    and nested $( ). A word holding an expansion keeps its `$`, so it is never a
+    valid name. Quoted text stays inside its word, and commands in a $( ) inside
+    double quotes are left out.
+    """
+
+    def __init__(self, source):
+        self.source, self.i, self.commands = source, 0, []
+        self.heredocs = []   # (delimiter, tabs stripped) whose text starts after the next newline
+
+    def parse(self):
+        while self.i < len(self.source):
+            self._list(self.commands)
+            self.i += 1      # a ")" that closes nothing, as in a case pattern
+        return self.commands
+
+    def _until(self, end, start):
+        """The text from start to end, which is left behind."""
+        found = self.source.find(end, start)
+        found = len(self.source) if found < 0 else found
+        self.i = found + len(end)
+        return self.source[start:found]
+
+    def _list(self, commands):
+        """Reads commands up to the ")" that closes this list, or the end."""
+        source, n = self.source, len(self.source)
+        words, word, heredoc = [], None, None
+
+        def end_word():
+            nonlocal word, heredoc
+            if word is not None:
+                if heredoc is None:
+                    words.append(word)
+                else:
+                    self.heredocs.append((word, heredoc))
+                    heredoc = None
+                word = None
+
+        def end_command():
+            nonlocal words
+            end_word()
+            if words:
+                commands.append(words)
+            words = []
+
+        while self.i < n and source[self.i] != ")":
+            i, c = self.i, source[self.i]
+            if c == "\\":
+                if source[i + 1:i + 2] != "\n":
+                    word = (word or "") + source[i + 1:i + 2]
+                self.i += 2
+            elif c == "'":
+                word = (word or "") + self._until("'", i + 1)
+            elif c == '"':
+                word = (word or "") + self._double_quoted()
+            elif source.startswith("$'", i):
+                match = re.compile(r"\$'(?:[^'\\]|\\.)*'?", re.S).match(source, i)
+                word = (word or "") + match.group()
+                self.i = match.end()
+            elif source.startswith("$((", i):
+                word = (word or "") + "$" + self._until("))", i)
+            elif source.startswith("$(", i):
+                self.i += 2
+                self._list(commands)
+                self.i += 1
+                word = (word or "") + "$()"
+            elif c == "\n":
+                end_command()
+                self.i += 1
+                self._skip_heredocs()
+            elif c in " \t\r":
+                end_word()
+                self.i += 1
+            elif c == "#" and word is None:
+                self._until("\n", i)
+                self.i -= 1
+            elif source.startswith("<<<", i):
+                end_word()
+                self.i += 3
+            elif source.startswith("<<", i):
+                end_word()
+                heredoc = source.startswith("-", i + 2)
+                self.i += 3 if heredoc else 2
+            elif c in "<>" or source.startswith("&>", i):
+                end_word()
+                self.i += 1
+                while self.i < n and source[self.i] in "<>&|":
+                    self.i += 1
+            elif c == "(":
+                end_command()
+                self.i += 1
+                self._list(commands)
+                self.i += 1
+            elif c in ";&|`":
+                end_command()
+                self.i += 1
+            else:
+                word = (word or "") + c
+                self.i += 1
+        end_command()
+
+    def _double_quoted(self):
+        source, n, text = self.source, len(self.source), ""
+        self.i += 1
+        while self.i < n and source[self.i] != '"':
+            c, after = source[self.i], source[self.i + 1:self.i + 2]
+            if c == "\\" and after and after in '"\\$`\n':
+                text += "" if after == "\n" else after
+                self.i += 2
+            elif c == "$" and after == "(":
+                self.i += 2
+                self._list([])
+                self.i += 1
+                text += "$()"
+            else:
+                text += c
+                self.i += 1
+        self.i += 1
+        return text
+
+    def _skip_heredocs(self):
+        for delimiter, tabs in self.heredocs:
+            while self.i < len(self.source):
+                line = self._until("\n", self.i)
+                if (line.lstrip("\t") if tabs else line) == delimiter:
+                    break
+        self.heredocs.clear()
+
+
+def valid_name(name):
+    """cg's own rule for the name of a project or an area (session.ValidName)."""
+    return bool(CG_NAME_RE.fullmatch(name)) and not name.endswith(".") and not DEVICE_RE.fullmatch(name)
+
+
+def set_context_calls(source):
+    """(project, area) of each readable `cg session set-context` in a shell command."""
+    if "set-context" not in source:
+        return []
+    calls = []
+    for words in Shell(source).parse():
+        while words and (words[0] in KEYWORDS or ASSIGNMENT_RE.fullmatch(words[0])):
+            words = words[1:]
+        if not words or words[0].rsplit("/", 1)[-1] != "cg":
+            continue
+        args = [w for w in words[1:] if not w.startswith("--no-auto-update")]
+        if args[:2] != ["session", "set-context"]:
+            continue
+        flags, i = {}, 2
+        while i < len(args):
+            flag, equals, value = args[i].partition("=")
+            if flag in ("--project", "--area", "--session-id", "--worktree"):
+                if not equals:
+                    i += 1
+                    value = args[i] if i < len(args) else ""
+                flags[flag] = value
+            i += 1
+        if "--project" not in flags or "--area" not in flags:
+            continue
+        areas = [a.strip() for a in flags["--area"].split(",")]
+        if valid_name(flags["--project"]) and all(valid_name(a) for a in areas):
+            calls.append((flags["--project"], ",".join(areas)))
+    return calls
+
+
+# --- reading a log (R1-R9) ---
+
+def typed(value, kind, optional=True):
+    if value is None and optional:
+        return None
+    if not isinstance(value, kind) or (kind is int and (isinstance(value, bool) or not 0 <= value <= 10 ** 12)):
+        raise Malformed
+    return value
+
+
+def seconds(value):
+    """A log's time (RFC 3339) as seconds since 1970."""
+    try:
+        moment = datetime.fromisoformat(re.sub(r"Z$", "+00:00", typed(value, str, optional=False)))
+        return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+    except (ValueError, OverflowError):
+        raise Malformed from None
+
+
+def blocks(message):
+    """The parts of a message; text on its own is one part."""
+    content = message.get("content")
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return [typed(part, dict, optional=False) for part in typed(content, list)]
+
+
+def text_of(parts):
+    return "\n".join(typed(p.get("text"), str) or "" for p in parts)
+
+
+def result_text(part):
+    content = part.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+    return ""
+
+
+def usage_tokens(usage):
+    """A request's tokens by kind (R2), or None for a line without tokens."""
+    def count(source, key):
+        return typed((source or {}).get(key), int) or 0
+    written = count(usage, "cache_creation_input_tokens")
+    # What isn't named as a 5-minute write is counted as a 1-hour one, as pr-usage does.
+    write_5m = min(written, count(typed(usage.get("cache_creation"), dict), "ephemeral_5m_input_tokens"))
+    output = count(usage, "output_tokens")
+    tokens = {
+        "input": count(usage, "input_tokens"),
+        "cache_write_5m": write_5m,
+        "cache_write_1h": written - write_5m,
+        "cache_read": count(usage, "cache_read_input_tokens"),
+        "output": output,
+        "thinking": min(output, count(typed(usage.get("output_tokens_details"), dict), "thinking_tokens")),
+    }
+    return tokens if any(tokens.values()) else None
+
+
+def open_log(path):
+    """The log as a binary file, or None when it is a link or no regular file. Raises OSError when it can't be opened."""
+    if os.path.islink(path):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
+class Session:
+    """One session: its main log, then its subagents' logs, as one dict of numbers per request."""
+
+    def __init__(self, session_id, config):
+        self.id, self.config = session_id, config
+        self.name = self.role = self.item = None
+        self.requests = []       # in the order of the logs, the main one first
+        self.compactions = 0
+        self.unread_logs = self.unread_lines = 0
+        self._by_id = {}
+        self._log = 0            # which log is being read
+        self._custom_title = self._agent_name = None
+        self._calls = []         # (time, project, area) of each set-context that succeeded
+        self._pending = {}       # tool call id -> (time, calls), until its result
+        self._turns = []         # is it a wake?
+        self._asked = False      # the first message was seen
+        self._first_item = None
+        self._compacted = False
+        self._previous_end = None
+
+    def read_log(self, path, agent=None):
+        """Reads one log; agent is a subagent's type, None for the main log. False when it is no regular file."""
+        log = open_log(path)
+        if log is None:
+            return False
+        self._log += 1
+        seen = set()
+        with log:
+            for line in log:
+                if not line.strip():
+                    continue
+                try:
+                    entry = typed(json.loads(line), dict, optional=False)
+                    uid = entry.get("uuid")
+                    if isinstance(uid, str):
+                        if uid in seen:
+                            continue  # the same line again
+                        seen.add(uid)
+                    self._entry(entry, agent)
+                except (ValueError, RecursionError, Malformed):
+                    self.unread_lines += 1
+        return True
+
+    def finish(self):
+        """What needs the whole log: turns' lengths, name, item, project and area."""
+        self.name = self._custom_title or self._agent_name
+        self.item = self._first_item if self.role else None
+        lengths = {}
+        for r in self.requests:
+            if r["agent"] is None:
+                lengths[r["turn"]] = lengths.get(r["turn"], 0) + 1
+        self._calls.sort(key=lambda call: call[0])
+        for r in self.requests:
+            if r["agent"] is None:
+                r["turn_requests"] = lengths[r["turn"]]
+            r["project"], r["area"] = NO_PROJECT, NO_PROJECT
+            for k, (when, project, area) in enumerate(self._calls):
+                if k == 0 or when < r["time"]:
+                    r["project"], r["area"] = project, area
+
+    def _entry(self, entry, agent):
+        kind = entry.get("type")
+        if kind == "assistant":
+            self._assistant(entry, agent)
+        elif agent is not None:
+            return
+        elif kind == "user":
+            self._user(entry)
+        elif kind == "system" and entry.get("subtype") == "compact_boundary":
+            self.compactions += 1
+            self._compacted = True
+        elif kind == "agent-setting":
+            self.role = typed(entry.get("agentSetting"), str) or self.role
+        elif kind == "custom-title":
+            self._custom_title = typed(entry.get("customTitle"), str) or self._custom_title
+        elif kind == "agent-name":
+            self._agent_name = typed(entry.get("agentName"), str) or self._agent_name
+
+    def _assistant(self, entry, agent):
+        message = typed(entry.get("message"), dict, optional=False)
+        model = typed(message.get("model"), str)
+        if model == "<synthetic>":
+            return
+        # Everything is checked before anything is kept, so a malformed line leaves no trace.
+        parts = blocks(message)
+        when = seconds(entry.get("timestamp"))
+        text = tools = 0
+        calls = []
+        for part in parts:
+            if part.get("type") == "text":
+                text += len(typed(part.get("text"), str) or "")
+            elif part.get("type") == "tool_use":
+                arguments = typed(part.get("input"), dict) or {}
+                tools += len(typed(part.get("name"), str) or "") + len(json.dumps(arguments, ensure_ascii=False))
+                if part.get("name") == "Bash" and isinstance(arguments.get("command"), str) and isinstance(part.get("id"), str):
+                    found = set_context_calls(arguments["command"])
+                    if found:
+                        calls.append((part["id"], found))
+        usage = typed(message.get("usage"), dict)
+        tokens = usage_tokens(usage) if usage else None
+        side = entry.get("isSidechain") is True
+        if agent is None and side:
+            agent = UNKNOWN_AGENT  # a subagent's line in the main log
+        if agent is None:
+            for call_id, found in calls:
+                self._pending[call_id] = (when, found)
+        message_id = typed(message.get("id"), str)
+        known = self._by_id.get(message_id)
+        if known is None:
+            if tokens is None:
+                return
+            if not message_id or not model or not MODEL_RE.fullmatch(model):
+                raise Malformed
+            known = {"id": message_id, "time": when, "agent": agent, "log": self._log, "text_chars": 0, "tool_chars": 0}
+            if agent is None:
+                known.update(
+                    first=self._previous_end is None,
+                    gap=None if self._previous_end is None else when - self._previous_end,
+                    after_compaction=self._compacted, turn=len(self._turns) - 1,
+                    wake=bool(self._turns) and self._turns[-1])
+                self._compacted = False
+            self._by_id[message_id] = known
+            self.requests.append(known)
+        elif known["log"] != self._log:
+            return  # a subagent's log that starts with a copy of another log
+        known["text_chars"] += text
+        known["tool_chars"] += tools
+        if tokens is not None:
+            known.update(tokens, model=model or known["model"],
+                         speed="fast" if usage.get("speed") == "fast" else "standard")
+        known["end"] = when
+        if agent is None:
+            self._previous_end = when
+
+    def _user(self, entry):
+        if entry.get("isSidechain") is True:
+            return
+        parts = blocks(typed(entry.get("message"), dict, optional=False))
+        results = [p for p in parts if p.get("type") == "tool_result"]
+        for part in results:
+            when, calls = self._pending.pop(part.get("tool_use_id"), (None, [])) \
+                if isinstance(part.get("tool_use_id"), str) else (None, [])
+            text = result_text(part) if calls else ""
+            for project, area in calls:
+                if self._succeeded(part, text, project):
+                    self._calls.append((when, project, area))
+        if results:
+            return
+        text = text_of(parts)
+        if entry.get("isMeta") is True or text.startswith("Base directory for this skill"):
+            return
+        if not self._asked:
+            self._asked = True
+            for line in text.splitlines():
+                if line.startswith("item: "):
+                    url = line[len("item: "):].strip()
+                    self._first_item = url if ITEM_RE.fullmatch(url) else None
+                    break
+        self._turns.append(text.startswith("<task-notification") or bool(WAKE_RE.search(text[:400])))
+
+    @staticmethod
+    def _succeeded(part, text, project):
+        """cg says which badge it set. That line decides, since other commands of the same call can fail or succeed.
+
+        Without it (the output went elsewhere), the call's own result does.
+        """
+        if "Session badge set: [" in text:
+            return any(line.startswith("Session badge set: [") and "/" + project + "] " in line + " "
+                       for line in text.splitlines())
+        return part.get("is_error") is not True and not re.search(r"^Error: ", text, re.M)
+
+
+def config_folder():
+    return os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+
+
+def find_log(config, session_id):
+    """The session's main log. A session can have moved to another folder: the log written last counts."""
+    try:
+        with os.scandir(os.path.join(config, "projects")) as entries:
+            folders = [e.path for e in entries if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        raise Failure("can't read the folder with Claude Code's logs, " + clean(os.path.join(config, "projects"))) from None
+    found = []
+    for folder in folders:
+        path = os.path.join(folder, session_id + ".jsonl")
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            found.append((info.st_mtime, path))
+    return max(found)[1] if found else None
+
+
+def subagent_logs(folder, failed):
+    """The logs below a session's subagents folder, links left out. failed() is called for a folder that can't be read."""
+    if os.path.islink(os.path.dirname(folder)) or os.path.islink(folder):
+        return
+
+    def on_error(error):
+        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            failed()
+    for where, folders, files in os.walk(folder, onerror=on_error):
+        folders.sort()
+        for name in sorted(files):
+            if name.endswith(".jsonl"):
+                yield os.path.join(where, name)
+
+
+def agent_type(log):
+    """A subagent's type, from the file next to its log."""
+    try:
+        meta = open_log(log[:-len(".jsonl")] + ".meta.json")
+        if meta is not None:
+            with meta:
+                name = json.load(meta).get("agentType")
+            if isinstance(name, str) and name:
+                return name
+    except (OSError, ValueError, AttributeError, RecursionError):
+        pass
+    return UNKNOWN_AGENT
+
+
+def read_session(session_id):
+    config = config_folder()
+    path = find_log(config, session_id)
+    if path is None:
+        raise Failure("no session " + session_id + " in " + clean(config))
+    session = Session(session_id, config)
+    try:
+        if not session.read_log(path):
+            raise Failure("no session " + session_id + " in " + clean(config))
+    except OSError:
+        raise Failure("can't read the log of session " + session_id) from None
+
+    def unread():
+        session.unread_logs += 1
+    for log in subagent_logs(os.path.join(path[:-len(".jsonl")], "subagents"), unread):
+        try:
+            session.read_log(log, agent_type(log))
+        except OSError:
+            unread()
+    session.finish()
+    return session
+
+
+# --- figures ---
+
+TOKEN_KINDS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "thinking")
+
+
+def size(request):
+    return request["input"] + request["cache_write_5m"] + request["cache_write_1h"] + request["cache_read"]
+
+
+def price(request):
+    """The request's prices, or None when the table has none for it (P3)."""
+    entry = PRICES.get(request["model"])
+    if entry is None:
+        return None
+    if request["speed"] == "fast":
+        return entry["fast"]
+    if entry["above"] and size(request) > entry["above"][0]:
+        return entry["above"][1]
+    return entry["standard"]
+
+
+def output_split(request):
+    """Output that isn't thinking, divided into text and tool calls by their characters (R3): an estimate."""
+    rest = request["output"] - request["thinking"]
+    chars = request["text_chars"] + request["tool_chars"]
+    if not chars:
+        return 0, 0, rest
+    text = (2 * rest * request["text_chars"] + chars) // (2 * chars)
+    return text, rest - text, 0
+
+
+def figures(requests):
+    """Everything that is shown, from the lines of numbers alone. Costs are in billionths of a dollar."""
+    tokens = dict.fromkeys(TOKEN_KINDS + ("text", "tool_calls", "other_output"), 0)
+    cost = dict.fromkeys(("total", "input", "cache_write", "cache_read", "output",
+                          "thinking", "text", "tool_calls", "other_output"), 0)
+    idle, wakes, large = {"count": 0, "cost": 0}, {"count": 0, "cost": 0}, {"tokens": 0, "cost": 0}
+    groups = {"project": {}, "agent": {}, "model": {}}
+    unpriced = {}
+    turns = set()
+    for r in requests:
+        text, tool_calls, other = output_split(r)
+        parts = {k: r[k] for k in TOKEN_KINDS}
+        parts.update(text=text, tool_calls=tool_calls, other_output=other)
+        for kind, n in parts.items():
+            tokens[kind] += n
+        rate = price(r)
+        total = 0
+        if rate is None:
+            left_out = unpriced.setdefault((r["model"], r["speed"]), dict.fromkeys(TOKEN_KINDS, 0))
+            for kind in TOKEN_KINDS:
+                left_out[kind] += r[kind]
+        else:
+            written = r["cache_write_5m"] * rate[1] + r["cache_write_1h"] * rate[2]
+            costs = {"input": r["input"] * rate[0], "cache_write": written,
+                     "cache_read": r["cache_read"] * rate[3], "output": r["output"] * rate[4]}
+            total = sum(costs.values())
+            costs.update(total=total, thinking=r["thinking"] * rate[4], text=text * rate[4],
+                         tool_calls=tool_calls * rate[4], other_output=other * rate[4])
+            for kind, n in costs.items():
+                cost[kind] += n
+        if r["agent"] is None:
+            above = max(0, r["cache_read"] - LARGE_SIZE)
+            large["tokens"] += above
+            if (r["gap"] is not None and r["gap"] > IDLE_SECONDS and not r["after_compaction"]
+                    and r["cache_write_5m"] + r["cache_write_1h"] > IDLE_WRITTEN
+                    and 10 * r["cache_read"] < 3 * size(r)):
+                idle["count"] += 1
+                idle["cost"] += 0 if rate is None else written
+            if r["wake"] and r["turn_requests"] <= SHORT_WAKE_REQUESTS:
+                turns.add(r["turn"])
+                wakes["cost"] += total
+            if rate is not None:
+                large["cost"] += above * rate[3]
+        for by, key in (("project", (r["project"], r["area"])), ("agent", r["agent"]), ("model", r["model"])):
+            group = groups[by].setdefault(key, {"requests": 0, "cost": 0, "tokens": dict.fromkeys(TOKEN_KINDS, 0)})
+            group["requests"] += 1
+            group["cost"] += total
+            for kind in TOKEN_KINDS:
+                group["tokens"][kind] += r[kind]
+    wakes["count"] = len(turns)
+    main = [size(r) for r in requests if r["agent"] is None]
+    return {
+        "tokens": tokens, "cost": cost, "groups": groups, "unpriced": unpriced,
+        "first_request": main[0] if main else None, "largest_request": max(main, default=None),
+        "idle_rewrites": idle, "short_wakes": wakes, "large_context": large,
+        "text_output": {"tokens": tokens["text"], "cost": cost["text"]},
+    }
+
+
+def findings(figure):
+    """The findings of S3: at least 15% of the cost and at least $1."""
+    total = figure["cost"]["total"]
+    return [name for name in ("idle_rewrites", "short_wakes", "large_context", "text_output")
+            if figure[name]["cost"] >= DOLLAR and 100 * figure[name]["cost"] >= FINDING_PERCENT * total]
+
+
+# --- output ---
+
+def money(cost):
+    return "${:,.2f}".format((cost + DOLLAR // 200) // (DOLLAR // 100) / 100)
+
+
+def percent(part, whole):
+    return "{}%".format((200 * part + whole) // (2 * whole) if whole else 0)
+
+
+def tokens_text(n):
+    if n is None:
+        return "none"
+    if n < 1000:
+        return str(n)
+    if n < 999_500:
+        return "{}k".format((n + 500) // 1000)
+    return "{:.1f}M".format(n / 1e6)
+
+
+def duration(span):
+    minutes = int(span) // 60
+    days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+    if days:
+        return "{}d{}h".format(days, hours)
+    return "{}h{}m".format(hours, minutes) if hours else "{}m".format(minutes)
+
+
+def plural(n, one, many):
+    return "{} {}".format(n, one if n == 1 else many)
+
+
+def by_cost(group):
+    return sorted(group.items(), key=lambda kv: (-kv[1]["cost"], -kv[1]["requests"], str(kv[0])))
+
+
+def span(session):
+    if not session.requests:
+        return None, None
+    return min(r["time"] for r in session.requests), max(r["end"] for r in session.requests)
+
+
+def print_session(session, figure):
+    cost, total = figure["cost"], figure["cost"]["total"]
+    first, last = span(session)
+    projects = []
+    for (project, _), _ in by_cost(figure["groups"]["project"]):
+        if project not in projects:
+            projects.append(project)
+    head = [session.name or session.id[:8]]
+    if session.role:
+        head.append(session.role)
+    head.append(", ".join(projects) or NO_PROJECT)
+    head.append(duration(last - first) if session.requests else "no requests yet")
+    if session.requests:
+        head.append("no price" if figure["unpriced"] and not total else money(total))
+    print(" · ".join(clean(part) for part in head))
+    if total:
+        kinds = [(cost[key], label) for key, label in
+                 (("cache_write", "cache write"), ("cache_read", "cache read"), ("input", "input")) if key != "input"
+                 or 200 * cost[key] >= total]
+        split = [(cost["thinking"], "thinking"), (cost["text"], "text"), (cost["tool_calls"], "tool calls")]
+        if 200 * cost["other_output"] >= total:
+            split.append((cost["other_output"], "other"))
+        line = "cost: " + ", ".join(label + " " + percent(c, total) for c, label in kinds + [(cost["output"], "output")])
+        line += " (" + ", ".join(label + " " + percent(c, total) for c, label in split) + ", estimated)"
+        subagents = sum(g["cost"] for agent, g in figure["groups"]["agent"].items() if agent is not None)
+        if len(figure["groups"]["agent"]) > (None in figure["groups"]["agent"]):
+            line += " · subagents " + percent(subagents, total)
+        print(line)
+    if session.requests:
+        print("context: first request {}, largest {}, compactions {}".format(
+            tokens_text(figure["first_request"]), tokens_text(figure["largest_request"]), session.compactions))
+    labels = {
+        "idle_rewrites": plural(figure["idle_rewrites"]["count"], "idle rewrite", "idle rewrites"),
+        "short_wakes": plural(figure["short_wakes"]["count"], "short wake", "short wakes"),
+        "large_context": "context above 200k read again",
+        "text_output": "text output (estimated)",
+    }
+    for name in findings(figure):
+        print("finding: {}, {} ({})".format(labels[name], money(figure[name]["cost"]), percent(figure[name]["cost"], total)))
+    for (model, speed), left_out in sorted(figure["unpriced"].items()):
+        print("note: {}{} isn't in the price table, so the total leaves it out ({} input, {} cache write, {} cache read, {} output tokens)".format(
+            clean(model), " in fast mode" if speed == "fast" else "", tokens_text(left_out["input"]),
+            tokens_text(left_out["cache_write_5m"] + left_out["cache_write_1h"]),
+            tokens_text(left_out["cache_read"]), tokens_text(left_out["output"])))
+    unread = [plural(n, word, word + "s") for n, word in ((session.unread_logs, "log"), (session.unread_lines, "line")) if n]
+    if unread:
+        print("note: couldn't read " + " and ".join(unread))
+
+
+def session_json(session, figure):
+    total = figure["cost"]["total"]
+
+    def dollars(cost):
+        return cost / DOLLAR
+
+    def moment(when):
+        return None if when is None else datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def group(value):
+        return {"requests": value["requests"], "cost": dollars(value["cost"]), "tokens": value["tokens"]}
+
+    def share(value):
+        shown = dict(value, cost=dollars(value["cost"]))
+        shown["share"] = value["cost"] / total if total else None
+        return shown
+    first, last = span(session)
+    groups = figure["groups"]
+    return {
+        "session": session.id, "name": session.name, "role": session.role, "item": session.item, "config": session.config,
+        "first": moment(first), "last": moment(last), "seconds": None if first is None else int(last - first),
+        "requests": len(session.requests),
+        "cost": {k: dollars(v) for k, v in figure["cost"].items()},
+        "tokens": figure["tokens"],
+        "projects": [dict(project=p, area=a, **group(v)) for (p, a), v in by_cost(groups["project"])],
+        "models": [dict(model=m, **group(v)) for m, v in by_cost(groups["model"])],
+        "subagents": [dict(type=t, **group(v)) for t, v in by_cost(groups["agent"]) if t is not None],
+        "context": {"first_request": figure["first_request"], "largest_request": figure["largest_request"],
+                    "compactions": session.compactions},
+        "idle_rewrites": share(figure["idle_rewrites"]), "short_wakes": share(figure["short_wakes"]),
+        "large_context": share(figure["large_context"]), "text_output": share(figure["text_output"]),
+        "findings": findings(figure),
+        "unpriced": [{"model": m, "speed": s, "tokens": t} for (m, s), t in sorted(figure["unpriced"].items())],
+        "unread": {"logs": session.unread_logs, "lines": session.unread_lines},
+        "prices": {"checked": PRICES_CHECKED, "source": PRICES_SOURCE},
+    }
+
+
+def session_command(args):
+    session_id = args.id or os.environ.get("CG_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not session_id:
+        raise Failure("no current session: give a session id (cg usage session <id>)")
+    if not ID_RE.fullmatch(session_id):
+        raise Failure("not a session id: " + clean(session_id[:80]))
+    session = read_session(session_id)
+    figure = figures(session.requests)
+    if args.json:
+        print(json.dumps(session_json(session, figure), indent=2))
+    else:
+        print_session(session, figure)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="cg usage", description="What Claude Code sessions used, from its local logs.")
+    commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+    session = commands.add_parser(
+        "session", help="what one session used",
+        description="What one session used: cost at API prices, context, and where the output went. Reads Claude Code's local "
+                    "log of the session and its subagents, and writes nothing.",
+        epilog="The cost is what the requests would cost at API prices (checked {}, {}). It is a measure, not a bill. In a "
+               "session that was resumed into a new log, the figures include the requests copied from the earlier one."
+               .format(PRICES_CHECKED, PRICES_SOURCE))
+    session.add_argument("id", nargs="?", help="a session id (default: the current session, $CG_SESSION_ID, else $CLAUDE_CODE_SESSION_ID)")
+    session.add_argument("--json", action="store_true", help="the same figures as JSON, with their tokens by kind")
+    session.set_defaults(run=session_command)
+    args = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        args.run(args)
+        sys.stdout.flush()
+    except Failure as failure:
+        print("cg usage: {}".format(failure), file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 141
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

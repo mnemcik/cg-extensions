@@ -278,6 +278,24 @@ jobs:
           git config --global init.defaultBranch main
           session-overview/tests/run.sh
 
+  cg-usage-tests:
+    # Runners no longer ship Python 3.9 (EOL), so the 3.9 floor is checked locally instead.
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # the tests use only made-up logs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Run the cg usage test suite on made-up logs
+        run: cg-usage/tests/run.sh
+
   github-digest-tests:
     # Offline unit tests for the fetcher; Windows covers the UTF-8 I/O path. Runners
     # no longer ship Python 3.9 (EOL), so the 3.9 floor is checked locally instead.

@@ -1,0 +1,12 @@
+{
+  "manifest": 2,
+  "name": "cg-usage",
+  "version": "0.1.0",
+  "description": "What a Claude Code session used and where the tokens went: cg usage session reads the session's local logs and prints its cost at API prices, how full its context got, how its output splits into thinking, text and tool calls, and up to four findings, such as a cache rewritten after a long pause; read-only, no hooks, no network",
+  "requires": { "cg": "2.2.0" },
+  "contributes": {
+    "commands": [
+      { "command": "usage session", "binary": "cg-usage" }
+    ]
+  }
+}
