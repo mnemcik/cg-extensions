@@ -1015,6 +1015,31 @@ class Collect(Recorded):
         self.assertEqual(self.lines()[1:-1], before[1:])
         self.assertEqual([self.lines()[-1][key] for key in ("turn", "turn_requests", "wake")], [1, 3, True])
 
+    def test_a_wake_that_grows_after_a_loss(self):  # K4, U2
+        """Its first line keeps the length it was recorded with, but the wake doesn't count as a short one."""
+        path, new = self.two_logs()
+        other = self.write(new.user("<task-notification>x").request("w0", inp=1))
+        self.usage("collect")
+        os.unlink(path)
+        for k in range(1, 12):
+            new.request("w%d" % k, inp=1)
+        self.usage("collect")
+        self.assertEqual(self.report()["short_wakes"]["count"], 1)
+        self.write(new)
+        self.usage("collect")
+        self.assertEqual({line["turn_requests"] for line in self.lines()[1:] if line.get("wake")}, {1, 12})
+        self.assertEqual(self.report()["short_wakes"]["count"], 0)
+        self.assertTrue(os.path.exists(other))
+
+    def test_the_name_stays_after_a_loss(self):  # K4
+        path, new = self.two_logs()
+        other = self.write(new.add(type="custom-title", customTitle="new"))
+        self.usage("collect")
+        head = self.lines()[0]
+        os.unlink(other)
+        self.usage("collect")
+        self.assertEqual((head["name"], self.lines()[0]), ("new", head))
+
     def test_recorded_lines_stay_byte_for_byte(self):  # K4
         """Record, lose a log, add requests, run twice."""
         def stored():

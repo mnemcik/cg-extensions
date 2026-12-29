@@ -805,6 +805,11 @@ def figures(requests):
     # How much of each figure has a price, and how much has none (P3): in tokens, or in requests.
     amounts = {name: [0, 0] for name in (*cost, "idle_rewrites", "short_wakes", "large_context")}
     turns = set()
+    lengths = {}  # of the wakes; a recorded line can have an earlier length than the ones after it (K4)
+    for r in requests:
+        if r["agent"] is None and r["wake"]:
+            key = r.get("session"), r["turn"]
+            lengths[key] = max(lengths.get(key, 0), r["turn_requests"])
     for r in requests:
         text, tool_calls, other = output_split(r)
         parts = {k: r[k] for k in TOKEN_KINDS}
@@ -843,7 +848,7 @@ def figures(requests):
                 idle["count"] += 1
                 amount("idle_rewrites", 1)
                 idle["cost"] += 0 if rate is None else written
-            if r["wake"] and r["turn_requests"] <= SHORT_WAKE_REQUESTS:
+            if r["wake"] and lengths[r.get("session"), r["turn"]] <= SHORT_WAKE_REQUESTS:
                 turns.add((r.get("session"), r["turn"]))
                 amount("short_wakes", 1)
                 wakes["cost"] += total
@@ -1579,7 +1584,7 @@ class Changed:
         ids = {line["id"] for line in self.lines}
         # Without the state of the last run, a lost log shows only where a recorded request is missing.
         if recorded and (self.lost or any(line["id"] not in ids for line in recorded.values() if "agent" not in line)):
-            head = {**head, **{key: self.head[key] or head.get(key) for key in ("name", "role", "item")}}
+            head = {**head, **{key: head.get(key) or self.head[key] for key in ("name", "role", "item")}}
             fresh = self._added(recorded, fresh)
         else:
             head = self.head
