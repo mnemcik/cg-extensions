@@ -992,6 +992,66 @@ class Collect(Recorded):
         self.usage("collect")
         self.assertEqual(len(self.lines()), 2)
 
+    def test_a_recorded_request_keeps_its_turn(self):  # K4
+        """The lost log held the message between two turns, so the log that is left shows them as one."""
+        a = Log().user().request("a1", w1=100_000)
+        b = Log()
+        b.now = a.now
+        b.user("<task-notification>x").request("b1", inp=1)
+        a.now = b.now
+        path = self.write(a.request("a2", inp=1))
+        self.second_folder()
+        other = self.write(b)
+        self.usage("collect")
+        before, wakes = self.lines(), self.report()["short_wakes"]
+        self.assertEqual([(line["turn"], line.get("wake", False)) for line in before[1:]], [(0, False), (1, True), (1, True)])
+        os.unlink(other)
+        for _ in range(2):
+            self.usage("collect")
+            self.assertEqual((self.lines(), self.report()["short_wakes"]), (before, wakes))
+        self.project = os.path.dirname(path)
+        self.write(a.request("a3", inp=1))
+        self.usage("collect")
+        self.assertEqual(self.lines()[1:-1], before[1:])
+        self.assertEqual([self.lines()[-1][key] for key in ("turn", "turn_requests", "wake")], [1, 3, True])
+
+    def test_recorded_lines_stay_byte_for_byte(self):  # K4
+        """Record, lose a log, add requests, run twice."""
+        def stored():
+            return gzip.decompress(self.files()[SID]).splitlines()
+        for gone in (0, 1):
+            shutil.rmtree(self.state, ignore_errors=True)
+            shutil.rmtree(os.path.join(self.config, "projects"))
+            self.project = os.path.join(self.config, "projects", "-ws")
+            os.makedirs(self.project)
+            old = Log().user().set_context("m1", "alpha").request("m2", inp=1)
+            path, new = self.two_logs(old)
+            other = self.write(new)
+            self.usage("collect")
+            before = stored()
+            os.unlink((path, other)[gone])
+            left, log = ((other, new), (path, old))[gone]
+            self.project = os.path.dirname(left)
+            for k in range(3):
+                self.usage("collect")
+                self.assertEqual(stored()[:len(before)], before)
+                files = self.files()
+                self.usage("collect")
+                self.assertEqual(self.files(), files)
+                before = stored()
+                log.now = max(log.now, new.now)
+                self.write(log.user("<task-notification>x").request("x%d" % k, inp=1).request("y%d" % k, inp=1))
+            self.assertEqual(len(before), 1 + 3 + 4)
+
+    def test_a_folder_line_without_a_time(self):  # K5
+        """It has the time of the lines around it, so a later log's folder isn't taken for the one the session started in."""
+        first, second = os.path.join(self.home, "1"), os.path.join(self.home, "2")
+        for path, day, folder in ((first, "01", "/early"), (second, "02", "/late")):
+            line = {"cwd": folder, "timestamp": "2026-12-01T10:00:00Z"} if folder == "/early" else {"cwd": folder}
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(line) + "\n" + json.dumps({"timestamp": "2026-12-%sT10:00:00Z" % day}) + "\n")
+        self.assertEqual(cg_usage.start_folder([second, first]), "/early")
+
     def test_a_replaced_log_stays_replaced(self):  # K4
         """Also when it has got longer than it was, and when its folder couldn't be read for one run."""
         text = [{"type": "text", "text": "a" * 300}]
@@ -1071,7 +1131,7 @@ class Collect(Recorded):
         self.usage("collect")
         head, *lines = self.lines()
         self.assertEqual((head["name"], [line["project"] for line in lines], sum(line.get("first", False) for line in lines)), ("old", ["alpha"] * 5, 1))
-        self.assertEqual([line["turn"] for line in lines], [0, 0, 1, 1, 3])
+        self.assertEqual([line["turn"] for line in lines], [0, 0, 1, 1, 4])
         self.assertEqual(self.report()["idle_rewrites"]["count"], 1)
 
     def test_a_turn_across_two_logs_when_one_goes(self):  # K4
@@ -1089,7 +1149,7 @@ class Collect(Recorded):
         self.write(new.request("b4", inp=1))
         for _ in range(2):
             self.usage("collect")
-            self.assertEqual({(line["turn"], line["turn_requests"], line.get("wake")) for line in self.lines()[1:]}, {(0, 9, True)})
+            self.assertEqual([(line["turn"], line["turn_requests"], line.get("wake")) for line in self.lines()[1:]], [(0, 8, True)] * 8 + [(0, 9, True)])
         self.assertEqual(self.report()["short_wakes"]["count"], 0)
 
     def test_a_wake_whose_message_went_with_the_older_log(self):  # K4
@@ -1120,7 +1180,7 @@ class Collect(Recorded):
             f.write(gzip.compress("".join(json.dumps(line) + "\n" for line in (head, first, last)).encode()))
         self.write(new.request("m4", inp=1))
         self.usage("collect")
-        self.assertEqual([line["turn_requests"] for line in self.lines()[1:]], [1, 2, 2])
+        self.assertEqual([line.get("turn_requests") for line in self.lines()[1:]], [None, 1, 2])
 
     def test_a_set_context_after_one_of_two_logs_went(self):  # K4, R7
         """It counts for recorded requests that had no project; one recorded before it counts for new requests up to it."""
@@ -1146,7 +1206,7 @@ class Collect(Recorded):
         self.write(new)
         self.usage("collect")
         lines = self.lines()[1:]
-        self.assertEqual([(line["project"], line["turn"], line.get("first", False)) for line in lines], [("alpha", 0, True), ("alpha", 0, False), ("alpha", 1, False)])
+        self.assertEqual([(line["project"], line["turn"], line.get("first", False)) for line in lines], [("alpha", 0, True), ("alpha", 0, False), ("alpha", 2, False)])
         self.assertGreater(lines[2]["gap"], 3599)
 
     def test_a_request_split_across_two_main_logs(self):  # R2
@@ -1262,15 +1322,25 @@ class Collect(Recorded):
             workspace = cg_usage.Workspace()
         os.mkdir(open_place)
         os.chmod(open_place, 0o777)
-        create = cg_usage.make_folders
+        create = os.mkdir
 
-        def slower(path):
-            os.mkdir(path)
-            os.chmod(path, 0o777)
+        def slower(path, mode):
             create(path)
-        with unittest.mock.patch.object(cg_usage, "make_folders", slower), self.assertRaisesRegex(cg_usage.Failure, "every user can write to"):
+            os.chmod(path, 0o777)
+            raise FileExistsError
+        with unittest.mock.patch.object(os, "mkdir", slower), self.assertRaisesRegex(cg_usage.Failure, "every user can write to"):
             cg_usage.check_folders(workspace, "write")
         self.assertEqual(os.listdir(os.path.join(self.home, "missing")), [])
+        # As a link, with another folder still to be created below it.
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=os.path.join(self.home, "gone", "below")):
+            workspace = cg_usage.Workspace()
+
+        def linked(path, mode):
+            os.symlink(real, path)
+            raise FileExistsError
+        with unittest.mock.patch.object(os, "mkdir", linked), self.assertRaisesRegex(cg_usage.Failure, "is a link or no folder"):
+            cg_usage.check_folders(workspace, "write")
+        self.assertEqual(os.listdir(real), [])
         self.state = os.path.join(open_place, "a", "b")
         self.assertIn("every user can write to", self.usage("collect", code=1))
         self.assertEqual(os.listdir(open_place), [])
