@@ -1,9 +1,11 @@
 """Tests for bin/cg-usage. The numbers in brackets are the acceptance criteria
 of specs/gh-97-usage-record/spec.md."""
+import contextlib
 import fcntl
 import gzip
 import importlib.machinery
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -893,14 +895,26 @@ class Collect(Recorded):
         self.assertEqual(self.report()["short_wakes"]["count"], 0)
 
     def test_a_wake_whose_message_went_with_the_older_log(self):  # K4
-        path, new = self.two_logs(Log().user().request("m1", inp=1).user("<task-notification>x"))
+        for old, expected in ((Log().user("<task-notification>x"), [True]), (Log().user().request("m1", inp=1).user("<task-notification>x"), [False, True])):
+            shutil.rmtree(self.state, ignore_errors=True)
+            shutil.rmtree(os.path.join(self.config, "projects"))
+            self.project = os.path.join(self.config, "projects", "-ws")
+            os.makedirs(self.project)
+            self.wake_in_the_older_log(old, expected)
+
+    def wake_in_the_older_log(self, old, expected):
+        path, new = self.two_logs(old)
         new.lines = [line for line in new.lines if json.loads(line)["type"] != "user"]  # it starts with the answer
         self.write(new)
         self.usage("collect")
+        before = self.lines()
         os.unlink(path)
         self.usage("collect")
-        self.assertEqual([line.get("wake", False) for line in self.lines()[1:]], [False, True])
+        self.assertEqual(self.lines()[1:], before[1:])
+        self.assertEqual([line.get("wake", False) for line in before[1:]], expected)
         self.assertEqual(self.report()["short_wakes"]["count"], 1)
+        if len(expected) == 1:
+            return
         # A line that was edited by hand and lacks an optional number.
         head, first, last = self.lines()
         del first["turn_requests"]
@@ -973,6 +987,17 @@ class Collect(Recorded):
                                           ("open", {"side_effect": PermissionError(13, "Permission denied")}, "can't be checked and closed")):
                 with unittest.mock.patch.object(os, name, **change), self.assertRaisesRegex(cg_usage.Failure, message):
                     cg_usage.report_command(args)
+            # Where nothing can be changed, a folder that others can only read keeps no one from the report.
+            os.unlink(folders[1])
+            os.rename(folders[1] + ".away", folders[1])
+            for folder in folders:
+                os.chmod(folder, 0o755)
+            with unittest.mock.patch.object(os, "fchmod", side_effect=PermissionError(1, "refused")), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                cg_usage.report_command(cg_usage.report_parser().parse_args([]))
+            self.assertIn("this is what the record held before", output.getvalue())
+            os.rename(folders[1], folders[1] + ".away")
+            os.symlink(folders[1] + ".away", folders[1])
             closed = []  # the upper folder is closed before the one below it is looked at
             with unittest.mock.patch.object(os, "fchmod", lambda fd, mode: closed.append(os.path.samestat(os.fstat(fd), os.stat(folders[0])))), \
                     self.assertRaisesRegex(cg_usage.Failure, "is a link"):
@@ -1464,6 +1489,15 @@ class Report(Recorded):
             self.assertEqual(cg_usage.stored_requests(cg_usage.Workspace(), day + timedelta(days=2), day + timedelta(days=9))[1:], ([], []))
             self.assertEqual(check.call_count, 1)
             self.assertEqual(len(cg_usage.stored_requests(cg_usage.Workspace(), day - timedelta(days=9), day + timedelta(days=1))[1]), 3)
+
+    def test_a_null_in_a_stored_line(self):
+        self.write(Log().user("<task-notification>x").request("m1", out=5))
+        self.usage("collect")
+        head, line = self.lines()
+        line.update(input=None, turn_requests=None)
+        with open(os.path.join(self.folder(), SID + ".jsonl.gz"), "wb") as f:
+            f.write(gzip.compress((json.dumps(head) + "\n" + json.dumps(line) + "\n").encode()))
+        self.assertEqual(self.report()["requests"], 1)
 
     def test_no_price(self):  # P3
         self.write(Log().user().request("m1", model="claude-next-9", inp=1200))

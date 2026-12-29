@@ -1155,10 +1155,10 @@ def restored(line, session_id):
     undivided = line.get("undivided", False)
     return {
         "id": line["id"], "session": session_id, "time": line["time"], "model": line["model"], "speed": line.get("speed", "standard"),
-        "agent": line.get("agent"), **{key: line.get(key, 0) for key in COUNTS}, "thought": undivided, "thinking_counted": not undivided,
+        "agent": line.get("agent"), **{key: line.get(key) or 0 for key in COUNTS}, "thought": undivided, "thinking_counted": not undivided,
         "project": line.get("project", NO_PROJECT), "area": line.get("area", NO_PROJECT), "gap": line.get("gap"),
         "first": line.get("first", False), "after_compaction": line.get("after_compaction", False), "wake": line.get("wake", False),
-        "turn": line.get("turn"), "turn_requests": line.get("turn_requests", 0),
+        "turn": line.get("turn"), "turn_requests": line.get("turn_requests") or 0,
     }
 
 
@@ -1248,11 +1248,12 @@ def make_folders(path):
                 raise
 
 
-def check_folders(workspace):
+def check_folders(workspace, reading=False):
     """Closes the record's folder, and the one above it, to other users; refuses a link, another user's, and what can't be checked or closed (K3).
 
     Nothing is written to a refused record, and nothing from it is shown. The upper folder comes first: once it is closed,
-    nobody else can swap the one below it.
+    nobody else can swap the one below it. reading: a folder that others can only read is left as it is, since this may be a
+    sandbox that allows no changes.
     """
     for folder in (os.path.dirname(workspace.record), workspace.record):
         try:
@@ -1261,7 +1262,7 @@ def check_folders(workspace):
                 info = os.fstat(fd)
                 if info.st_uid != os.geteuid():
                     raise Failure("won't use the record: {} belongs to another user".format(clean(folder)))
-                if info.st_mode & 0o077:
+                if info.st_mode & (0o022 if reading else 0o077):
                     os.fchmod(fd, 0o700)
             finally:
                 os.close(fd)
@@ -1426,9 +1427,9 @@ class Changed:
         # Some of the main logs can be gone, or one was replaced by a shorter one: then the logs don't say all that the record does.
         ids = {line["id"] for line in self.lines}
         before = [line for line in by_time if "agent" not in line]
-        partly = self.has_main and any(line["id"] not in ids for line in before)
         # A turn of the logs that has a recorded request is that request's turn; the others come after all recorded ones.
         turns = {line["turn"]: recorded[line["id"]]["turn"] for line in self.lines if "turn" in line and "turn" in recorded.get(line["id"], {})}
+        partly = self.has_main and (any(line["id"] not in ids for line in before) or any(now < then for now, then in turns.items()))
         after = max((line.get("turn", 0) for line in before), default=0) + 1
         for line in self.lines:
             old = recorded.get(line["id"])
@@ -1695,7 +1696,7 @@ def report_command(args):
     try:
         collect(workspace)
     except Failure as failure:
-        check_folders(workspace)
+        check_folders(workspace, reading=True)
         problem = str(failure)
     heads, requests, unreadable = stored_requests(workspace, since, until)
     states = [State(path) for path in record_files(workspace, ".json")]
