@@ -1960,7 +1960,8 @@ class Report(Recorded):
         bare = {key: value for key, value in line.items() if key not in ("project", "area")}
         for names, good in (({"project": "alpha", "area": "tools"}, True), ({}, True), ({"project": "alpha"}, False), ({"area": "tools"}, False),
                             ({"project": None, "area": "tools"}, False), ({"project": "alpha", "area": None}, False),
-                            ({"project": None, "area": None}, False), ({"agent": "Explore"}, True), ({"agent": None}, False)):
+                            ({"project": None, "area": None}, False), ({"agent": "Explore"}, True),
+                            *(({key: None}, False) for key in ("agent", "speed", "undivided", "first", "after_compaction", "wake", "gap", "turn"))):
             with self.subTest(names=names):
                 with open(path, "wb") as f:
                     f.write(gzip.compress("".join(json.dumps(x) + "\n" for x in (head, {**bare, **names})).encode()))
@@ -1968,6 +1969,7 @@ class Report(Recorded):
                     self.assertEqual(list(cg_usage.read_record(path)[1]), [line["id"]])
                 else:
                     self.assertRaises(cg_usage.Unreadable, cg_usage.read_record, path)
+                    self.assertEqual(self.report()["unread_record_files"], [SID + ".jsonl.gz"])
 
     def test_no_price(self):  # P3
         self.write(Log().user().request("m1", model="claude-next-9", inp=1200))

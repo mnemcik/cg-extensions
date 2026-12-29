@@ -1228,13 +1228,13 @@ def check_line(line):
     typed(line, dict, optional=False)
     for key in ("id", "model"):
         typed(line.get(key), str, optional=False)
-    for key in ("speed", "agent", "project", "area"):
-        typed(line.get(key), str)
-    names = [line[key] for key in ("project", "area") if key in line]
-    if len(names) == 1 or None in names or line.get("agent", "") is None:
-        raise Malformed  # stored() writes project and area together, and none of the three as a null
-    for key in ("undivided", "first", "after_compaction", "wake"):
-        typed(line.get(key), bool)
+    # stored() leaves these out instead of writing a null, and writes project and area together.
+    for keys, kind in ((("speed", "agent", "project", "area"), str), (("undivided", "first", "after_compaction", "wake"), bool)):
+        for key in keys:
+            if key in line:
+                typed(line[key], kind, optional=False)
+    if ("project" in line) != ("area" in line):
+        raise Malformed
     for key in (*COUNTS, "turn_requests"):
         typed(line.get(key), int)
     for key, least in (("time", 0), ("gap", -MAX_TIME), ("turn", -1)):
