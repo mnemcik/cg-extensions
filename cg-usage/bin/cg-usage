@@ -469,7 +469,7 @@ class Session:
             try:
                 logs.append(open_log(path))
             except FileNotFoundError:
-                pass  # deleted since the folder was listed
+                self.unread_mains += 1  # deleted since the folder was listed
             except OSError:
                 self.unread_logs += 1
                 self.unread_mains += 1
@@ -1123,7 +1123,7 @@ class Workspace:
         state = os.environ.get("XDG_STATE_HOME", "")
         if not os.path.isabs(state):
             state = os.path.expanduser("~/.local/state")
-        self.record = os.path.join(state, "cg-usage", os.path.basename(self.root)[:60] + "-" + short_hash(self.root))
+        self.record = os.path.join(os.path.realpath(state), "cg-usage", os.path.basename(self.root)[:60] + "-" + short_hash(self.root))
 
     def _prefix(self):
         try:
@@ -1177,7 +1177,7 @@ def short_hash(text):
 
 SCHEMA = 1
 MAX_NAMED = 5
-NOBODY = 65534  # whom root's folders seem to belong to in a Linux sandbox that maps only this user
+REPLACED = 10 ** 12  # as the size of a log that got shorter: whatever it has now is less
 DAY, HOUR = 86_400, 3600
 STORED_ID_RE = re.compile(rb'^\{"id":"([0-9a-f]{16})"', re.M)
 COUNTS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "thinking", "text_chars", "tool_chars")
@@ -1317,20 +1317,26 @@ def make_folders(path):
 def check_place(place):
     """Refuses a place where another user could replace the record's folder, in any folder up to the root. False when it doesn't exist.
 
-    Each has to belong to this user or to root, and must not let every user write, except with the sticky bit, as in /tmp. One
-    that a group can write to is accepted, since some systems create a user's own folders like that.
+    place has no links in it. Each folder has to belong to this user or to root, and must not let every user write, except with
+    the sticky bit, as in /tmp. One that a group can write to is accepted, since some systems create a user's own folders like that.
     """
-    folder = os.path.realpath(place)
+    folder, exists = place, True
     try:
+        trusted = {os.geteuid(), 0, os.stat("/").st_uid}  # in a sandbox that maps only this user, root's folders seem to be another's
         while True:
-            info = os.stat(folder)
-            if info.st_uid not in (os.geteuid(), 0, NOBODY) or info.st_mode & 0o002 and not info.st_mode & stat.S_ISVTX:
-                raise Failure("won't use the record: another user can replace folders in " + clean(folder))
+            try:
+                info = os.lstat(folder)
+            except FileNotFoundError:
+                exists = False
+            else:
+                if info.st_uid not in trusted:
+                    raise Failure("won't use the record: another user can replace it, since {} belongs to user id {}, not to you".format(
+                        clean(folder), info.st_uid))
+                if info.st_mode & 0o002 and not info.st_mode & stat.S_ISVTX:
+                    raise Failure("won't use the record: another user can replace it, since every user can write to " + clean(folder))
             if folder == os.path.dirname(folder):
-                return True
+                return exists
             folder = os.path.dirname(folder)
-    except FileNotFoundError:
-        return False
     except OSError as error:
         raise Failure("won't use the record: {} can't be checked: {}".format(clean(folder), error.strerror)) from None
 
@@ -1346,10 +1352,10 @@ def check_folders(workspace, purpose):
     """
     upper = os.path.dirname(workspace.record)
     place = os.path.dirname(upper)
-    if purpose == "write":
-        make_folders(place)
     if not check_place(place):
-        return True
+        if purpose != "write":
+            return True
+        make_folders(place)
     for folder in (upper, workspace.record):
         if purpose == "write":
             try:
@@ -1409,7 +1415,8 @@ class State:
         self.path, self.config = path, config
         self.attempt = self.complete = None
         self.others = self.unread = 0   # sessions that aren't the workspace's, main logs that can't be opened
-        self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines, has it a file in the record?, its main logs' sizes]
+        self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines, has it a file in the record?]
+        self.sizes = {}                 # id -> its main logs' sizes (see main_sizes); kept as long as the session has a file
         try:
             f = open_own(path)
             if f is None:
@@ -1422,21 +1429,23 @@ class State:
             counts = [typed(saved[k], int, optional=False) for k in ("others", "unread")]
             sessions = typed(saved["sessions"], dict, optional=False)
             for values in sessions.values():
-                for value, kind in zip(values, (str, int, int, bool, dict)):
+                for value, kind in zip(values, (str, int, int, bool)):
                     typed(value, kind, optional=False)
-                _, _, _, _, sizes = values
-                for value in sizes.values():
+                _, _, _, _ = values
+            sizes = typed(saved["sizes"], dict, optional=False)
+            for known in sizes.values():
+                for value in typed(known, dict, optional=False).values():
                     typed(value, int, optional=False)
             for when in times:
                 moment(when)
             self.config = config or typed(saved["config"], str, optional=False)
         except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, Malformed):
             return  # as if there had been no run: everything is read again
-        (self.attempt, self.complete), (self.others, self.unread), self.sessions = times, counts, sessions
+        (self.attempt, self.complete), (self.others, self.unread), self.sessions, self.sizes = times, counts, sessions, sizes
 
     def save(self):
         write_file(self.path, dumps({"schema": SCHEMA, "config": self.config, "attempt": self.attempt, "complete": self.complete,
-                                     "others": self.others, "unread": self.unread, "sessions": self.sessions}))
+                                     "others": self.others, "unread": self.unread, "sessions": self.sessions, "sizes": self.sizes}))
 
     def due(self, now):
         """K7. A time in the future (the clock was set back) counts as long ago."""
@@ -1479,9 +1488,10 @@ def all_logs(config):
 
 
 def main_sizes(mains, known):
-    """(the largest size that each main log ever had, is one of them gone or shorter now?), by a hash of its path.
+    """(the size of each main log by a hash of its path, does one of them say less than it did?).
 
-    A log that is gone stays in the list, since what is left never says again what it said.
+    A log that is gone keeps its size, so that it counts again when it comes back. One that got shorter was replaced: it has
+    the size REPLACED from then on, however long it gets.
     """
     now = {}
     for path in mains:
@@ -1489,7 +1499,8 @@ def main_sizes(mains, known):
             now[short_hash(path)] = os.lstat(path).st_size
         except OSError:
             pass  # deleted since the folder was listed
-    return {**known, **{k: max(v, known.get(k, 0)) for k, v in now.items()}}, any(now.get(k, 0) < v for k, v in known.items())
+    sizes = {**known, **{k: v if v >= known.get(k, 0) else REPLACED for k, v in now.items()}}
+    return sizes, any(now.get(k, -1) < v for k, v in sizes.items())
 
 
 def signature(mains, folders):
@@ -1588,7 +1599,7 @@ class Changed:
                 line.update((key, nearest[key]) for key in ("project", "area") if key in nearest)
             lines[line["id"]] = line
         new_head = self.head if self.has_main or head is None else head
-        if partly:
+        if partly and head:
             new_head = {**new_head, **{key: new_head[key] or head.get(key) for key in ("name", "role", "item")}}
             whole = {}
             for line in lines.values():
@@ -1678,9 +1689,9 @@ def collect_locked(workspace, config):
             if not ours:
                 others += 1
                 continue
-        sizes, lost = main_sizes(logs, done[4] if done else {})
+        state.sizes[session_id], lost = main_sizes(logs, state.sizes.get(session_id, {}))
         session = load_session(session_id, config, logs, places)
-        sessions[session_id] = [mark, session.unread_logs, session.unread_lines, there, sizes]
+        sessions[session_id] = [mark, session.unread_logs, session.unread_lines, there]
         changed.append(Changed(session, mains[session_id][-1][0] if logs else 0, lost or session.unread_mains > 0))
 
     # Which other file holds a request that is about to be written?
@@ -1712,6 +1723,7 @@ def collect_locked(workspace, config):
         sessions[session.id][3] = bool(lines)
         for line in lines:
             holder[line["id"]] = session.id
+    state.sizes = {k: v for k, v in state.sizes.items() if k in sessions or os.path.lexists(file_of(k))}
     state.sessions, state.others, state.unread, state.complete = sessions, others, unread, time.time()
     state.save()
     return state, len(changed)

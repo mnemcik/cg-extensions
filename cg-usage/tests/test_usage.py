@@ -961,6 +961,54 @@ class Collect(Recorded):
             self.assertEqual((head, lines[-1]["id"]), (before[0], cg_usage.short_hash("m9")))
             self.assertEqual([dict(line, turn_requests=0) for line in lines[:-1]], [dict(line, turn_requests=0) for line in before[1:]])
 
+    def test_a_lost_log_without_a_record_file(self):
+        """The run goes on, and other sessions are recorded."""
+        self.write(Log().user().request("n1", inp=1), sid="other")
+        path, new = self.two_logs()
+        self.write(new)
+        real = cg_usage.open_log
+
+        def fake(name):
+            if name == path:
+                raise PermissionError(13, "Permission denied")
+            return real(name)
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=self.state, CLAUDE_CONFIG_DIR=self.config), \
+                unittest.mock.patch.object(cg_usage, "open_log", fake):
+            cg_usage.collect(cg_usage.Workspace())
+        self.assertEqual((len(self.lines()), len(self.lines("other"))), (2, 2))
+        self.usage("collect")
+        self.assertEqual(len(self.lines()), 4)
+        os.unlink(path)
+        os.unlink(os.path.join(self.folder(), SID + ".jsonl.gz"))  # as the README describes
+        self.usage("collect")
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_a_log_without_requests_that_got_shorter(self):
+        self.write(Log().user("a long message " * 9))
+        self.usage("collect")
+        self.write(Log().user("x"))
+        self.usage("collect")
+        self.write(Log().user("x").request("m1", inp=1))
+        self.usage("collect")
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_a_replaced_log_stays_replaced(self):  # K4
+        """Also when it has got longer than it was, and when its folder couldn't be read for one run."""
+        text = [{"type": "text", "text": "a" * 300}]
+        log = Log().user().request("m1", text, out=100).request("m1", text, out=500)
+        self.write(log)
+        self.usage("collect")
+        del log.lines[-1]
+        for k in range(4):
+            self.write(log)
+            self.usage("collect")
+            self.assertEqual([self.lines()[1][key] for key in ("output", "text_chars")], [500, 600])
+            log.request("n%d" % k, text, inp=1)
+            if k == 2:
+                os.rename(self.project, self.project + ".away")
+                self.usage("collect")
+                os.rename(self.project + ".away", self.project)
+
     def test_a_log_that_fails_halfway(self):
         path, new = self.two_logs()
         real = cg_usage.open_log
@@ -1166,13 +1214,13 @@ class Collect(Recorded):
         self.assertEqual(os.listdir(away), [])
         os.unlink(upper)
         os.chmod(self.state, 0o777)
-        self.assertIn("another user can replace folders in", self.usage("collect", code=1))
+        self.assertIn("since every user can write to " + os.path.realpath(self.state), self.usage("collect", code=1))
         self.assertEqual(os.listdir(self.state), [])
         os.chmod(self.state, 0o1777)
         self.usage("collect")
 
     def test_the_folders_above_the_record(self):  # K3
-        above = os.path.join(self.home, "above")
+        above = os.path.join(os.path.realpath(self.home), "above")
         place = os.path.join(above, "state")
         os.makedirs(place)
         for mode, accepted in ((0o777, False), (0o1777, True), (0o775, True), (0o755, True)):
@@ -1182,19 +1230,38 @@ class Collect(Recorded):
             else:
                 self.assertRaisesRegex(cg_usage.Failure, "another user can replace", cg_usage.check_place, place)
         self.assertFalse(cg_usage.check_place(os.path.join(place, "missing")))
-        real = os.stat
+        real = os.lstat
 
         def owned_by(uid):
             def fake(path, *args, **more):
                 info = real(path, *args, **more)
-                return os.stat_result(info[:4] + (uid,) + info[5:]) if path == os.path.realpath(above) else info
+                return os.stat_result(info[:4] + (uid,) + info[5:]) if path == above else info
             return fake
-        for uid, accepted in ((os.getuid() + 1, False), (0, True), (cg_usage.NOBODY, True)):
-            with unittest.mock.patch.object(os, "stat", owned_by(uid)):
+        for uid, accepted in ((os.getuid() + 1, False), (0, True)):
+            with unittest.mock.patch.object(os, "lstat", owned_by(uid)):
                 if accepted:
                     self.assertTrue(cg_usage.check_place(place))
                 else:
-                    self.assertRaisesRegex(cg_usage.Failure, "another user can replace", cg_usage.check_place, place)
+                    self.assertRaisesRegex(cg_usage.Failure, "since {} belongs to user id {}, not to you".format(re.escape(above), uid),
+                                           cg_usage.check_place, place)
+        root = os.stat_result((0o40755,) + os.stat("/")[1:4] + (os.getuid() + 1,) + os.stat("/")[5:])
+        with unittest.mock.patch.object(os, "lstat", owned_by(os.getuid() + 1)), unittest.mock.patch.object(os, "stat", lambda path: root):
+            self.assertTrue(cg_usage.check_place(place))  # a sandbox that maps only this user
+
+    def test_a_link_on_the_way_to_the_record(self):  # K3
+        """The place is resolved once, so what was checked is what is used; and nothing is created before the check."""
+        self.write(Log().user().request("m1", inp=1))
+        real, link, open_place = (os.path.join(self.home, name) for name in ("real", "link", "open"))
+        os.mkdir(real)
+        os.symlink(real, link)
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=link):
+            workspace = cg_usage.Workspace()
+        self.assertTrue(workspace.record.startswith(os.path.realpath(real) + "/cg-usage/"))
+        os.mkdir(open_place)
+        os.chmod(open_place, 0o777)
+        self.state = os.path.join(open_place, "a", "b")
+        self.assertIn("every user can write to", self.usage("collect", code=1))
+        self.assertEqual(os.listdir(open_place), [])
 
     def test_another_users_lock(self):
         self.write(Log().user().request("m1", inp=1))
