@@ -103,7 +103,7 @@ If the record can't be written (in a sandbox, for example), or while another run
 - **Logs deleted before they were recorded.** A session that nobody recorded for about 30 days is lost.
 - **A deleted file of the record,** when a resumed session's log repeats its requests: that session takes them over only when its own log changes.
 - **A compaction with no request after it** isn't counted in `cg usage`. When its session is resumed twice, it is counted twice.
-- **A log that was replaced by a shorter one.** The recorded requests stay, but their turns can mix with those of the new log, so short wakes and the median first request can be off. The cost isn't.
+- **One of a session's logs is gone,** or was replaced by a shorter one: what was recorded stays, and the pause before the next new request is counted from the start of the last recorded one.
 - **A linked worktree of a submodule** gets a record of its own, because git doesn't say there where the main checkout is.
 - **A `set-context` after some shell arithmetic.** In the same command, a shift such as `let x=1<<2`, or one in arithmetic over several lines, reads as the start of a here-document and hides the call.
 - **A `set-context` for another session.** A call with another session's `--session-id` counts for the session that ran it.

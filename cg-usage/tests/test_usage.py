@@ -846,6 +846,60 @@ class Collect(Recorded):
         if not os.access(os.path.join(first, SID + ".jsonl"), os.R_OK):  # not as root
             self.assertEqual(self.report()["collected"][0]["unread"]["logs"], 1)
 
+    def two_logs(self):
+        """The older log's path, and the newer one with a request an hour later."""
+        old = Log().add(type="custom-title", customTitle="old").user().set_context("m1", "alpha").request("m2", inp=1)
+        path = self.write(old)
+        os.utime(path, (1000, 1000))
+        self.project = os.path.join(self.config, "projects", "-a")
+        os.makedirs(self.project)
+        new = Log()
+        new.now = old.now
+        return path, new.wait(hours=1).user().request("m3", w1=50_000)
+
+    def test_one_of_two_main_logs_goes(self):  # K4
+        """What the older log said about the requests stays, for those that were recorded and for later ones."""
+        path, new = self.two_logs()
+        self.write(new)
+        self.usage("collect")
+        before = self.lines()
+        os.unlink(path)
+        self.usage("collect")
+        self.assertEqual(self.lines(), before)
+        new.request("m4", inp=1).user().request("m5", inp=1)
+        self.write(new)
+        self.usage("collect")
+        head, *lines = self.lines()
+        self.assertEqual((head["name"], [line["project"] for line in lines], sum(line.get("first", False) for line in lines)), ("old", ["alpha"] * 5, 1))
+        self.assertEqual([line["turn"] for line in lines], [0, 0, 1, 1, 2])
+        self.assertEqual(self.report()["idle_rewrites"]["count"], 1)
+
+    def test_a_main_log_that_was_replaced(self):  # K4
+        path, new = self.two_logs()
+        self.usage("collect")
+        os.unlink(path)
+        self.write(new)
+        self.usage("collect")
+        lines = self.lines()[1:]
+        self.assertEqual([(line["project"], line["turn"], line.get("first", False)) for line in lines], [("alpha", 0, True), ("alpha", 0, False), ("alpha", 1, False)])
+        self.assertGreater(lines[2]["gap"], 3599)
+
+    def test_a_request_split_across_two_main_logs(self):  # R2
+        path, new = self.two_logs()
+        new.request("m2", inp=1, out=500)
+        self.write(new)
+        shown = json.loads(self.usage("session", SID, "--json"))
+        self.assertEqual((shown["requests"], shown["tokens"]["output"]), (3, 500))
+
+    def test_collect_names_a_file_that_it_did_not_need(self):
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        with open(os.path.join(self.folder(), SID + ".jsonl.gz"), "wb") as f:
+            f.write(b"damaged")
+        output = self.usage("collect")
+        self.assertIn("0 new or changed", output)
+        self.assertIn(SID + ".jsonl.gz", output)
+
     def test_a_folder_that_was_open_to_others(self):  # K3
         self.write(Log().user().request("m1", inp=1))
         self.usage("collect")
@@ -856,8 +910,9 @@ class Collect(Recorded):
         self.assertEqual([stat.S_IMODE(os.stat(f).st_mode) for f in folders], [0o700] * 2)
         os.rename(folders[1], folders[1] + ".away")
         os.symlink(folders[1] + ".away", folders[1])
-        self.assertIn("can't write the record", self.usage("collect", code=1))
-        with unittest.mock.patch.object(os, "geteuid", lambda: os.getuid() + 1), self.assertRaisesRegex(PermissionError, "another user"):
+        for args in (("collect",), ()):
+            self.assertIn("won't use the record in", self.usage(*args, code=1))  # and shows nothing from there
+        with unittest.mock.patch.object(os, "geteuid", lambda: os.getuid() + 1), self.assertRaisesRegex(cg_usage.NotOurs, "another user"):
             cg_usage.keep_private(folders[0])
 
     def test_a_recorded_request_stays_without_the_main_log(self):  # K4
@@ -1052,8 +1107,12 @@ class Collect(Recorded):
         os.mkdir(broken)
         with open(os.path.join(broken, ".git"), "w", encoding="utf-8") as f:
             f.write("nonsense")
-        for folder in (known, stale, gone, forgotten, broken):
+        closed = os.path.join(self.home, "ws--closed")
+        os.makedirs(os.path.join(closed, ".git"))
+        for folder in (known, stale, gone, forgotten, broken, closed):
             self.write(Log().user().request(folder, inp=1), sid=os.path.basename(folder), cwd=folder)
+        os.chmod(closed, 0)  # whose it is can't be told
+        self.addCleanup(os.chmod, closed, 0o700)
         self.usage("collect")
         self.assertEqual(set(self.files()), {"known", "gone", "ws--forgotten"})
 

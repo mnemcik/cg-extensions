@@ -427,7 +427,7 @@ class Session:
         self._by_id = {}
         self._main_lines = set()  # the ids of the main logs' lines, since a newer log can start with a copy of an older one
         self._early = {}         # (log, message id) -> what lines without tokens had, until a line with tokens comes
-        self._log = 0            # which log is being read
+        self._log = self._logs = 0  # which log is being read, and how many subagents' logs there were
         self._custom_title = self._agent_name = None
         self._calls = []         # (time, project, area) of each set-context that succeeded
         self._pending = {}       # tool call id -> (time, calls), until its result
@@ -442,8 +442,11 @@ class Session:
         log = open_log(path)
         if log is None:
             return False
-        self._log += 1
-        seen = self._main_lines if agent is None else set()
+        if agent is None:
+            self._log, seen = 0, self._main_lines  # the main logs count as one
+        else:
+            self._logs += 1
+            self._log, seen = self._logs, set()
         with log:
             for line in log:
                 if not line.strip():
@@ -683,9 +686,10 @@ def load_session(session_id, config, mains, folders):
 
 def read_session(session_id):
     config = config_folder()
-    session = load_session(session_id, config, *find_logs(config, session_id))
+    mains, folders = find_logs(config, session_id)
+    session = load_session(session_id, config, mains, folders)
     if not session.main_read:
-        raise Failure("can't read the log of session " + session_id if session.unread_logs else
+        raise Failure("can't read the log of session " + session_id if mains and session.unread_logs else
                       "no session " + session_id + " in " + clean(config))
     return session
 
@@ -1094,8 +1098,12 @@ class Workspace:
 
     def _is_foreign(self, folder):
         """Is there a checkout that isn't one of this repository, or one that can't be told? A folder that is gone isn't."""
-        if not os.path.lexists(os.path.join(folder, ".git")):
+        try:
+            os.lstat(os.path.join(folder, ".git"))
+        except (FileNotFoundError, NotADirectoryError):
             return False
+        except OSError:
+            return True
         git = git_folder(folder)
         # A worktree that git has forgotten still names its old place below the workspace's git folder.
         return not (git and self.git and (git == self.git or is_below(git, os.path.join(self.git, "worktrees"))))
@@ -1235,13 +1243,25 @@ def make_folders(path):
                 raise
 
 
+class NotOurs(Failure):
+    """The record's folder is a link or another user's: nothing is written there, and nothing from there is shown."""
+
+    def __init__(self, folder, reason):
+        super().__init__("won't use the record in {}, because it {}".format(clean(folder), reason))
+
+
 def keep_private(folder):
     """Closes a folder that was there before to other users (K3)."""
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise NotOurs(folder, "is a link or no folder") from None
+        raise
     try:
         info = os.fstat(fd)
         if info.st_uid != os.geteuid():
-            raise PermissionError(errno.EPERM, clean(folder) + " belongs to another user")
+            raise NotOurs(folder, "belongs to another user")
         if info.st_mode & 0o077:
             os.fchmod(fd, 0o700)
     finally:
@@ -1398,6 +1418,12 @@ class Changed:
         lines = dict(recorded)
         by_time = sorted(recorded.values(), key=lambda line: line["time"])
         times = [line["time"] for line in by_time]
+        # Some of the main logs can be gone, or one was replaced by a shorter one: then the logs don't say all that the record does.
+        ids = {line["id"] for line in self.lines}
+        before = [line for line in by_time if "agent" not in line]
+        partly = self.has_main and any(line["id"] not in ids for line in before)
+        turns = next((recorded[line["id"]]["turn"] - line["turn"] for line in self.lines if "turn" in line and "turn" in recorded.get(line["id"], {})),
+                     max((line.get("turn", 0) for line in before), default=0) + 1)
         for line in self.lines:
             old = recorded.get(line["id"])
             if line["id"] in elsewhere or (old and not self.has_main):
@@ -1405,12 +1431,33 @@ class Changed:
             line = dict(line)
             if old and line.get("agent") == UNKNOWN_AGENT and "agent" in old:
                 line["agent"] = old["agent"]
-            if not self.has_main and by_time:
+            if partly:
+                self._complete(line, old, before, turns)
+            if by_time and not old and (not self.has_main or partly and "project" not in line):
                 k = bisect.bisect_left(times, line["time"])
                 nearest = min(by_time[max(0, k - 1):k + 1], key=lambda other: abs(other["time"] - line["time"]))
                 line.update((key, nearest[key]) for key in ("project", "area") if key in nearest)
             lines[line["id"]] = line
-        return (self.head if self.has_main or head is None else head), sorted(lines.values(), key=lambda line: (line["time"], line["id"]))
+        new_head = self.head if self.has_main or head is None else head
+        if partly:
+            new_head = {**new_head, **{key: new_head[key] or head.get(key) for key in ("name", "role", "item")}}
+        return new_head, sorted(lines.values(), key=lambda line: (line["time"], line["id"]))
+
+    @staticmethod
+    def _complete(line, old, before, turns):
+        """Gives a request what a log that is gone said about it: from its recorded line, or from the one before it."""
+        if "turn" in line:
+            line["turn"] += turns
+        if old:
+            keys = ("project", "area", "gap", "first", "after_compaction", "wake")
+            for key in keys:
+                line.pop(key, None)
+            line.update((key, old[key]) for key in keys if key in old)
+        elif line.get("first"):
+            earlier = [other["time"] for other in before if other["time"] < line["time"]]
+            if earlier:
+                del line["first"]
+                line["gap"] = round(line["time"] - earlier[-1], 3)
 
 
 def collect(workspace, only_due=False):
@@ -1524,9 +1571,14 @@ def collect_command(args):
     state, changed = result
     print("{} with logs, {} new or changed · {}".format(
         plural(len(state.sessions), "session", "sessions"), changed, collected_text(state)))
-    unreadable = [session_id + ".jsonl.gz" for session_id, (mark, *_) in sorted(state.sessions.items()) if not mark]
+    unreadable = {session_id + ".jsonl.gz" for session_id, (mark, *_) in state.sessions.items() if not mark}
+    for path in record_files(workspace, ".jsonl.gz"):
+        try:
+            read_record(path, date.max)
+        except Unreadable:
+            unreadable.add(os.path.basename(path))
     if unreadable:
-        print_unreadable(workspace, unreadable)
+        print_unreadable(workspace, sorted(unreadable))
 
 
 def collected_text(state):
@@ -1626,6 +1678,8 @@ def report_command(args):
     problem = None
     try:
         collect(workspace)
+    except NotOurs:
+        raise
     except Failure as failure:
         problem = str(failure)
     heads, requests, unreadable = stored_requests(workspace, since, until)
