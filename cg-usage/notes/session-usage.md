@@ -20,6 +20,7 @@ The figures leave out what comes after them, the rest of the wrap included.
 - **Cache write** is the price of putting context into the cache, **cache read** that of reading it again with each request. Both grow with the context, and cache read also with the number of requests.
 - **Output** is thinking, text and tool calls. The division between text and tool calls is an estimate.
 - **Context** is that of the main session: the size of its first request (instructions, tools and what the session starts with) and of its largest.
+- **Shares** are rounded one by one, so they can add up to a little more or less than 100%.
 
 ## Findings, and what usually helps
 
