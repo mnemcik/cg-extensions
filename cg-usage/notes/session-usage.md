@@ -22,6 +22,7 @@ The figures leave out what comes after them, the rest of the wrap included.
 - **Context** is that of the main session: the size of its first request (instructions, tools and what the session starts with) and of its largest.
 - **Shares** are rounded one by one, so they can add up to a little more or less than 100%.
 - **A `note:` line about a model without a price:** the cost, and the cost and share of a finding, leave that model out. Its requests still count.
+- **A `note:` line about logs or lines that couldn't be read:** the figures leave those out, so the cost and the shares are incomplete.
 - **A resumed session** can have a new log that starts with a copy of the earlier one. Its figures then include the copied part, so a finding that was captured before can show again: don't record it twice.
 
 ## Findings, and what usually helps
@@ -31,7 +32,7 @@ A finding is at least 15% of the session's cost and at least $1. It says where t
 | Finding | What it means | What usually helps |
 |---|---|---|
 | idle rewrites | After a pause of more than 55 minutes, the cache was gone and the whole context was written again. | Finish or wrap up before a long break, and start a new session afterwards. When going on in the old one, compact before the break, while the cache is still there. |
-| short wakes | A notification or a message woke the session for a few requests, and each wake reads the whole context again. | Fewer wakes: one watcher that reports only what needs action, and messages collected into one. Longer times between checks help only up to about 55 minutes, with a cache that lasts an hour: later the cache is gone, and each wake writes the whole context again. For a longer wait, wrap up and start a new session, or compact before it. Keep a session that waits a lot small. |
+| short wakes | A task notification or a message from another session or agent woke the session for a few requests, and each wake reads the whole context again. | Fewer wakes: one watcher that reports only what needs action, and messages collected into one. Longer times between checks help only up to about 55 minutes, with a cache that lasts an hour: later the cache is gone, and each wake writes the whole context again. For a longer wait, wrap up and start a new session, or compact before it. Keep a session that waits a lot small. |
 | context above 200k read again | Requests of the main session read more than 200,000 tokens from the cache. Only the part above that counts. | Compact or start a new session between topics. Give long reading to a subagent that returns only the result, and read parts of files instead of whole ones. |
 | text output | Much of the cost is text in messages, those of subagents included. Files that were written or edited count as tool calls. | Shorter messages and reports, and no repeating of what a file or a tool's output already says. |
 

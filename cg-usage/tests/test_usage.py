@@ -1952,7 +1952,7 @@ class Report(Recorded):
             f.write(gzip.compress((json.dumps(head) + "\n" + json.dumps(line) + "\n").encode()))
         self.assertEqual(self.report()["requests"], 1)
 
-    def test_a_stored_project_and_area_go_together(self):
+    def test_a_null_or_half_a_pair_in_a_stored_line(self):
         self.write(Log().user().set_context("m1", "alpha"))
         self.usage("collect")
         head, line = self.lines()
@@ -1960,7 +1960,7 @@ class Report(Recorded):
         bare = {key: value for key, value in line.items() if key not in ("project", "area")}
         for names, good in (({"project": "alpha", "area": "tools"}, True), ({}, True), ({"project": "alpha"}, False), ({"area": "tools"}, False),
                             ({"project": None, "area": "tools"}, False), ({"project": "alpha", "area": None}, False),
-                            ({"project": None, "area": None}, False)):
+                            ({"project": None, "area": None}, False), ({"agent": "Explore"}, True), ({"agent": None}, False)):
             with self.subTest(names=names):
                 with open(path, "wb") as f:
                     f.write(gzip.compress("".join(json.dumps(x) + "\n" for x in (head, {**bare, **names})).encode()))

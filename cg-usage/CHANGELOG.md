@@ -4,7 +4,7 @@
 
 - **Added:** a `CLAUDE.md` section: at the end of a session, `/wrap` included, the agent runs `cg usage session` and puts its lines in the summary. It captures a draft insight only when there is a finding.
 - **Added:** the note `notes/session-usage.md`: what the figures mean, and what usually helps for each finding.
-- **Changed:** a line of the record whose project or area is null, or that has only one of the two, counts as unreadable. The extension never writes such a line.
+- **Changed:** a line of the record whose project, area or agent is null, or that has a project without an area or the other way round, counts as unreadable. The extension never writes such a line.
 
 ## 0.2.0
 
