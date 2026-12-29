@@ -1230,6 +1230,9 @@ def check_line(line):
         typed(line.get(key), str, optional=False)
     for key in ("speed", "agent", "project", "area"):
         typed(line.get(key), str)
+    names = [line[key] for key in ("project", "area") if key in line]
+    if len(names) == 1 or None in names:
+        raise Malformed  # stored() writes both or neither, and never a null
     for key in ("undivided", "first", "after_compaction", "wake"):
         typed(line.get(key), bool)
     for key in (*COUNTS, "turn_requests"):

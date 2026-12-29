@@ -2,7 +2,7 @@
   "manifest": 2,
   "name": "cg-usage",
   "version": "0.3.0",
-  "description": "What Claude Code sessions used and where the tokens went: cg usage shows a period by project, role, item, model or day from a record of numbers that outlasts the logs, kept on this machine and brought up to date once a day when a session starts; cg usage session reads one session's local logs and prints its cost at API prices, how full its context got, how its output splits into thinking, text and tool calls, and up to four findings, such as a cache rewritten after a long pause; a CLAUDE.md section puts those lines in the summary at the end of a session; no network",
+  "description": "What Claude Code sessions used and where the tokens went: cg usage shows a period by project, role, item, model or day from a record of numbers and names, never a session's text, that outlasts the logs, kept on this machine and brought up to date once a day when a session starts; cg usage session reads one session's local logs and prints its cost at API prices, how full its context got, how its output splits into thinking, text and tool calls, and up to four findings, such as a cache rewritten after a long pause; a CLAUDE.md section puts those lines in the summary at the end of a session; no network",
   "requires": { "cg": "2.2.0" },
   "contributes": {
     "claude-md-sections": [

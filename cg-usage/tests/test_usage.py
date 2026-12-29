@@ -1072,7 +1072,7 @@ class Collect(Recorded):
         def line(key, when, project=None):
             return dict({"id": key, "time": when, "agent": "x"}, **({"project": project, "area": project} if project else {}))
         recorded = {r["id"]: r for r in (line("r1", 20, "beta"), line("r2", 30), line("r3", 60))}
-        for calls, when, expected in (([10], 40, "beta"), ([25], 40, "alpha"), ([50], 70, "alpha"), ([], 65, "beta"), ([80], 65, "beta")):
+        for calls, when, expected in (([10], 40, "beta"), ([20], 40, "alpha"), ([25], 40, "alpha"), ([50], 70, "alpha"), ([], 65, "beta"), ([80], 65, "beta")):
             changed = cg_usage.Changed.__new__(cg_usage.Changed)
             changed.calls = calls
             self.assertEqual([r["project"] for r in changed._added(recorded, [line("new", when, "alpha")])], [expected])
@@ -1951,6 +1951,23 @@ class Report(Recorded):
         with open(os.path.join(self.folder(), SID + ".jsonl.gz"), "wb") as f:
             f.write(gzip.compress((json.dumps(head) + "\n" + json.dumps(line) + "\n").encode()))
         self.assertEqual(self.report()["requests"], 1)
+
+    def test_a_stored_project_and_area_go_together(self):
+        self.write(Log().user().set_context("m1", "alpha"))
+        self.usage("collect")
+        head, line = self.lines()
+        path = os.path.join(self.folder(), SID + ".jsonl.gz")
+        bare = {key: value for key, value in line.items() if key not in ("project", "area")}
+        for names, good in (({"project": "alpha", "area": "tools"}, True), ({}, True), ({"project": "alpha"}, False), ({"area": "tools"}, False),
+                            ({"project": None, "area": "tools"}, False), ({"project": "alpha", "area": None}, False),
+                            ({"project": None, "area": None}, False)):
+            with self.subTest(names=names):
+                with open(path, "wb") as f:
+                    f.write(gzip.compress("".join(json.dumps(x) + "\n" for x in (head, {**bare, **names})).encode()))
+                if good:
+                    self.assertEqual(list(cg_usage.read_record(path)[1]), [line["id"]])
+                else:
+                    self.assertRaises(cg_usage.Unreadable, cg_usage.read_record, path)
 
     def test_no_price(self):  # P3
         self.write(Log().user().request("m1", model="claude-next-9", inp=1200))
