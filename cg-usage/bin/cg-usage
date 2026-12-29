@@ -105,7 +105,9 @@ INVISIBLE_RE = re.compile(
 
 
 MAX_NAME = 200
+MAX_TIME = 250_000_000_000   # in the year 9892: every time below it has a date in every time zone
 MAX_ITEM = 500
+MAX_SMALL_FILE = 1_000_000
 
 
 class Failure(Exception):
@@ -347,8 +349,9 @@ def seconds(value):
     try:
         moment = datetime.fromisoformat(re.sub(r"Z$", "+00:00", typed(value, str, optional=False)))
         when = (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
-        datetime.fromtimestamp(when, timezone.utc)  # it can be shown in UTC too
-        return when
+        if 0 <= when < MAX_TIME:
+            return when
+        raise Malformed
     except (ValueError, OverflowError, OSError):
         raise Malformed from None
 
@@ -596,8 +599,11 @@ def config_folder():
     return os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
 
 
-def find_log(config, session_id):
-    """The session's main log. A session can have moved to another folder: the log written last counts."""
+def find_logs(config, session_id):
+    """The session's main log, or None, and the folders of its subagents' logs.
+
+    A session can have moved to another folder: the main log written last counts, and the subagents' logs of all.
+    """
     try:
         with os.scandir(os.path.join(config, "projects")) as entries:
             folders = [e.path for e in entries if e.is_dir(follow_symlinks=False)]
@@ -612,7 +618,7 @@ def find_log(config, session_id):
             continue
         if stat.S_ISREG(info.st_mode):
             found.append((info.st_mtime, path))
-    return max(found)[1] if found else None
+    return max(found)[1] if found else None, [os.path.join(folder, session_id, "subagents") for folder in sorted(folders)]
 
 
 def subagent_logs(folder, failed):
@@ -662,18 +668,14 @@ def load_session(session_id, config, main, folders):
     return session
 
 
-def subagents_of(path):
-    return os.path.join(path[:-len(".jsonl")], "subagents")
-
-
 def read_session(session_id):
     config = config_folder()
-    path = find_log(config, session_id)
+    path, folders = find_logs(config, session_id)
     missing = Failure("no session " + session_id + " in " + clean(config))
     if path is None:
         raise missing
     try:
-        return load_session(session_id, config, path, [subagents_of(path)])
+        return load_session(session_id, config, path, folders)
     except FileNotFoundError:
         raise missing from None
     except OSError:
@@ -959,13 +961,29 @@ def session_command(args):
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 
+def small_file(path):
+    """The text of a small file, or None. A link is followed, as cg and git do; a pipe or a device isn't read."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            data = f.read(MAX_SMALL_FILE + 1)
+    except (OSError, ValueError):
+        return None
+    return data.decode("utf-8", "surrogateescape") if len(data) <= MAX_SMALL_FILE else None
+
+
 def first_line(path):
     """The first line of a small file of git's, or None."""
+    return ((small_file(path) or "").splitlines() or [None])[0]
+
+
+def usable_path(text):
+    """Can this text from a file be a path at all?"""
     try:
-        with open(path, encoding="utf-8", errors="surrogateescape") as f:
-            return f.readline(10_000).rstrip("\r\n")
-    except OSError:
-        return None
+        return isinstance(text, str) and b"\0" not in os.fsencode(text)
+    except UnicodeEncodeError:
+        return False
 
 
 def git_folder(checkout):
@@ -976,7 +994,7 @@ def git_folder(checkout):
     path = os.path.join(checkout, ".git")
     if os.path.isdir(path):
         return os.path.realpath(path)
-    line = first_line(path) if os.path.isfile(path) else None
+    line = first_line(path)
     if line is None or not line.startswith("gitdir: "):
         return None
     own = os.path.join(checkout, line[len("gitdir: "):])
@@ -1036,10 +1054,9 @@ class Workspace:
 
     def _prefix(self):
         try:
-            with open(os.path.join(self.root, ".cg.json"), encoding="utf-8") as f:
-                prefix = json.load(f)["worktree"]["prefix"]
-            return prefix if isinstance(prefix, str) and "\0" not in prefix else None
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            prefix = json.loads(small_file(os.path.join(self.root, ".cg.json")) or "")["worktree"]["prefix"]
+            return prefix if usable_path(prefix) else None
+        except (ValueError, KeyError, TypeError, RecursionError):
             return None
 
     def _worktrees(self):
@@ -1127,9 +1144,9 @@ def check_line(line):
         typed(line.get(key), bool)
     for key in (*COUNTS, "turn_requests"):
         typed(line.get(key), int)
-    for key in ("time", "gap", "turn"):  # these can be negative
+    for key, least in (("time", 0), ("gap", -MAX_TIME), ("turn", -1)):
         value = line.get(key, None if key == "time" else 0)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not abs(value) < 10 ** 12:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not least <= value < MAX_TIME:
             raise Malformed
 
 
@@ -1253,7 +1270,7 @@ def state_of(workspace, config):
 
 
 def all_logs(config):
-    """Every session's main log, the subagents' folders of sessions without one, and how many folders couldn't be read."""
+    """Every session's main log (when it was written, and its path), the folders of its subagents' logs, and how many folders couldn't be read."""
     projects = os.path.join(config, "projects")
     mains, folders, unread = {}, {}, 0
     try:
@@ -1275,7 +1292,7 @@ def all_logs(config):
                         folders.setdefault(e.name, []).append(os.path.join(e.path, "subagents"))
         except OSError:
             unread += 1
-    return {k: path for k, (_, path) in mains.items()}, {k: sorted(v) for k, v in folders.items() if k not in mains}, unread
+    return mains, {k: sorted(v) for k, v in folders.items()}, unread
 
 
 def signature(main, folders):
@@ -1305,7 +1322,7 @@ def start_folder(path):
                         folder = json.loads(line).get("cwd")
                     except (ValueError, AttributeError, RecursionError):
                         continue
-                    if isinstance(folder, str) and os.path.isabs(folder) and "\0" not in folder:
+                    if usable_path(folder) and os.path.isabs(folder):
                         return folder
     return None
 
@@ -1313,12 +1330,15 @@ def start_folder(path):
 class Changed:
     """A session whose logs are new or have changed, as the lines to be stored."""
 
-    def __init__(self, session, has_main):
+    def __init__(self, session, has_main, written):
         self.id, self.has_main = session.id, has_main
         self.head = {"schema": SCHEMA, "session": session.id, "name": session.name, "role": session.role, "item": session.item,
                      "config": clean(session.config)}
         self.lines = [stored(r) for r in session.requests]
-        self.last = max((line["time"] for line in self.lines), default=0)
+        # K6: a resumed session outlasts the one it continues. Its subagents don't count, since they can work on after the
+        # session was resumed; and until it has a request of its own, only its log is newer.
+        main = [line["time"] for line in self.lines if "agent" not in line]
+        self.order = max(main or [line["time"] for line in self.lines], default=0), written, session.id
 
     def merged(self, head, recorded, elsewhere):
         """The file's new first line and lines (K4, K6). elsewhere: the ids that another session's file holds."""
@@ -1374,14 +1394,15 @@ def collect_locked(workspace, config):
     mains, folders, unread = all_logs(config)
     sessions, others, changed = {}, 0, []
     for session_id in sorted({*mains, *folders}):
-        main = mains.get(session_id)
-        places = [subagents_of(main)] if main else folders[session_id]
+        written, main = mains.get(session_id, (0, None))
+        places = folders.get(session_id, [])
         mark = signature(main, places)
         done = state.sessions.get(session_id)
-        if done and done[0] == mark:
+        there = os.path.lexists(file_of(session_id))
+        if done and done[0] == mark and there and not done[1]:  # a deleted file comes back, and a log that couldn't be opened is tried again
             sessions[session_id] = done
             continue
-        known = done is not None or os.path.lexists(file_of(session_id))
+        known = done is not None or there
         session, closed = None, 0
         try:
             if main and not known and not workspace.holds(start_folder(main) or "/"):
@@ -1399,7 +1420,7 @@ def collect_locked(workspace, config):
                 continue
             session = load_session(session_id, config, None, places)
         sessions[session_id] = [mark, session.unread_logs + closed, session.unread_lines]
-        changed.append(Changed(session, main is not None))
+        changed.append(Changed(session, main is not None, written))
 
     # Which other file holds a request that is about to be written?
     wanted = {line["id"].encode() for session in changed for line in session.lines}
@@ -1411,14 +1432,15 @@ def collect_locked(workspace, config):
                     holder[found.decode()] = os.path.basename(path)[:-len(".jsonl.gz")]
         except Unreadable:
             pass
-    for session in sorted(changed, key=lambda s: (s.last, s.id)):
+    for session in sorted(changed, key=lambda s: s.order):
         path = file_of(session.id)
         head, recorded = None, {}
         if os.path.lexists(path):
             try:
                 head, recorded = read_record(path)
             except Unreadable:
-                continue  # `cg usage` names it
+                sessions[session.id][0] = ""  # `cg usage` names the file; the next run tries again
+                continue
         elsewhere = {line["id"] for line in session.lines if holder.get(line["id"], session.id) != session.id}
         new_head, lines = session.merged(head, recorded, elsewhere)
         if lines and (new_head != head or lines != list(recorded.values())):
@@ -1460,6 +1482,7 @@ def collected_text(state):
 
 # --- `cg usage` (U1-U6) ---
 
+MAX_LABEL = 80
 GROUPS = ("project", "area", "role", "item", "model", "day", "config", "session")
 
 
@@ -1478,7 +1501,7 @@ def day_argument(text):
 
 def stored_requests(workspace, since, until):
     """(first lines by session, requests of these days, files that can't be read)."""
-    heads, requests, unreadable = {}, [], 0
+    heads, requests, unreadable, seen = {}, [], 0, set()
     for path in record_files(workspace, ".jsonl.gz"):
         try:
             if local_day(os.stat(path).st_mtime) < since:
@@ -1488,6 +1511,9 @@ def stored_requests(workspace, since, until):
         except (Unreadable, OSError, ValueError, OverflowError):
             unreadable += 1
             continue
+        # A file that couldn't be read for a while can hold requests that another file has taken over since.
+        found = [r for r in found if r["id"] not in seen]
+        seen.update(r["id"] for r in found)
         if found:
             heads[head["session"]] = head
             requests += found
@@ -1528,7 +1554,6 @@ def report_rows(heads, requests, by):
 
 def print_table(titles, rows):
     widths = [max(len(row[k]) for row in (titles, *rows)) for k in range(len(titles))]
-    widths[0] = min(widths[0], 60)
     for row in (titles, *rows):
         print("  ".join([row[0].ljust(widths[0]), *(cell.rjust(width) for cell, width in zip(row[1:], widths[1:]))]))
 
@@ -1569,7 +1594,9 @@ def print_report(by, since, until, heads, whole, rows, states):
         return "no price" if figure["unpriced"] and not figure["cost"]["total"] else money(figure["cost"]["total"])
 
     def label(key):
-        return clean("{} ({})".format(heads[key]["name"], key[:8]) if by == "session" and heads[key].get("name") else key)
+        name, after = (heads[key]["name"], " ({})".format(key[:8])) if by == "session" and heads[key].get("name") else (key, "")
+        name = clean(name)
+        return (name if len(name) <= MAX_LABEL else name[:MAX_LABEL - 1] + "…") + after
     print("{} to {} · {}".format(since, until, "{} · {}".format(plural(len(heads), "session", "sessions"), cost_text(whole))
                                  if rows else "no requests"))
     if rows:

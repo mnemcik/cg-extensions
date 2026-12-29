@@ -38,7 +38,7 @@ collected from /home/me/.claude: 2026-12-29 08:12, couldn't read 2 lines, 14 ses
 
 - `--by` takes `project` (the default), `area`, `role` (the agent a session runs as), `item` (the issue or pull request an agent was started for), `model`, `day`, `config` (Claude Code's config folder) or `session`.
 - **Days** are local days, and both are included.
-- **output** is the output's share of the row's cost. **median first** and **median largest** are the medians of the sessions' first and largest request, in tokens.
+- **output** is the output's share of the row's cost. **median first** and **median largest** are the medians of the sessions' first and largest request, in tokens. Names longer than 80 characters are cut in the table, not in `--json`.
 - A session with two projects or days counts in both rows, each with its own requests. Its first request counts only in the row that holds it.
 - The line below the table uses the definitions of the findings below, without their thresholds.
 
@@ -74,11 +74,11 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 **The record** is in `${XDG_STATE_HOME:-~/.local/state}/cg-usage/<workspace>-<hash>/`, which only you can read. It is never committed, and each machine has its own.
 
 - **What it holds:** a file per session (`<id>.jsonl.gz`) with the names above and one line of numbers per request: time, model, tokens by kind, the number of characters of text and of tool calls, project and area, and what the figures need from the requests around it. No text of a session. Costs are computed when they are shown, so a corrected price also corrects the past.
-- **Which sessions:** those that started in or below the workspace's main checkout, one of its worktrees, or a folder with cg's name for one (`<prefix>--<slug>`), also after it was removed. The others are only counted.
+- **Which sessions:** those that started in or below the workspace's main checkout, one of its worktrees, or a folder with cg's name for one (`<prefix>--<slug>`), also after it was removed. The others are only counted. The prefix is `worktree.prefix` in the workspace's `.cg.json`, so check it in a workspace you cloned from someone else: one that names another project's folders would add the sessions of its removed worktrees to this record.
 - **When:** `cg usage` brings it up to date first. When a session starts, a hook does the same in the background if the last complete run is more than a day old. It prints nothing, costs no tokens, and the start doesn't wait for it. Only logs that are new or have changed are read. The first run reads all of them and can take a while.
-- **A request counts once,** in the first session that had it, so a resumed session doesn't count the copied ones again.
+- **A request counts once,** in the session that ended first of those that have it, so a resumed session doesn't count the copied ones again.
 - **When a log is gone,** what was recorded of it stays.
-- **Deleting:** nothing deletes records. To delete a session's, delete its file; it comes back if its log is still there and changes. To delete everything, delete the folder; the next run records again what Claude Code still has. After `cg extension remove cg-usage` the folder stays until you delete it.
+- **Deleting:** nothing deletes records. To delete a session's, delete its file once Claude Code has deleted its log; before that, the next run records it again. A session that was resumed from it can hold a copy of its requests in the same way. To delete everything, delete the folder; the next run records again what Claude Code still has. After `cg extension remove cg-usage` the folder stays until you delete it.
 
 If the record can't be written (in a sandbox, for example), or while another run is updating it, `cg usage` shows what it holds and says so.
 

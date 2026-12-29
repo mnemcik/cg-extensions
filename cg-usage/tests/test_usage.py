@@ -878,6 +878,67 @@ class Collect(Recorded):
                                   for r in shown["rows"]}, {"zz-first": (2, 1, 1), "aa-second": (1, 0, None)})
                 self.assertEqual(shown["idle_rewrites"]["count"], 1)
 
+    def test_resumed_without_a_request_of_its_own(self):  # K6
+        self.write(Log().user().request("m1", inp=1), sid="zz-first")
+        copy = self.write(Log().user().request("m1", inp=1), sid="aa-second")
+        os.utime(os.path.join(self.project, "zz-first.jsonl"), (1000, 1000))
+        self.usage("collect")
+        self.assertEqual(set(self.files()), {"zz-first"})
+        self.assertTrue(os.path.exists(copy))
+
+    def test_resumed_while_a_subagent_works_on(self):  # K6
+        second = self.resumed(hours=1)
+        super().write(Log().wait(hours=5).request("s1", inp=1), "zz-first", "agent-a", "x")
+        self.write(second, sid="aa-second")
+        self.usage("collect")
+        self.assertEqual((len(self.lines("zz-first")), len(self.lines("aa-second"))), (4, 2))
+
+    def test_a_record_file_that_cannot_be_read_for_a_while(self):  # K4, K6
+        second = self.resumed(hours=1)
+        self.usage("collect")
+        path = os.path.join(self.folder(), "zz-first.jsonl.gz")
+        with open(path, "rb") as f:
+            good = f.read()
+        with open(path, "wb") as f:
+            f.write(b"damaged")
+        with open(os.path.join(self.project, "zz-first.jsonl"), "a", encoding="utf-8") as f:
+            f.write(Log().wait(minutes=30).request("m2b", inp=1).lines[0] + "\n")
+        self.write(second, sid="aa-second")
+        self.assertEqual(self.report()["unread_record_files"], 1)
+        with open(path, "wb") as f:
+            f.write(good)
+        self.assertEqual((self.report()["requests"], len(self.lines("zz-first"))), (4, 4))
+        with open(path, "wb") as f:
+            f.write(b"damaged")
+        self.write(second.request("m4", inp=1), sid="aa-second")
+        self.usage("collect")
+        os.unlink(path)  # what a user would do about it
+        self.assertEqual(self.report()["requests"], 5)
+
+    def test_a_log_that_cannot_be_opened_once(self):  # K4
+        self.write(Log().user().request("m1", inp=1))
+        self.write(Log().request("s1", inp=1), agent="agent-a", kind="x")
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=self.state, CLAUDE_CONFIG_DIR=self.config):
+            real = cg_usage.open_log
+            for bad in ("agent-a.jsonl", SID + ".jsonl"):
+                def fail(path):
+                    if path.endswith(bad):
+                        raise OSError(5, "Input/output error")
+                    return real(path)
+                with unittest.mock.patch.object(cg_usage, "open_log", fail):
+                    state, _ = cg_usage.collect(cg_usage.Workspace())
+                self.assertEqual(state.unread_counts(), (1, 0))
+                self.assertEqual(cg_usage.collect(cg_usage.Workspace())[0].unread_counts(), (0, 0))
+                self.assertEqual(len(self.lines()), 3)
+                self.write(Log().user().request("m1", inp=2))
+
+    def test_subagent_logs_left_in_another_folder(self):
+        self.write(Log().request("s1", inp=1), agent="agent-a", kind="x")
+        self.project = os.path.join(self.config, "projects", "-moved")
+        os.makedirs(self.project)
+        self.write(Log().user().request("m1", inp=1))
+        self.assertEqual((self.report()["requests"], json.loads(self.usage("session", SID, "--json"))["requests"]), (2, 2))
+
     def test_which_sessions_belong(self):  # [10]
         known, other = self.linked_worktree(os.path.join(self.home, "elsewhere")), os.path.join(self.home, "ws--other")
         os.makedirs(os.path.join(other, ".git"))
@@ -891,6 +952,30 @@ class Collect(Recorded):
         self.assertIn("6 sessions from other folders left out", self.usage("collect"))
         self.assertEqual(set(self.files()), set(folders))
         self.assertEqual(self.report()["collected"][0]["other_sessions"], 6)
+
+    def test_a_folder_that_cannot_be_a_path(self):
+        self.write(Log().user().request("m1", inp=1))
+        self.write(Log().user().request("n1", inp=1), sid="odd", cwd="/a\ud800b")
+        self.settings({"worktree": {"prefix": "/x\ud800y"}})
+        self.assertIn("1 session with logs", self.usage("collect"))
+        self.assertEqual(set(self.files()), {SID})
+
+    def test_settings_that_are_no_plain_file(self):
+        self.write(Log().user().request("m1", inp=1))
+        path = os.path.join(self.ws, ".cg.json")
+        for make in (os.mkfifo, lambda p: os.symlink("/dev/zero", p), os.mkdir):
+            os.unlink(path)
+            make(path)
+            self.assertEqual(self.report(CG_EXTENSION_WORKSPACE=self.ws)["requests"], 1)
+
+    def test_times_at_the_edge(self):
+        log = Log().user().request("m1", inp=1)
+        for k, when in enumerate(("0001-01-01T10:00:00Z", "1969-12-31T23:59:59Z", "9999-12-31T00:00:00Z")):
+            log.request("x{}".format(k), inp=1, timestamp=when)
+        self.write(log)
+        for zone in ("UTC+12", "UTC-14"):
+            shown = self.report("--until", "9999-12-31", since="0001-01-01", TZ=zone)
+            self.assertEqual((shown["requests"], shown["unread_record_files"], shown["collected"][0]["unread"]["lines"]), (1, 0, 3))
 
     def test_a_configured_worktree_prefix(self):  # K5
         for prefix, folder in (("../trees/w", self.home + "/trees/w--x"), (self.home + "/abs/", self.home + "/abs/--x")):
@@ -1087,6 +1172,7 @@ class Report(Recorded):
         context = self.report()["rows"][0]["context"]
         self.assertEqual((context["median_first_request"], context["median_largest_request"]), (20, 100))
         os.unlink(os.path.join(self.folder(), "s2.jsonl.gz"))
+        os.unlink(os.path.join(self.project, "s2.jsonl"))  # or the next run records it again
         context = self.report()["rows"][0]["context"]
         self.assertEqual((context["median_first_request"], context["median_largest_request"]), (15, 300))
 
@@ -1188,6 +1274,12 @@ class Report(Recorded):
             f.write(gzip.compress(data.replace(b"a?[31m", b"a\\u001b[31m")))
         self.assertIn("\na?[31m?b (11111111)", self.usage("--since", "2026-12-01", "--by", "session"))
         self.assertEqual(self.report("--by", "session")["rows"][0]["name"], "a?[31m?b")
+
+    def test_long_names_in_the_table(self):
+        self.write(Log().add(type="custom-title", customTitle="n" * 150).user().request("m1", inp=1))
+        rows = self.usage("--since", "2026-12-01", "--by", "session").splitlines()[2:4]
+        self.assertEqual(len(rows[0]), len(rows[1]))
+        self.assertIn("n" * 79 + "… (11111111)", rows[1])
 
     def test_commands(self):
         self.assertIn("unknown command nope?", self.usage("nope\x1b", code=2))
