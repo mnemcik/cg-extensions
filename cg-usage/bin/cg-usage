@@ -349,6 +349,7 @@ def seconds(value):
     try:
         moment = datetime.fromisoformat(re.sub(r"Z$", "+00:00", typed(value, str, optional=False)))
         when = (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+        when = round(when, 3)  # as it is stored, so that the check below holds for the record too
         if 0 <= when < MAX_TIME:
             return when
         raise Malformed
@@ -1108,7 +1109,7 @@ class Unreadable(Exception):
 
 def stored(request):
     """A request as its line of numbers (K1). What is 0, false or unknown is left out."""
-    line = {"id": short_hash(request["id"]), "time": round(request["time"], 3), "model": request["model"]}
+    line = {"id": short_hash(request["id"]), "time": request["time"], "model": request["model"]}
     if request["speed"] == "fast":
         line["speed"] = "fast"
     if request["agent"] is not None:

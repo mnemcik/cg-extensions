@@ -4,6 +4,7 @@ import fcntl
 import gzip
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -31,16 +32,17 @@ loader.exec_module(cg_usage)
 class Log:
     """A made-up log. Its clock starts at 10:00 and moves only when told to, and one second with each request."""
 
+    numbers = itertools.count()
+
     def __init__(self):
-        self.lines, self.now, self.count = [], datetime(2026, 12, 1, 10, tzinfo=timezone.utc), 0
+        self.lines, self.now = [], datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
 
     def wait(self, **by):
         self.now += timedelta(**by)
         return self
 
     def add(self, **entry):
-        self.count += 1
-        entry.setdefault("uuid", "u{}-{}".format(id(self), self.count))
+        entry.setdefault("uuid", "u{}".format(next(self.numbers)))
         entry.setdefault("timestamp", self.now.strftime("%Y-%m-%dT%H:%M:%S.000Z"))
         return self.raw(json.dumps(entry))
 
@@ -995,13 +997,18 @@ class Collect(Recorded):
             self.assertEqual(self.report(CG_EXTENSION_WORKSPACE=self.ws)["requests"], 1)
 
     def test_times_at_the_edge(self):
-        log = Log().user().request("m1", inp=1)
-        for k, when in enumerate(("0001-01-01T10:00:00Z", "1969-12-31T23:59:59Z", "9999-12-31T00:00:00Z")):
+        log = Log().user().request("m1", inp=1).request("m2", inp=1, timestamp=self.last_moment(0.001))
+        for k, when in enumerate(("0001-01-01T10:00:00Z", "1969-12-31T23:59:59Z", "9999-12-31T00:00:00Z", self.last_moment(0.0002))):
             log.request("x{}".format(k), inp=1, timestamp=when)
         self.write(log)
         for zone in ("UTC+12", "UTC-14"):
             shown = self.report("--until", "9999-12-31", since="0001-01-01", TZ=zone)
-            self.assertEqual((shown["requests"], shown["unread_record_files"], shown["collected"][0]["unread"]["lines"]), (1, 0, 3))
+            self.assertEqual((shown["requests"], shown["unread_record_files"], shown["collected"][0]["unread"]["lines"]), (2, 0, 4))
+
+    @staticmethod
+    def last_moment(before):
+        """The time this many seconds before the first one that is refused."""
+        return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=cg_usage.MAX_TIME) - timedelta(seconds=before)).isoformat()
 
     def test_a_configured_worktree_prefix(self):  # K5
         for prefix, folder in (("../trees/w", self.home + "/trees/w--x"), (self.home + "/abs/", self.home + "/abs/--x")):
