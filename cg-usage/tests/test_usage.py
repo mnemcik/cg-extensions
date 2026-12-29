@@ -1031,6 +1031,52 @@ class Collect(Recorded):
         self.assertEqual(self.report()["short_wakes"]["count"], 0)
         self.assertTrue(os.path.exists(other))
 
+    def test_a_wake_that_grows_on_the_next_day(self):  # K4, U2
+        """The days before are reported with the length that the wake had in the end."""
+        path, new = self.two_logs()
+        self.write(new.user("<task-notification>x").request("w0", inp=1))
+        self.usage("collect")
+        day = datetime.fromtimestamp(self.lines()[-1]["time"]).date().isoformat()
+        os.unlink(path)
+        new.wait(hours=30)
+        for k in range(1, 12):
+            new.request("w%d" % k, inp=1)
+        self.write(new)
+        self.usage("collect")
+        shown = self.report("--until", day)
+        self.assertEqual((shown["requests"], shown["short_wakes"]["count"]), (4, 0))
+
+    def test_the_project_after_the_log_that_set_it_went(self):  # K4
+        """A new request takes the project of the request recorded after its log's last set-context; a later one counts again."""
+        a = Log().user().set_context("a1", "alpha")
+        self.write(a)
+        first = self.project
+        self.second_folder()
+        b = Log()
+        b.now = a.now
+        other = self.write(b.wait(minutes=5).user().set_context("b1", "beta").request("b2", inp=1))
+        self.usage("collect")
+        before = self.lines()[1:]
+        os.unlink(other)
+        self.project = first
+        a.now = b.now
+        self.write(a.user().request("a2", inp=1))
+        for _ in range(2):
+            self.usage("collect")
+            self.assertEqual((self.lines()[1:-1], self.lines()[-1]["project"]), (before, "beta"))
+        self.write(a.request("a3", inp=1).set_context("a4", "gamma").request("a5", inp=1))
+        self.usage("collect")
+        self.assertEqual([line["project"] for line in self.lines()[-4:]], ["beta", "beta", "beta", "gamma"])
+
+    def test_a_recorded_request_without_a_project_is_passed_over(self):  # K4
+        def line(key, when, project=None):
+            return dict({"id": key, "time": when, "agent": "x"}, **({"project": project, "area": project} if project else {}))
+        recorded = {r["id"]: r for r in (line("r1", 20, "beta"), line("r2", 30), line("r3", 60))}
+        for calls, when, expected in (([10], 40, "beta"), ([25], 40, "alpha"), ([50], 70, "alpha"), ([], 65, "beta"), ([80], 65, "beta")):
+            changed = cg_usage.Changed.__new__(cg_usage.Changed)
+            changed.calls = calls
+            self.assertEqual([r["project"] for r in changed._added(recorded, [line("new", when, "alpha")])], [expected])
+
     def test_the_name_stays_after_a_loss(self):  # K4
         path, new = self.two_logs()
         other = self.write(new.add(type="custom-title", customTitle="new"))

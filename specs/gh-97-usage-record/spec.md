@@ -89,8 +89,10 @@ the logs are gone, and shows where the tokens went.
   files up to date, each written atomically. A request in a readable log of its own session is worked out again and
   replaces its line, so a `set-context` or a last line that came later counts. One that is in no such log any more keeps
   its line. When the session's main log is gone, its first line and all its recorded requests stay as they are, and only
-  new requests are added, with the project and area of the recorded request nearest in time. The same goes when one of
-  several main logs is gone or was replaced by a shorter one, also for recorded requests that are still in a log; only a
+  new requests are added, with the project and area of the recorded request nearest in time, or of a `set-context` in a
+  log that is left when that came later: the latest one before the request counts, unless a recorded request with a
+  project lies between the two. Recorded requests without a project are passed over. The same goes when one of several
+  main logs is gone or was replaced by a shorter one, also for recorded requests that are still in a log; only a
   `set-context` that came later still gives a project and an area to one that had none. A new request in a turn that has
   a recorded request joins that turn, whose recorded lines don't change; any other new turn comes after all recorded
   ones. The pause of a new request counts from the request before it, recorded or new. Running it again changes nothing.
