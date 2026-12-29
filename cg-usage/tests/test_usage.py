@@ -826,6 +826,50 @@ class Collect(Recorded):
         self.assertEqual(sorted((r.get("agent"), r["project"]) for r in self.lines()[1:] if r.get("agent")), [("Explore", "alpha")])
         self.assertEqual(len(self.lines()), 4)
 
+    def test_two_main_logs(self):  # K4
+        """A session with logs in two folders: the newer one can go on, or start with a copy of the older one."""
+        old = Log().add(type="custom-title", customTitle="old").user().set_context("m1", "alpha").add(type="system", subtype="compact_boundary")
+        os.utime(self.write(old.request("m2", inp=1)), (1000, 1000))
+        first, self.project = self.project, os.path.join(self.config, "projects", "-a")
+        os.makedirs(self.project)
+        for copied in (False, True):
+            new = Log()
+            new.lines, new.now = list(old.lines) if copied else [], old.now
+            new.add(type="custom-title", customTitle="new").wait(hours=1).user().request("m3", w1=50_000)
+            self.write(new)
+            shutil.rmtree(self.state, ignore_errors=True)
+            shown, session = self.report("--by", "session"), json.loads(self.usage("session", SID, "--json"))
+            row = shown["rows"][0]
+            self.assertEqual((shown["requests"], row["name"], row["context"]["compactions"], shown["idle_rewrites"]["count"]), (3, "new", 1, 1))
+            self.assertEqual((session["requests"], session["name"], session["context"]["compactions"], session["projects"][0]["project"]), (3, "new", 1, "alpha"))
+        os.chmod(os.path.join(first, SID + ".jsonl"), 0)
+        if not os.access(os.path.join(first, SID + ".jsonl"), os.R_OK):  # not as root
+            self.assertEqual(self.report()["collected"][0]["unread"]["logs"], 1)
+
+    def test_a_folder_that_was_open_to_others(self):  # K3
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        folders = (os.path.dirname(self.folder()), self.folder())
+        for folder in folders:
+            os.chmod(folder, 0o755)
+        self.usage("collect")
+        self.assertEqual([stat.S_IMODE(os.stat(f).st_mode) for f in folders], [0o700] * 2)
+        os.rename(folders[1], folders[1] + ".away")
+        os.symlink(folders[1] + ".away", folders[1])
+        self.assertIn("can't write the record", self.usage("collect", code=1))
+        with unittest.mock.patch.object(os, "geteuid", lambda: os.getuid() + 1), self.assertRaisesRegex(PermissionError, "another user"):
+            cg_usage.keep_private(folders[0])
+
+    def test_a_recorded_request_stays_without_the_main_log(self):  # K4
+        path = self.write(Log().user().set_context("m1", "alpha"))
+        self.write(Log().request("s1", inp=8), agent="agent-a", kind="Explore")
+        self.usage("collect")
+        before = self.lines()
+        os.unlink(path)
+        self.write(Log().request("s1", inp=9), agent="agent-a", kind="Explore")
+        self.usage("collect")
+        self.assertEqual(self.lines(), before)
+
     def test_a_deleted_main_log(self):  # [8]
         path = self.write(Log().add(type="custom-title", customTitle="one").user().set_context("m1", "alpha").wait(hours=1).set_context("m2", "beta").request("m3", inp=1))
         agent = Log().wait(minutes=5).request("s1", inp=8)
@@ -923,7 +967,7 @@ class Collect(Recorded):
         with open(os.path.join(self.project, "zz-first.jsonl"), "a", encoding="utf-8") as f:
             f.write(Log().wait(minutes=30).request("m2b", inp=1).lines[0] + "\n")
         self.write(second, sid="aa-second")
-        self.assertEqual(self.report()["unread_record_files"], 1)
+        self.assertEqual(self.report()["unread_record_files"], ["zz-first.jsonl.gz"])
         with open(path, "wb") as f:
             f.write(good)
         self.assertEqual((self.report()["requests"], len(self.lines("zz-first"))), (4, 4))
@@ -993,7 +1037,25 @@ class Collect(Recorded):
             with open(os.path.join(self.ws, ".git", "worktrees", name, "gitdir"), "w", encoding="utf-8") as f:
                 f.write(text)
         self.usage("collect")
-        self.assertEqual(set(self.files()), {SID, "other"})
+        self.assertEqual(set(self.files()), {SID})  # whose checkout ws--x is can't be told
+
+    def test_checkouts_of_other_repositories(self):  # K5
+        """A folder that is still there counts only when its .git leads to the workspace's; one without a .git counts."""
+        known, stale, gone, forgotten = (os.path.join(self.home, name) for name in ("known", "stale", "gone", "ws--forgotten"))
+        for path in (known, stale, gone, forgotten):
+            self.linked_worktree(path)
+        shutil.rmtree(gone)
+        shutil.rmtree(os.path.join(self.ws, ".git", "worktrees", "ws--forgotten"))  # git worktree prune
+        os.unlink(os.path.join(stale, ".git"))
+        os.mkdir(os.path.join(stale, ".git"))  # another repository is there now
+        broken = os.path.join(self.home, "ws--broken")
+        os.mkdir(broken)
+        with open(os.path.join(broken, ".git"), "w", encoding="utf-8") as f:
+            f.write("nonsense")
+        for folder in (known, stale, gone, forgotten, broken):
+            self.write(Log().user().request(folder, inp=1), sid=os.path.basename(folder), cwd=folder)
+        self.usage("collect")
+        self.assertEqual(set(self.files()), {"known", "gone", "ws--forgotten"})
 
     def test_settings_that_are_no_plain_file(self):
         self.write(Log().user().request("m1", inp=1))
@@ -1010,7 +1072,7 @@ class Collect(Recorded):
         self.write(log)
         for zone in ("UTC+12", "UTC-14"):
             shown = self.report("--until", "9999-12-31", since="0001-01-01", TZ=zone)
-            self.assertEqual((shown["requests"], shown["unread_record_files"], shown["collected"][0]["unread"]["lines"]), (2, 0, 4))
+            self.assertEqual((shown["requests"], shown["unread_record_files"], shown["collected"][0]["unread"]["lines"]), (2, [], 4))
 
     @staticmethod
     def last_moment(before):
@@ -1106,9 +1168,13 @@ class Collect(Recorded):
                 f.write(damaged)
             self.write(log.request("m2", inp=1))
             shown = self.report()
-            self.assertEqual((shown["requests"], shown["unread_record_files"]), (1, 1))
+            self.assertEqual((shown["requests"], shown["unread_record_files"]), (1, [SID + ".jsonl.gz"]))
             self.assertEqual(self.files()[SID], damaged)
-        self.assertIn("note: couldn't read 1 file of the record in " + self.folder(), self.usage())
+        note = "note: couldn't read 1 file of the record, so new requests of its session aren't recorded: {}.jsonl.gz in {}".format(SID, self.folder())
+        os.utime(path, (1000, 1000))  # an old file says nothing about the requests that couldn't be added to it
+        for output in (self.usage(), self.usage("collect")):
+            self.assertIn(note, output)
+        self.assertEqual(self.report(since="2027-01-01")["unread_record_files"], [SID + ".jsonl.gz"])
 
     def test_a_damaged_state_reads_everything_again(self):
         self.write(Log().user().request("m1", inp=1))
@@ -1265,6 +1331,16 @@ class Report(Recorded):
             _, requests, _ = cg_usage.stored_requests(cg_usage.Workspace(), datetime(2026, 12, 1).date(), datetime(2026, 12, 2).date())
         with unittest.mock.patch.dict(cg_usage.PRICES, {OPUS: cg_usage._prices(4000, 200, 30000, fast=True)}):
             self.assertAlmostEqual(cg_usage.figures(requests)["cost"]["total"] / cg_usage.DOLLAR, 90.00500005)
+
+    def test_files_before_the_period_are_not_read_in_full(self):
+        self.write(Log().user().request("m1", inp=1).request("m2", inp=1).request("m3", inp=1))
+        self.usage("collect")
+        day = datetime(2026, 12, 1).date()
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=self.state), \
+                unittest.mock.patch.object(cg_usage, "check_line", wraps=cg_usage.check_line) as check:
+            self.assertEqual(cg_usage.stored_requests(cg_usage.Workspace(), day + timedelta(days=2), day + timedelta(days=9))[1:], ([], []))
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(len(cg_usage.stored_requests(cg_usage.Workspace(), day - timedelta(days=9), day + timedelta(days=1))[1]), 3)
 
     def test_no_price(self):  # P3
         self.write(Log().user().request("m1", model="claude-next-9", inp=1200))

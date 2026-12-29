@@ -6,6 +6,8 @@
 - **Added:** `cg usage [--since] [--until] [--by project|area|role|item|model|day|config|session] [--json]`: cost, share, sessions, output, context and compactions over a period, and how much went to idle rewrites, short wakes, large context and text output.
 - **Added:** `cg usage collect`, which brings the record up to date, and a SessionStart hook that starts it in the background once a day.
 - **Fixed:** a request's time is that of its first line, also when that line has no tokens. It decides the request's project and the pause before it.
+- **Changed:** `cg usage session` reads a session's logs from every project folder that has some, those of its subagents included.
+- **Changed:** a line dated before 1970 or after the year 9892 counts as unreadable.
 
 ## 0.1.0
 

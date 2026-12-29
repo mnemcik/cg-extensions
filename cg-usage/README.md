@@ -71,14 +71,16 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 
 `bin/cg-usage` (Python, standard library only) reads a session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It never changes the logs and uses no network. `cg usage session` writes nothing. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters, except for the config folder's path. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links that are there when the command starts aren't followed.
 
-**The record** is in `${XDG_STATE_HOME:-~/.local/state}/cg-usage/<workspace>-<hash>/`, which only you can read. It is never committed, and each machine has its own.
+**The record** is in `${XDG_STATE_HOME:-~/.local/state}/cg-usage/<workspace>-<hash>/`, which only you can read (folders `700`, files `600`; a folder that was open to others is closed). It is never committed, and each machine has its own.
 
 - **What it holds:** a file per session (`<id>.jsonl.gz`) with the names above and one line of numbers per request: time, model, tokens by kind, the number of characters of text and of tool calls, project and area, and what the figures need from the requests around it. No text of a session. Costs are computed when they are shown, so a corrected price also corrects the past.
 - **Which sessions:** those that started in or below the workspace's main checkout, one of its worktrees, or a folder with cg's name for one (`<prefix>--<slug>`), also after it was removed. The others are only counted. The prefix is `worktree.prefix` in the workspace's `.cg.json`, so check it in a workspace you cloned from someone else: one that names another project would add the sessions from its folders `<prefix>--<slug>` to this record, unless the folder is still there as another repository's checkout.
-- **When:** `cg usage` brings it up to date first. When a session starts, a hook does the same in the background if the last complete run is more than a day old. It prints nothing, costs no tokens, and the start doesn't wait for it. Only logs that are new or have changed are read. The first run reads all of them and can take a while.
+- **When:** `cg usage` brings it up to date first. When a session starts, a hook does the same in the background if the last complete run is more than a day old. It prints nothing, costs no tokens, and the start doesn't wait for it. Only logs that are new or have changed are read; those of sessions from other folders are opened each time, up to the first line that names a folder. The first run reads all of them and can take a while.
 - **A request counts once,** in the session that ended first of those that have it, so a resumed session doesn't count the copied ones again.
 - **When a log is gone,** what was recorded of it stays.
 - **Deleting:** nothing deletes records. To delete a session's, delete its file once Claude Code has deleted its log; before that, the next run records it again. The log of a session that was resumed from it holds a copy of its requests, which are recorded for that session when its log changes. To delete everything, delete the folder; the next run records again what Claude Code still has. After `cg extension remove cg-usage` the folder stays until you delete it.
+
+If a file of the record can't be read, it stays as it is, `cg usage` and `cg usage collect` name it, and the next run tries again.
 
 If the record can't be written (in a sandbox, for example), or while another run is updating it, `cg usage` shows what it holds and says so.
 
@@ -99,7 +101,10 @@ If the record can't be written (in a sandbox, for example), or while another run
 - **The 5-hour and weekly limits.** Only the status line receives them.
 - **Another config folder.** A run reads only the one it runs under (`CLAUDE_CONFIG_DIR`). Their records land in the same place, and `--by config` tells them apart.
 - **Logs deleted before they were recorded.** A session that nobody recorded for about 30 days is lost.
-- **A compaction with no request after it** isn't counted in `cg usage`.
+- **A deleted file of the record,** when a resumed session's log repeats its requests: that session takes them over only when its own log changes.
+- **A compaction with no request after it** isn't counted in `cg usage`. When its session is resumed twice, it is counted twice.
+- **A log that was replaced by a shorter one.** The recorded requests stay, but their turns can mix with those of the new log, so short wakes and the median first request can be off. The cost isn't.
+- **A linked worktree of a submodule** gets a record of its own, because git doesn't say there where the main checkout is.
 - **A `set-context` after some shell arithmetic.** In the same command, a shift such as `let x=1<<2`, or one in arithmetic over several lines, reads as the start of a here-document and hides the call.
 - **A `set-context` for another session.** A call with another session's `--session-id` counts for the session that ran it.
 - **Other agents.** Only Claude Code's logs are read.

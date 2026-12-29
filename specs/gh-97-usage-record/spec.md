@@ -97,9 +97,9 @@ the logs are gone, and shows where the tokens went.
 - **K6** A request is in one session's file only. One that another session's file already holds isn't written again. Within
   one run, the sessions with the older last request go first, since a resumed session outlasts the one it continues. So a
   resumed session has no first request of its own, while its first new request still knows how long the pause before it was.
-- **K7** A SessionStart hook (`startup`) starts `cg usage collect` in the background when the last complete run **for this
-  config folder** is more than a day old and the last attempt more than an hour. It prints nothing, adds under 100 ms to the
-  start, and never fails it.
+- **K7** A SessionStart hook (`startup`) starts `cg usage collect --due` in the background. It collects only when the last
+  complete run **for this config folder** is more than a day old and the last attempt more than an hour; otherwise it ends at
+  once, without reading a log or writing anything. The hook prints nothing, adds under 100 ms to the start, and never fails it.
 - **K8** A run that fails doesn't count as complete. `cg usage` shows, per config folder, when the last complete run was,
   and how many logs and lines couldn't be read.
 
@@ -152,7 +152,7 @@ Each is a test on made-up logs, unless it says otherwise.
    the resume. A resume after a long pause shows as an idle rewrite in `cg usage` too (K6).
 10. A session from a removed worktree is included; one from a neighbouring repository, also one named like a worktree, isn't
     (K5). A command run in a linked worktree uses the same record as the main checkout.
-11. The hook returns within 100 ms with 1,000 logs waiting, and starts nothing within a day of a complete run (K7). A
+11. The hook returns within 100 ms with 1,000 logs waiting, and collects nothing within a day of a complete run (K7). A
     complete run for one config folder doesn't stop the one for another. After a failed run it waits an hour.
 12. With a read-only record, `cg usage` exits 0 with the stored table and the sentence of U4.
 13. Changing a price changes the cost of a stored session (P2). A fast request and one above a size limit get their own
