@@ -1257,8 +1257,20 @@ class Collect(Recorded):
         with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=link):
             workspace = cg_usage.Workspace()
         self.assertTrue(workspace.record.startswith(os.path.realpath(real) + "/cg-usage/"))
+        # Somebody else creates the missing folder between the check and its creation.
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=os.path.join(self.home, "missing")):
+            workspace = cg_usage.Workspace()
         os.mkdir(open_place)
         os.chmod(open_place, 0o777)
+        create = cg_usage.make_folders
+
+        def slower(path):
+            os.mkdir(path)
+            os.chmod(path, 0o777)
+            create(path)
+        with unittest.mock.patch.object(cg_usage, "make_folders", slower), self.assertRaisesRegex(cg_usage.Failure, "every user can write to"):
+            cg_usage.check_folders(workspace, "write")
+        self.assertEqual(os.listdir(os.path.join(self.home, "missing")), [])
         self.state = os.path.join(open_place, "a", "b")
         self.assertIn("every user can write to", self.usage("collect", code=1))
         self.assertEqual(os.listdir(open_place), [])

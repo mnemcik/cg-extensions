@@ -1356,6 +1356,8 @@ def check_folders(workspace, purpose):
         if purpose != "write":
             return True
         make_folders(place)
+        if not check_place(place):  # again, since somebody else could have been faster
+            raise Failure("won't use the record: {} was deleted".format(clean(place)))
     for folder in (upper, workspace.record):
         if purpose == "write":
             try:
