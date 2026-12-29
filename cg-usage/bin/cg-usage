@@ -15,6 +15,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -461,6 +462,10 @@ class Session:
                 except (ValueError, RecursionError, Malformed):
                     self.unread_lines += 1
         return True
+
+    def first_call(self):
+        """When the first set-context was run; a request up to then takes its project from it only for want of an earlier one."""
+        return min((call[0] for call in self._calls), default=math.inf)
 
     def finish(self):
         """What needs the whole log: turns' lengths, name, item, project and area."""
@@ -1243,29 +1248,30 @@ def make_folders(path):
                 raise
 
 
-class NotOurs(Failure):
-    """The record's folder is a link or another user's: nothing is written there, and nothing from there is shown."""
+def check_folders(workspace, close=False):
+    """Refuses a record whose folder, or the one above it, is a link, another user's, or can't be checked (K3).
 
-    def __init__(self, folder, reason):
-        super().__init__("won't use the record in {}, because it {}".format(clean(folder), reason))
-
-
-def keep_private(folder):
-    """Closes a folder that was there before to other users (K3)."""
+    Nothing is written there then, and nothing from there is shown. close: takes other users' rights away, once both are checked.
+    """
+    opened = []
     try:
-        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as error:
-        if error.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise NotOurs(folder, "is a link or no folder") from None
-        raise
-    try:
-        info = os.fstat(fd)
-        if info.st_uid != os.geteuid():
-            raise NotOurs(folder, "belongs to another user")
-        if info.st_mode & 0o077:
-            os.fchmod(fd, 0o700)
+        for folder in (os.path.dirname(workspace.record), workspace.record):
+            try:
+                fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                break
+            except OSError as error:
+                reason = "is a link or no folder" if error.errno in (errno.ELOOP, errno.ENOTDIR) else "can't be checked: " + error.strerror
+                raise Failure("won't use the record: {} {}".format(clean(folder), reason)) from None
+            opened.append(fd)
+            if os.fstat(fd).st_uid != os.geteuid():
+                raise Failure("won't use the record: {} belongs to another user".format(clean(folder)))
+        for fd in opened if close else ():
+            if os.fstat(fd).st_mode & 0o077:
+                os.fchmod(fd, 0o700)
     finally:
-        os.close(fd)
+        for fd in opened:
+            os.close(fd)
 
 
 def record_files(workspace, ending):
@@ -1404,7 +1410,7 @@ class Changed:
     """A session whose logs are new or have changed, as the lines to be stored."""
 
     def __init__(self, session, written):
-        self.id, self.has_main = session.id, session.main_read
+        self.id, self.has_main, self.first_call = session.id, session.main_read, session.first_call()
         self.head = {"schema": SCHEMA, "session": session.id, "name": session.name, "role": session.role, "item": session.item,
                      "config": clean(session.config)}
         self.lines = [stored(r) for r in session.requests]
@@ -1415,15 +1421,16 @@ class Changed:
 
     def merged(self, head, recorded, elsewhere):
         """The file's new first line and lines (K4, K6). elsewhere: the ids that another session's file holds."""
-        lines = dict(recorded)
+        lines = {key: dict(line) for key, line in recorded.items()}
         by_time = sorted(recorded.values(), key=lambda line: line["time"])
         times = [line["time"] for line in by_time]
         # Some of the main logs can be gone, or one was replaced by a shorter one: then the logs don't say all that the record does.
         ids = {line["id"] for line in self.lines}
         before = [line for line in by_time if "agent" not in line]
         partly = self.has_main and any(line["id"] not in ids for line in before)
-        turns = next((recorded[line["id"]]["turn"] - line["turn"] for line in self.lines if "turn" in line and "turn" in recorded.get(line["id"], {})),
-                     max((line.get("turn", 0) for line in before), default=0) + 1)
+        # A turn of the logs that has a recorded request is that request's turn; the others come after all recorded ones.
+        turns = {line["turn"]: recorded[line["id"]]["turn"] for line in self.lines if "turn" in line and "turn" in recorded.get(line["id"], {})}
+        after = max((line.get("turn", 0) for line in before), default=0) + 1
         for line in self.lines:
             old = recorded.get(line["id"])
             if line["id"] in elsewhere or (old and not self.has_main):
@@ -1432,8 +1439,10 @@ class Changed:
             if old and line.get("agent") == UNKNOWN_AGENT and "agent" in old:
                 line["agent"] = old["agent"]
             if partly:
-                self._complete(line, old, before, turns)
-            if by_time and not old and (not self.has_main or partly and "project" not in line):
+                if "turn" in line:
+                    line["turn"] = turns.get(line["turn"], after + line["turn"])
+                self._complete(line, old, before)
+            if by_time and not old and (not self.has_main or partly and line["time"] <= self.first_call):
                 k = bisect.bisect_left(times, line["time"])
                 nearest = min(by_time[max(0, k - 1):k + 1], key=lambda other: abs(other["time"] - line["time"]))
                 line.update((key, nearest[key]) for key in ("project", "area") if key in nearest)
@@ -1441,15 +1450,22 @@ class Changed:
         new_head = self.head if self.has_main or head is None else head
         if partly:
             new_head = {**new_head, **{key: new_head[key] or head.get(key) for key in ("name", "role", "item")}}
+            whole = {}
+            for line in lines.values():
+                if "turn" in line:
+                    whole.setdefault(line["turn"], []).append(line)
+            for turn in whole.values():
+                wake = any(line.get("wake") for line in turn)
+                count = max(len(turn), *(line["turn_requests"] for line in turn))
+                for line in turn:
+                    line.update(turn_requests=count, **({"wake": True} if wake else {}))
         return new_head, sorted(lines.values(), key=lambda line: (line["time"], line["id"]))
 
     @staticmethod
-    def _complete(line, old, before, turns):
+    def _complete(line, old, before):
         """Gives a request what a log that is gone said about it: from its recorded line, or from the one before it."""
-        if "turn" in line:
-            line["turn"] += turns
         if old:
-            keys = ("project", "area", "gap", "first", "after_compaction", "wake")
+            keys = ("gap", "first", "after_compaction") + (("project", "area") if "project" in old else ())
             for key in keys:
                 line.pop(key, None)
             line.update((key, old[key]) for key in keys if key in old)
@@ -1467,8 +1483,7 @@ def collect(workspace, only_due=False):
         return None
     try:
         make_folders(workspace.record)
-        for folder in (os.path.dirname(workspace.record), workspace.record):
-            keep_private(folder)
+        check_folders(workspace, close=True)
         lock = os.open(os.path.join(workspace.record, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             try:
@@ -1571,10 +1586,12 @@ def collect_command(args):
     state, changed = result
     print("{} with logs, {} new or changed · {}".format(
         plural(len(state.sessions), "session", "sessions"), changed, collected_text(state)))
+    if args.due:
+        return  # nobody reads its output
     unreadable = {session_id + ".jsonl.gz" for session_id, (mark, *_) in state.sessions.items() if not mark}
     for path in record_files(workspace, ".jsonl.gz"):
         try:
-            read_record(path, date.max)
+            read_record(path)
         except Unreadable:
             unreadable.add(os.path.basename(path))
     if unreadable:
@@ -1678,9 +1695,8 @@ def report_command(args):
     problem = None
     try:
         collect(workspace)
-    except NotOurs:
-        raise
     except Failure as failure:
+        check_folders(workspace)
         problem = str(failure)
     heads, requests, unreadable = stored_requests(workspace, since, until)
     states = [State(path) for path in record_files(workspace, ".json")]
