@@ -897,6 +897,13 @@ class Collect(Recorded):
         os.rename(path + ".away", path)
         self.usage("collect")
         self.assertEqual(set(self.files()), {"zz-first"})
+        os.unlink(os.path.join(self.project, "zz-first.jsonl"))
+        os.unlink(path)  # deleted on purpose: the copy takes over only when its log changes
+        self.usage("collect")
+        self.assertEqual(self.files(), {})
+        self.write(Log().user().request("m1", inp=1).request("m2", inp=1), sid="aa-second")
+        self.usage("collect")
+        self.assertEqual(len(self.lines("aa-second")), 3)
 
     def test_resumed_while_a_subagent_works_on(self):  # K6
         second = self.resumed(hours=1)
@@ -981,7 +988,7 @@ class Collect(Recorded):
         os.mkdir(self.home + "/ws--x")
         with open(self.home + "/ws--x/.git", "w", encoding="utf-8") as f:
             f.write("gitdir: /a\0b\n")
-        for name, text in (("a", "/a\0b/.git\n"), ("b", self.home + "/far/\u2028x/.git\n"), ("c", "\n")):
+        for name, text in (("a", "/a\0b/.git\n"), ("b", self.home + "/far/\u2028x/.git\n"), ("c", "\n"), ("d", self.home + "/far/\nx/.git\n")):
             os.makedirs(os.path.join(self.ws, ".git", "worktrees", name))
             with open(os.path.join(self.ws, ".git", "worktrees", name, "gitdir"), "w", encoding="utf-8") as f:
                 f.write(text)

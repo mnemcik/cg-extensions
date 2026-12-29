@@ -976,10 +976,10 @@ def small_file(path):
     return data.decode("utf-8", "surrogateescape") if len(data) <= MAX_SMALL_FILE else None
 
 
-def first_line(path):
-    """The first line of a small file of git's, or None. It holds a path, so one that can't be a path is none."""
-    line = (small_file(path) or "").split("\n", 1)[0].rstrip("\r")
-    return line if line and usable_path(line) else None
+def git_path(path):
+    """The path that a small file of git's holds on its only line, or None. One with a line feed in it isn't used, and never cut."""
+    line = re.sub(r"\r?\n\Z", "", small_file(path) or "")
+    return line if line and "\n" not in line and usable_path(line) else None
 
 
 def usable_path(text):
@@ -998,11 +998,11 @@ def git_folder(checkout):
     path = os.path.join(checkout, ".git")
     if os.path.isdir(path):
         return os.path.realpath(path)
-    line = first_line(path)
+    line = git_path(path)
     if line is None or not line.startswith("gitdir: "):
         return None
     own = os.path.join(checkout, line[len("gitdir: "):])
-    shared = first_line(os.path.join(own, "commondir"))
+    shared = git_path(os.path.join(own, "commondir"))
     return os.path.realpath(os.path.join(own, shared) if shared else own)
 
 
@@ -1070,7 +1070,7 @@ class Workspace:
             names = os.listdir(folder) if self.git else []
         except OSError:
             names = []
-        links = [first_line(os.path.join(folder, name, "gitdir")) for name in names]
+        links = [git_path(os.path.join(folder, name, "gitdir")) for name in names]
         return [os.path.realpath(os.path.join(folder, name, os.path.dirname(link))) for name, link in zip(names, links) if link]
 
     def holds(self, folder):

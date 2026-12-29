@@ -78,7 +78,7 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 - **When:** `cg usage` brings it up to date first. When a session starts, a hook does the same in the background if the last complete run is more than a day old. It prints nothing, costs no tokens, and the start doesn't wait for it. Only logs that are new or have changed are read. The first run reads all of them and can take a while.
 - **A request counts once,** in the session that ended first of those that have it, so a resumed session doesn't count the copied ones again.
 - **When a log is gone,** what was recorded of it stays.
-- **Deleting:** nothing deletes records. To delete a session's, delete its file once Claude Code has deleted its log; before that, the next run records it again. A session that was resumed from it can hold a copy of its requests in the same way. To delete everything, delete the folder; the next run records again what Claude Code still has. After `cg extension remove cg-usage` the folder stays until you delete it.
+- **Deleting:** nothing deletes records. To delete a session's, delete its file once Claude Code has deleted its log; before that, the next run records it again. The log of a session that was resumed from it holds a copy of its requests, which are recorded for that session when its log changes. To delete everything, delete the folder; the next run records again what Claude Code still has. After `cg extension remove cg-usage` the folder stays until you delete it.
 
 If the record can't be written (in a sandbox, for example), or while another run is updating it, `cg usage` shows what it holds and says so.
 
