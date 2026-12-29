@@ -1,9 +1,14 @@
 """Tests for bin/cg-usage. The numbers in brackets are the acceptance criteria
 of specs/gh-97-usage-record/spec.md."""
+import fcntl
+import gzip
 import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAM = os.path.join(HERE, "..", "bin", "cg-usage")
+HOOK = os.path.join(HERE, "..", "hooks", "usage-collect.sh")
 SID = "11111111-2222-3333-4444-555555555555"
 OPUS, HAIKU = "claude-opus-5-6", "claude-haiku-5-5"
 
@@ -322,6 +328,17 @@ class Findings(Case):
     def test_gap_starts_at_the_last_line_of_the_request_before(self):
         log = Log().user().request("m0", inp=1).wait(minutes=10).request("m0", inp=1).wait(minutes=50).request("m1", w1=50_000)
         self.assertEqual(self.json(log)["idle_rewrites"]["count"], 0)
+
+    def test_a_request_starts_at_its_first_line(self):  # R5, R7
+        none = {"output_tokens": 0}
+        log = Log().user().request("m0", inp=1).wait(minutes=50).request("m1", usage=none).wait(minutes=10).request("m1", w1=50_000)
+        self.assertEqual(self.json(log)["idle_rewrites"]["count"], 0)
+        log = Log().user().request("m0", inp=1).wait(minutes=56).request("m1", usage=none).request("m1", w1=50_000)
+        self.assertEqual(self.json(log)["idle_rewrites"]["count"], 1)
+        call = [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "cg session set-context --area a --project beta"}}]
+        log = Log().user().set_context("m1", "alpha").request("m2", call, usage=none).wait(seconds=9).request("m2", inp=1)
+        log.user([{"type": "tool_result", "tool_use_id": "t", "content": ""}]).request("m3", inp=1)
+        self.assertEqual(self.projects(log), {"alpha": 2, "beta": 1})
 
     def test_a_compaction_excuses_only_the_next_request(self):
         log = self.idle(compact=True).wait(minutes=56).request("m10", w1=50_000)
@@ -655,6 +672,528 @@ class Output(Case):
         self.text()
         self.json()
         self.assertEqual(files(), before)
+
+
+class Recorded(Case):
+    """A workspace with a record. Its git folder is made by hand, as git writes it."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.config, "home")
+        self.ws = os.path.join(self.home, "ws")
+        self.state = os.path.join(self.home, "state")
+        os.makedirs(os.path.join(self.ws, ".git"))
+        self.settings({})
+
+    def settings(self, value):
+        with open(os.path.join(self.ws, ".cg.json"), "w", encoding="utf-8") as f:
+            json.dump(value, f)
+
+    def write(self, log, sid=SID, agent=None, kind=None, cwd=None):
+        if not agent:
+            log.lines = [line for line in log.lines if '"type": "mode"' not in line]
+            log.lines.insert(0, json.dumps({"type": "mode"}))
+            log.lines.insert(1, json.dumps({"type": "mode", "cwd": cwd or self.ws}))
+        return super().write(log, sid, agent, kind)
+
+    def usage(self, *args, code=0, cwd=None, **env):
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("CG_") and k != "CLAUDE_CODE_SESSION_ID"}
+        environment.update(CLAUDE_CONFIG_DIR=self.config, XDG_STATE_HOME=self.state, TZ="UTC")
+        environment.update(env)
+        done = subprocess.run([sys.executable, PROGRAM, *args], env=environment, cwd=cwd or self.ws, capture_output=True, encoding="utf-8")
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        return done.stdout if code == 0 else done.stderr
+
+    def report(self, *args, since="2026-12-01", **env):
+        return json.loads(self.usage("--since", since, "--json", *args, **env))
+
+    def rows(self, by, *args, **env):
+        return {row[by]: row for row in self.report("--by", by, *args, **env)["rows"]}
+
+    def folder(self):
+        (name,) = os.listdir(os.path.join(self.state, "cg-usage"))
+        return os.path.join(self.state, "cg-usage", name)
+
+    def files(self):
+        folder, found = self.folder(), {}
+        for name in os.listdir(folder):
+            if name.endswith(".gz"):
+                with open(os.path.join(folder, name), "rb") as f:
+                    found[name[:-len(".jsonl.gz")]] = f.read()
+        return found
+
+    def lines(self, sid=SID):
+        return [json.loads(line) for line in gzip.decompress(self.files()[sid]).splitlines()]
+
+    def saved_state(self, change=None):
+        (name,) = [n for n in os.listdir(self.folder()) if n.startswith("collected-")]
+        path = os.path.join(self.folder(), name)
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        if change:
+            saved.update(change)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(saved, f)
+        return saved
+
+    def linked_worktree(self, path):
+        """A linked worktree of the workspace, as git writes it."""
+        own = os.path.join(self.ws, ".git", "worktrees", os.path.basename(path))
+        os.makedirs(own)
+        os.makedirs(path)
+        for file, text in ((os.path.join(path, ".git"), "gitdir: " + own), (os.path.join(own, "commondir"), "../.."),
+                           (os.path.join(own, "gitdir"), os.path.join(path, ".git")), (os.path.join(path, ".cg.json"), "{}")):
+            with open(file, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+        return path
+
+
+class Collect(Recorded):
+    def test_what_a_line_holds(self):  # K1
+        log = Log().add(type="custom-title", customTitle="fix-login").add(type="agent-setting", agentSetting="reviewer")
+        log.user("item: https://example.com/o/r/issues/7").set_context("m1", "alpha")
+        log.request("m2", [{"type": "text", "text": "abc"}], w5=1, w1=2, read=3, inp=4, out=50, think=6, speed="fast")
+        log.add(type="system", subtype="compact_boundary").wait(minutes=1).user("<task-notification>").request("m3", inp=1)
+        log.request("m4", [{"type": "thinking", "thinking": ""}], usage={"output_tokens": 9})
+        self.write(log)
+        self.write(Log().request("s1", inp=8), agent="agent-a", kind="Explore")
+        self.usage("collect")
+        head, *lines = self.lines()
+        self.assertEqual(head, {"schema": 1, "session": SID, "name": "fix-login", "role": "reviewer",
+                                "item": "https://example.com/o/r/issues/7", "config": self.config})
+        ids = [line.pop("id") for line in lines]
+        self.assertTrue(all(re.fullmatch("[0-9a-f]{16}", i) for i in ids) and len(set(ids)) == 5, ids)
+        start = datetime(2026, 12, 1, 10, tzinfo=timezone.utc).timestamp()
+        for line in lines:
+            line["time"] -= start
+            self.assertEqual((line.pop("model"), line.pop("project"), line.pop("area")), (OPUS, "alpha", "tools"))
+        call = len("Bash") + len(json.dumps({"command": "cg session set-context --area tools --project alpha"}))
+        self.assertEqual(sorted(lines, key=lambda line: (line["time"], "agent" in line)), [
+            {"time": 1, "input": 1, "tool_chars": call, "first": True, "turn": 0, "turn_requests": 2},
+            {"time": 1, "agent": "Explore", "input": 8},
+            {"time": 3, "speed": "fast", "input": 4, "cache_write_5m": 1, "cache_write_1h": 2, "cache_read": 3, "output": 50,
+             "thinking": 6, "text_chars": 3, "gap": 2, "turn": 0, "turn_requests": 2},
+            {"time": 64, "input": 1, "gap": 61, "after_compaction": True, "wake": True, "turn": 1, "turn_requests": 2},
+            {"time": 65, "output": 9, "undivided": True, "gap": 1, "wake": True, "turn": 1, "turn_requests": 2}])
+
+    def test_stored_figures_are_those_of_the_log(self):
+        """Every figure of a session is the same from its log and from its record."""
+        log = Log().user().set_context("m1", "alpha").request("m2", [{"type": "text", "text": "abc"}], read=300_000, out=900, speed="fast")
+        log.wait(hours=1).user("<task-notification>").request("m3", [{"type": "thinking", "thinking": ""}], w1=90_000, usage=None, out=70)
+        log.request("m4", [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "a"}], usage={"output_tokens": 90})
+        self.write(log.request("m5", model="claude-next-9", out=5))
+        self.write(Log().request("s1", inp=8), agent="agent-a", kind="Explore")
+        shown, row = json.loads(self.usage("session", SID, "--json")), self.report()
+        for key in ("tokens", "idle_rewrites", "short_wakes", "large_context", "text_output", "partial", "unpriced", "requests"):
+            self.assertEqual(shown[key], row[key], key)
+        self.assertEqual(shown["cost"]["total"], row["cost"])
+        self.assertEqual(shown["context"]["largest_request"], row["rows"][0]["context"]["median_largest_request"])
+
+    def test_twice_gives_identical_files(self):  # [8]
+        self.write(Log().user().set_context("m1", "alpha").request("m2", w1=9))
+        self.write(Log().user().request("n1", inp=1), sid="other")
+        self.usage("collect")
+        before = self.files()
+        self.assertEqual(set(before), {SID, "other"})
+        self.assertIn(" 0 new or changed", self.usage("collect"))
+        self.assertEqual(self.files(), before)
+        self.saved_state({"sessions": {}})  # and when everything is read again
+        self.assertIn(" 2 new or changed", self.usage("collect"))
+        self.assertEqual(self.files(), before)
+
+    def test_deleted_logs(self):  # [8]
+        self.write(Log().user().set_context("m1", "alpha").request("m2", out=90_000))
+        self.write(Log().request("s1", inp=8), agent="agent-a", kind="Explore")
+        def table():
+            return self.usage("--since", "2026-12-01").split("collected from")[0]
+        before = table()
+        self.assertIn("alpha", before)
+        shutil.rmtree(os.path.join(self.config, "projects"))
+        os.mkdir(os.path.join(self.config, "projects"))
+        self.assertEqual(table(), before)
+
+    def test_a_deleted_subagent_log(self):  # [8]
+        log = Log().user().set_context("m1", "alpha")
+        self.write(log)
+        gone = self.write(Log().request("s1", inp=8), agent="agent-a", kind="Explore")
+        self.usage("collect")
+        os.unlink(gone)
+        self.write(log.request("m2", inp=1))
+        self.usage("collect")
+        self.assertEqual(sorted((r.get("agent"), r["project"]) for r in self.lines()[1:] if r.get("agent")), [("Explore", "alpha")])
+        self.assertEqual(len(self.lines()), 4)
+
+    def test_a_deleted_main_log(self):  # [8]
+        path = self.write(Log().add(type="custom-title", customTitle="one").user().set_context("m1", "alpha").wait(hours=1).set_context("m2", "beta").request("m3", inp=1))
+        agent = Log().wait(minutes=5).request("s1", inp=8)
+        self.write(agent, agent="agent-a", kind="Explore")
+        self.usage("collect")
+        before = self.lines()
+        os.unlink(path)
+        self.usage("collect")
+        self.assertEqual(self.lines(), before)
+        self.write(agent.wait(minutes=1).request("s2", inp=8).wait(minutes=70).request("s3", inp=8), agent="agent-a", kind="Explore")
+        self.usage("collect")
+        after = self.lines()
+        self.assertEqual(after[0], before[0])
+        self.assertEqual([line for line in after if line in before], before)
+        self.assertEqual([line["project"] for line in after[1:] if "agent" in line], ["alpha", "alpha", "beta"])
+
+    def test_a_later_set_context(self):  # [8]
+        log = Log().user().request("m1", inp=1)
+        self.write(log)
+        self.assertEqual(set(self.rows("project")), {"(none)"})
+        self.write(log.set_context("m2", "alpha"))
+        self.assertEqual(self.rows("project")["alpha"]["requests"], 2)
+
+    def test_a_last_line_that_came_later(self):  # K4
+        log = Log().user().request("m1", inp=1, out=1)
+        self.write(log)
+        self.assertEqual(self.report()["tokens"]["output"], 1)
+        self.write(log.request("m1", inp=1, out=30))
+        self.assertEqual((self.report()["tokens"]["output"], self.report()["requests"]), (30, 1))
+
+    def resumed(self, **wait):
+        """A session with a compaction, and the one that continues it: its log starts with a copy of the first one's."""
+        log = Log().user().set_context("m1", "alpha").add(type="system", subtype="compact_boundary").request("m2", w1=1000)
+        self.write(log, sid="zz-first")
+        copy = Log()
+        copy.lines, copy.now = list(log.lines), log.now
+        return copy.wait(**wait).user().request("m3", w1=50_000)
+
+    def test_a_resumed_session(self):  # [9]
+        for name, collect_first, delete in (("both logs", False, False), ("collected before", True, False), ("first log deleted", True, True)):
+            with self.subTest(name):
+                shutil.rmtree(self.state, ignore_errors=True)
+                second = self.resumed(hours=1)
+                if collect_first:
+                    self.assertEqual(self.report()["requests"], 2)
+                if delete:
+                    os.unlink(os.path.join(self.project, "zz-first.jsonl"))
+                path = self.write(second, sid="aa-second")
+                shown = self.report("--by", "session")
+                os.unlink(path)
+                self.assertEqual({r["session"]: (r["requests"], r["context"]["compactions"], r["context"]["median_first_request"])
+                                  for r in shown["rows"]}, {"zz-first": (2, 1, 1), "aa-second": (1, 0, None)})
+                self.assertEqual(shown["idle_rewrites"]["count"], 1)
+
+    def test_which_sessions_belong(self):  # [10]
+        known, other = self.linked_worktree(os.path.join(self.home, "elsewhere")), os.path.join(self.home, "ws--other")
+        os.makedirs(os.path.join(other, ".git"))
+        os.makedirs(os.path.join(self.home, "ws--plain"))
+        folders = {"main": self.ws, "below": self.ws + "/a/b", "worktree": known, "removed": self.home + "/ws--gone", "below-removed": self.home + "/ws--gone/a",
+                   "plain": self.home + "/ws--plain"}
+        others = {"other-repo": other, "below-other": other + "/a", "neighbour": self.home + "/ws2", "no-slug": self.home + "/ws--", "bad-slug": self.home + "/ws--A",
+                  "above": self.home}
+        for sid, folder in {**folders, **others}.items():
+            self.write(Log().user().request(sid, inp=1), sid=sid, cwd=folder)
+        self.assertIn("6 sessions from other folders left out", self.usage("collect"))
+        self.assertEqual(set(self.files()), set(folders))
+        self.assertEqual(self.report()["collected"][0]["other_sessions"], 6)
+
+    def test_a_configured_worktree_prefix(self):  # K5
+        for prefix, folder in (("../trees/w", self.home + "/trees/w--x"), (self.home + "/abs/", self.home + "/abs/--x")):
+            shutil.rmtree(self.state, ignore_errors=True)
+            self.settings({"worktree": {"prefix": prefix}})
+            self.write(Log().user().request("m1", inp=1), cwd=folder)
+            self.write(Log().user().request("m2", inp=1), sid="old", cwd=self.home + "/ws--x")
+            self.usage("collect")
+            self.assertEqual(set(self.files()), {SID})
+
+    def test_a_linked_worktree_uses_the_same_record(self):  # [10]
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        tree = self.linked_worktree(os.path.join(self.home, "ws--x"))
+        below = os.path.join(self.ws, "sub")
+        os.mkdir(below)
+        for how in ({"cwd": tree}, {"cwd": below}, {"cwd": self.home, "CG_EXTENSION_WORKSPACE": tree}, {"cwd": self.home, "CG_WORKSPACE": tree}):
+            self.assertEqual(self.report(**how)["requests"], 1)
+            self.folder()  # there is only one
+        for how in ({}, {"CG_WORKSPACE": "ws"}, {"CG_WORKSPACE": self.project}):
+            self.assertIn("not in a Consigliere workspace", self.usage(code=1, cwd=self.home, **how))
+
+    def test_a_workspace_below_the_top_of_its_repository(self):
+        inner = os.path.join(self.ws, "inner")
+        tree = self.linked_worktree(os.path.join(self.home, "ws--x"))
+        for folder in (inner, os.path.join(tree, "inner")):
+            os.mkdir(folder)
+            shutil.copy(os.path.join(self.ws, ".cg.json"), folder)
+        self.write(Log().user().request("m1", inp=1), cwd=inner)
+        self.assertEqual([self.report(cwd=f)["requests"] for f in (inner, os.path.join(tree, "inner"))], [1, 1])
+        self.assertTrue(os.path.basename(self.folder()).startswith("inner-"))
+
+    def test_modes(self):  # K3
+        old = os.umask(0)
+        self.addCleanup(os.umask, old)
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        for folder in (self.state, os.path.dirname(self.folder()), self.folder()):
+            self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+        names = os.listdir(self.folder())
+        self.assertEqual(len(names), 3)  # the session, the state and the lock
+        for name in names:
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.folder(), name)).st_mode), 0o600)
+
+    def test_unread_logs_and_lines(self):  # [6], K8
+        self.write(Log().user().request("m1", inp=1).raw("{broken"))
+        closed = self.write(Log().user().request("m2", inp=1), sid="closed")
+        self.write(Log().request("s1", inp=1), agent="agent-a", kind="x")
+        os.chmod(closed, 0)
+        readable = os.access(closed, os.R_OK)  # as root, mostly
+        for _ in range(2):  # an unchanged session's count stays
+            self.assertEqual(self.report()["collected"][0]["unread"], {"logs": 0 if readable else 1, "lines": 1})
+        self.assertIn(", couldn't read " + ("1 line" if readable else "1 log and 1 line"), self.usage("--since", "2026-12-01"))
+        if not readable:
+            os.chmod(closed, 0o600)
+            self.assertEqual((self.report()["requests"], self.report()["collected"][0]["unread"]["logs"]), (3, 0))
+            os.chmod(closed, 0)
+            for _ in range(2):  # recorded before: it keeps its requests
+                self.assertEqual((self.report()["requests"], self.report()["collected"][0]["unread"]["logs"]), (3, 1))
+
+    def test_linked_logs(self):  # [6]
+        moved = os.path.join(self.config, "moved.jsonl")
+        os.rename(self.write(Log().user().request("m1", inp=1)), moved)
+        os.symlink(moved, os.path.join(self.project, SID + ".jsonl"))
+        os.symlink(self.project, os.path.join(self.config, "projects", "-linked"))
+        self.assertEqual(self.report()["requests"], 0)
+
+    def test_two_config_folders(self):
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        first, self.config = self.config, os.path.join(self.home, "second")
+        self.project = os.path.join(self.config, "projects", "-w")
+        os.makedirs(self.project)
+        self.write(Log().user().request("n1", inp=1), sid="other")
+        self.assertEqual({k: r["requests"] for k, r in self.rows("config").items()}, {first: 1, self.config: 1})
+        self.assertEqual({c["config"] for c in self.report()["collected"]}, {first, self.config})
+
+    def test_a_damaged_file_stays_as_it_is(self):
+        log = Log().user().request("m1", inp=1)
+        self.write(log)
+        self.write(Log().user().request("n1", inp=1), sid="other")
+        self.usage("collect")
+        path = os.path.join(self.folder(), SID + ".jsonl.gz")
+        newer = gzip.compress(b'{"schema":2}\n')
+        wrong = gzip.compress(gzip.decompress(self.files()[SID]).replace(b'"input":1', b'"input":"1"'))
+        for damaged in (b"no gzip", self.files()[SID][:-9], newer, wrong, b""):
+            with open(path, "wb") as f:
+                f.write(damaged)
+            self.write(log.request("m2", inp=1))
+            shown = self.report()
+            self.assertEqual((shown["requests"], shown["unread_record_files"]), (1, 1))
+            self.assertEqual(self.files()[SID], damaged)
+        self.assertIn("note: couldn't read 1 file of the record in " + self.folder(), self.usage())
+
+    def test_a_damaged_state_reads_everything_again(self):
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        for change in ({"schema": 9}, {"sessions": [1]}, {"sessions": {SID: 5}}, {"complete": "x"}, {"attempt": 1e300}, {"others": -1}):
+            self.saved_state(change)
+            self.assertIn(" 1 new or changed", self.usage("collect"))
+
+    def test_no_text(self):  # [7]
+        mark = "MARKER"
+        log = Log().add(type="ai-title", aiTitle=mark).add(type="agent-setting", agentSetting="reviewer").user(mark + "\nitem: https://u@example.com/o/r/issues/7")
+        log.bash("m1", "echo " + mark + "; cg session set-context --area tools --project alpha", mark + "\nSession badge set: [tools/alpha] (x)")
+        log.request("m2", [{"type": "text", "text": mark}, {"type": "thinking", "thinking": mark}], out=9, speed=mark).raw(mark)
+        self.write(log.request("m3" + mark, inp=1).add(type="system", subtype="compact_boundary", content=mark))
+        self.write(Log().user(mark).request("s1", [{"type": "text", "text": mark}], inp=1), agent="agent-a", kind="helper")
+        outputs = [self.usage("collect"), self.usage("--since", "2026-12-01"), json.dumps(self.report())]
+        for name in os.listdir(self.folder()):
+            with open(os.path.join(self.folder(), name), "rb") as f:
+                data = f.read()
+            outputs.append(name + (gzip.decompress(data) if name.endswith(".gz") else data).decode())
+        self.assertTrue(any("helper" in output for output in outputs))
+        for output in outputs:
+            self.assertNotIn(mark, output)
+            self.assertNotIn("example.com", output)
+
+
+class Due(Recorded):  # [11], K7
+    def test_when_a_run_is_due(self):
+        now, day, hour = time.time(), 86_400, 3600
+        self.write(Log().user().request("m1", inp=1))
+        self.assertIn("1 session with logs, 1 new or changed", self.usage("collect", "--due"))
+        for complete, attempt, ran in ((now - day + 60, now - day + 60, False), (now - day - 60, now - day - 60, True), (now - 2 * day, now - hour + 60, False),
+                                       (now - 2 * day, now - hour - 60, True), (None, now - hour + 60, False), (None, now - hour - 60, True),
+                                       (now + 9 * day, now + 9 * day, True)):
+            with self.subTest(complete=complete and complete - now, attempt=attempt - now):
+                self.saved_state({"complete": complete, "attempt": attempt})
+                self.assertEqual(bool(self.usage("collect", "--due")), ran)
+                self.assertEqual(self.saved_state()["attempt"] == attempt, not ran)
+
+    def test_each_config_folder(self):
+        self.usage("collect")
+        self.assertEqual(self.usage("collect", "--due"), "")
+        second = os.path.join(self.home, "second")
+        os.makedirs(os.path.join(second, "projects"))
+        self.assertNotEqual(self.usage("collect", "--due", CLAUDE_CONFIG_DIR=second), "")
+
+    def test_after_a_failed_run(self):
+        os.rename(os.path.join(self.config, "projects"), os.path.join(self.config, "away"))
+        self.assertIn("can't read the folder", self.usage("collect", code=1))
+        self.assertIsNone(self.saved_state()["complete"])
+        self.assertEqual(self.usage("collect", "--due"), "")
+        self.assertIn("never completed", self.usage())
+        self.saved_state({"attempt": time.time() - 3700})
+        self.assertIn("can't read the folder", self.usage("collect", "--due", code=1))
+
+    def test_the_hook(self):
+        for k in range(1000):
+            self.write(Log().user().request("m{}".format(k), inp=1), sid="s{}".format(k))
+        programs = os.path.join(self.home, "bin")
+        os.mkdir(programs)
+        with open(os.path.join(programs, "cg"), "w", encoding="utf-8") as f:  # what cg does with an extension's command
+            f.write("#!/bin/sh\nshift 2\nexec '{}' '{}' \"$@\"\n".format(sys.executable, PROGRAM))
+        os.chmod(f.name, 0o755)
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=self.config, XDG_STATE_HOME=self.state, CG_EXTENSION_WORKSPACE=self.ws,
+                   PATH=programs + os.pathsep + os.environ["PATH"])
+
+        def hook(environment):
+            start = time.monotonic()
+            done = subprocess.run([shutil.which("bash"), HOOK], env=environment, input="{}", capture_output=True, encoding="utf-8")
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+            return time.monotonic() - start
+        self.assertLess(min([hook(env), hook(env), hook(env)]), 0.1)  # the machine can be busy
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            if os.path.isdir(self.state) and any(n.startswith("collected-") for n in os.listdir(self.folder())) and self.saved_state()["complete"]:
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(self.files()), 1000)
+        self.assertLess(hook(dict(env, PATH=self.project)), 5)  # without cg on the PATH
+
+
+class Report(Recorded):
+    def test_table(self):  # U1-U3
+        log = Log().user().set_context("m1", "web-shop").wait(hours=1).request("m2", w1=125_000)
+        log.request("m3", [{"type": "text", "text": "abc"}], read=300_000, out=50_000)
+        self.write(log.add(type="system", subtype="compact_boundary").request("m4", inp=1))
+        self.write(Log().user().request("n1", inp=9_000, out=1), sid="other")
+        self.assertEqual(self.usage("--since", "2026-12-01", "--until", "2026-12-02").split("collected from")[0].splitlines(), [
+            "2026-12-01 to 2026-12-02 · 2 sessions · $2.10",
+            "",
+            "project    cost  share  sessions  output  median first  median largest  compactions",
+            "web-shop  $2.06    98%         1     49%             1            300k            1",
+            "(none)    $0.04     2%         1      0%            9k              9k            0",
+            "",
+            "of the cost: idle rewrites 48%, short wakes 0%, context above 200k read again 1%, text output (estimated) 48%, without a project 2%",
+        ])
+
+    def test_medians(self):  # U2
+        for k, (first, largest) in enumerate(((10, 100), (20, 500), (60, 60))):
+            self.write(Log().user().request("a{}".format(k), inp=first).request("b{}".format(k), inp=largest), sid="s{}".format(k))
+        context = self.report()["rows"][0]["context"]
+        self.assertEqual((context["median_first_request"], context["median_largest_request"]), (20, 100))
+        os.unlink(os.path.join(self.folder(), "s2.jsonl.gz"))
+        context = self.report()["rows"][0]["context"]
+        self.assertEqual((context["median_first_request"], context["median_largest_request"]), (15, 300))
+
+    def test_groups(self):  # U1
+        log = Log().add(type="custom-title", customTitle="one").add(type="agent-setting", agentSetting="reviewer")
+        self.write(log.user("item: https://example.com/o/r/issues/7").set_context("m1", "alpha", "tools").request("m2", model=HAIKU, inp=1))
+        self.write(Log().user().request("n1", inp=1), sid="other")
+        expected = {"project": {"alpha": 2, "(none)": 1}, "area": {"tools": 2, "(none)": 1}, "role": {"reviewer": 2, "(none)": 1},
+                    "item": {"https://example.com/o/r/issues/7": 2, "(none)": 1}, "model": {OPUS: 2, HAIKU: 1}, "day": {"2026-12-01": 3},
+                    "config": {self.config: 3}, "session": {SID: 2, "other": 1}}
+        for by, rows in expected.items():
+            self.assertEqual({k: r["requests"] for k, r in self.rows(by).items()}, rows)
+        self.assertIn("\none (11111111)  ", self.usage("--since", "2026-12-01", "--by", "session"))
+
+    def test_two_projects_in_one_session(self):  # U2
+        self.write(Log().user().set_context("m1", "alpha").request("m2", inp=50).set_context("m3", "beta").request("m4", inp=7))
+        rows = self.rows("project")
+        self.assertEqual([(rows[p]["sessions"], rows[p]["context"]["median_first_request"], rows[p]["context"]["median_largest_request"])
+                          for p in ("alpha", "beta")], [(1, 1, 50), (1, None, 7)])
+        self.assertEqual(self.report()["sessions"], 1)
+
+    def test_over_midnight(self):  # [16]
+        log = Log().wait(hours=13, minutes=30).user().request("m1", inp=5).wait(minutes=60).user("<task-notification>")
+        self.write(log.request("m2", w1=50_000))
+        rows = self.rows("day")
+        self.assertEqual(list(rows), ["2026-12-01", "2026-12-02"])
+        self.assertEqual([r["context"]["median_first_request"] for r in rows.values()], [5, None])
+        later = self.report(since="2026-12-02")
+        self.assertEqual((later["requests"], later["idle_rewrites"]["count"], later["short_wakes"]["count"]), (1, 1, 1))
+        self.assertEqual(self.report("--until", "2026-12-01")["requests"], 1)
+        self.assertEqual(list(self.rows("day", TZ="UTC-2")), ["2026-12-02"])  # local days
+
+    def test_days(self):
+        def period(*args):
+            shown = json.loads(self.usage("--json", *args))
+            return shown["since"], shown["until"]
+        today = datetime.now(timezone.utc).date()
+        self.assertEqual(period(), (str(today - timedelta(days=6)), str(today)))
+        self.assertEqual(period("--until", "2026-03-03"), ("2026-02-25", "2026-03-03"))
+        self.assertEqual(period("--since", "9999-01-01"), ("9999-01-01",) * 2)
+        self.assertEqual(period("--until", "0001-01-02"), ("0001-01-01", "0001-01-02"))
+        self.assertIn("--since is after --until", self.usage("--since", "2026-03-04", "--until", "2026-03-03", code=1))
+        for bad in ("2026-02-30", "20260203", "tomorrow"):
+            self.assertIn("not a date like", self.usage("--since", bad, code=2))
+
+    def test_a_changed_price(self):  # [13]
+        self.write(Log().user().request("m1", out=1_000_000).request("m2", out=1_000_000, speed="fast").request("m3", model=HAIKU, read=100_001))
+        self.assertAlmostEqual(self.report()["cost"], 60.00500005)
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=self.state):
+            _, requests, _ = cg_usage.stored_requests(cg_usage.Workspace(), datetime(2026, 12, 1).date(), datetime(2026, 12, 2).date())
+        with unittest.mock.patch.dict(cg_usage.PRICES, {OPUS: cg_usage._prices(4000, 200, 30000, fast=True)}):
+            self.assertAlmostEqual(cg_usage.figures(requests)["cost"]["total"] / cg_usage.DOLLAR, 90.00500005)
+
+    def test_no_price(self):  # P3
+        self.write(Log().user().request("m1", model="claude-next-9", inp=1200))
+        shown = self.usage("--since", "2026-12-01")
+        self.assertIn(" · no price\n", shown)
+        self.assertIn("note: claude-next-9 isn't in the price table", shown)
+        shown = self.report()
+        self.assertEqual((shown["cost"], shown["rows"][0]["cost"], shown["without_project"]["cost"]), (None, None, None))
+
+    def test_a_record_that_cannot_be_written(self):  # [12]
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        folder = self.folder()
+        self.write(Log().user().request("n1", inp=1), sid="other")
+        os.chmod(folder, 0o500)
+        self.addCleanup(os.chmod, folder, 0o700)
+        if os.access(folder, os.W_OK):
+            self.skipTest("this user can write everywhere")
+        shown = self.usage("--since", "2026-12-01")
+        self.assertIn("1 session ·", shown)
+        self.assertIn("note: this is what the record held before, because it couldn't be brought up to date: can't write the record in", shown)
+        self.assertIn("can't write", self.report()["not_up_to_date"])
+        self.assertIn("can't write the record in", self.usage("collect", code=1))
+        os.chmod(self.home, 0o500)
+        self.addCleanup(os.chmod, self.home, 0o700)
+        self.assertIn("no requests", self.usage(XDG_STATE_HOME=os.path.join(self.home, "new")))
+
+    def test_while_another_run_works(self):  # K4, U4
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        before = self.saved_state()
+        self.write(Log().user().request("n1", inp=1), sid="other")
+        with open(os.path.join(self.folder(), "lock"), "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("another collection is running, so this one did nothing", self.usage("collect"))
+            shown = self.report()
+            self.assertEqual((shown["requests"], shown["not_up_to_date"]), (1, "another collection is running"))
+            self.assertEqual(self.saved_state(), before)
+        self.assertEqual((self.report()["requests"], self.report()["not_up_to_date"]), (2, None))
+
+    def test_characters_in_names(self):  # U6
+        self.write(Log().add(type="custom-title", customTitle="a\x1b[31m\u202eb").user().request("m1", inp=1))
+        self.usage("collect")
+        path = os.path.join(self.folder(), SID + ".jsonl.gz")
+        data = gzip.decompress(self.files()[SID])
+        with open(path, "wb") as f:  # as if an earlier version had kept them
+            f.write(gzip.compress(data.replace(b"a?[31m", b"a\\u001b[31m")))
+        self.assertIn("\na?[31m?b (11111111)", self.usage("--since", "2026-12-01", "--by", "session"))
+        self.assertEqual(self.report("--by", "session")["rows"][0]["name"], "a?[31m?b")
+
+    def test_commands(self):
+        self.assertIn("unknown command nope?", self.usage("nope\x1b", code=2))
+        self.assertIn("cg usage session", self.usage("--help"))
+        self.assertIn("--due", self.usage("collect", "--help"))
+        self.assertIn("invalid choice", self.usage("--by", "colour", code=2))
 
 
 if __name__ == "__main__":

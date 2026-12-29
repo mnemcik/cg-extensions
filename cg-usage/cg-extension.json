@@ -1,12 +1,17 @@
 {
   "manifest": 2,
   "name": "cg-usage",
-  "version": "0.1.0",
-  "description": "What a Claude Code session used and where the tokens went: cg usage session reads the session's local logs and prints its cost at API prices, how full its context got, how its output splits into thinking, text and tool calls, and up to four findings, such as a cache rewritten after a long pause; read-only, no hooks, no network",
+  "version": "0.2.0",
+  "description": "What Claude Code sessions used and where the tokens went: cg usage shows a period by project, role, item, model or day from a record of numbers that outlasts the logs, kept on this machine and brought up to date once a day when a session starts; cg usage session reads one session's local logs and prints its cost at API prices, how full its context got, how its output splits into thinking, text and tool calls, and up to four findings, such as a cache rewritten after a long pause; no network",
   "requires": { "cg": "2.2.0" },
   "contributes": {
+    "hooks": [
+      { "event": "SessionStart", "matcher": "startup", "wrapper": "hooks/usage-collect.sh", "command": "cg usage collect --due" }
+    ],
     "commands": [
-      { "command": "usage session", "binary": "cg-usage" }
+      { "command": "usage",         "binary": "cg-usage" },
+      { "command": "usage session", "binary": "cg-usage" },
+      { "command": "usage collect", "binary": "cg-usage" }
     ]
   }
 }

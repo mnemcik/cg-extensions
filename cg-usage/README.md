@@ -1,23 +1,48 @@
 # cg-usage
 
-A Consigliere extension that shows what a Claude Code session used, and where the tokens went: `cg usage session`.
+A Consigliere extension that shows what Claude Code sessions used, and where the tokens went: `cg usage` for a period, `cg usage session` for one session.
 
 ## Problem
 
-A session's status line shows a live cost and context, but nothing says what they were spent on: a cache rewritten after a long pause, a context that is read again and again, short wakes, or long text. The numbers are in Claude Code's own logs, where nobody reads them by hand.
+A session's status line shows a live cost and context, but nothing says what they were spent on: a cache rewritten after a long pause, a context that is read again and again, short wakes, or long text. The numbers are in Claude Code's own logs, where nobody reads them by hand, and which it deletes after about 30 days. So nobody can say which project, role or habit costs the most, or whether a change helped.
 
-This version shows one session. A record that outlasts the logs, with a report by project, role, item and day, comes in the next versions ([#97](https://github.com/mnemcik/cg-extensions/issues/97)).
+Lines at the end of a session, `/wrap` included, come in the next version ([#97](https://github.com/mnemcik/cg-extensions/issues/97)).
 
 ## Usage
 
 ```sh
 cg extension install cg/cg-usage
+cg usage                     # the last 7 days, by project
+cg usage --by role --since 2026-12-01 --until 2026-12-31
+cg usage --json              # the same rows, with their tokens by kind
 cg usage session             # the current session
 cg usage session <id>        # another one, by its session id
 cg usage session --json      # the same figures, with their tokens by kind
 ```
 
-In the JSON, a cost is `null` when nothing in it has a price, and `partial` is `true` when only a part has one. What has no tokens costs 0.
+In the JSON of both, a cost is `null` when nothing in it has a price, and `partial` is `true` when only a part has one. What has no tokens costs 0.
+
+### Over time
+
+```text
+2026-12-23 to 2026-12-29 · 41 sessions · $212.40
+
+project      cost  share  sessions  output  median first  median largest  compactions
+web-shop  $131.20    62%        23     24%           37k            148k            4
+notes      $61.10    29%        12     31%           35k             96k            1
+(none)     $20.10     9%         6     22%           34k             71k            0
+
+of the cost: idle rewrites 9%, short wakes 8%, context above 200k read again 6%, text output (estimated) 5%, without a project 9%
+collected from /home/me/.claude: 2026-12-29 08:12, couldn't read 2 lines, 14 sessions from other folders left out
+```
+
+- `--by` takes `project` (the default), `area`, `role` (the agent a session runs as), `item` (the issue or pull request an agent was started for), `model`, `day`, `config` (Claude Code's config folder) or `session`.
+- **Days** are local days, and both are included.
+- **output** is the output's share of the row's cost. **median first** and **median largest** are the medians of the sessions' first and largest request, in tokens.
+- A session with two projects or days counts in both rows, each with its own requests. Its first request counts only in the row that holds it.
+- The line below the table uses the definitions of the findings below, without their thresholds.
+
+### One session
 
 ```text
 fix-login · reviewer · web-shop · 2h10m · $14.20
@@ -44,7 +69,18 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 
 ## Mechanism
 
-`bin/cg-usage` (Python, standard library only) reads the session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It is read-only: no hooks, no network, no file written. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters, except for the config folder's path. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links that are there when the command starts aren't followed.
+`bin/cg-usage` (Python, standard library only) reads a session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It never changes the logs and uses no network. `cg usage session` writes nothing. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters, except for the config folder's path. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links that are there when the command starts aren't followed.
+
+**The record** is in `${XDG_STATE_HOME:-~/.local/state}/cg-usage/<workspace>-<hash>/`, which only you can read. It is never committed, and each machine has its own.
+
+- **What it holds:** a file per session (`<id>.jsonl.gz`) with the names above and one line of numbers per request: time, model, tokens by kind, the number of characters of text and of tool calls, project and area, and what the figures need from the requests around it. No text of a session. Costs are computed when they are shown, so a corrected price also corrects the past.
+- **Which sessions:** those that started in or below the workspace's main checkout, one of its worktrees, or a folder with cg's name for one (`<prefix>--<slug>`), also after it was removed. The others are only counted.
+- **When:** `cg usage` brings it up to date first. When a session starts, a hook does the same in the background if the last complete run is more than a day old. It prints nothing, costs no tokens, and the start doesn't wait for it. Only logs that are new or have changed are read. The first run reads all of them and can take a while.
+- **A request counts once,** in the first session that had it, so a resumed session doesn't count the copied ones again.
+- **When a log is gone,** what was recorded of it stays.
+- **Deleting:** nothing deletes records. To delete a session's, delete its file; it comes back if its log is still there and changes. To delete everything, delete the folder; the next run records again what Claude Code still has. After `cg extension remove cg-usage` the folder stays until you delete it.
+
+If the record can't be written (in a sandbox, for example), or while another run is updating it, `cg usage` shows what it holds and says so.
 
 **Project and area** come from the `cg session set-context` calls in the session's main log that succeeded. A request belongs to the latest call before it, and those before the first call belong to the first. Only a call with its values written out counts, at the start of a shell command. Without one, the project is `(none)`.
 
@@ -52,15 +88,18 @@ A `note:` line names a model that isn't in the price table (its tokens are shown
 
 | Contribution | What |
 |---|---|
-| `commands` | `cg usage session` (`bin/cg-usage`) |
+| `commands` | `cg usage`, `cg usage session`, `cg usage collect` (`bin/cg-usage`) |
+| `hooks` | SessionStart (`startup`): `hooks/usage-collect.sh` starts `cg usage collect --due` in the background |
 
 ## What it can't see
 
 - **The log format is internal to Claude Code** and can change (checked with 2.1.358). Lines it can't read are counted and shown.
-- **A resumed session** can get a new log that starts with a copy of the earlier one. Its figures then include the copied requests.
+- **A resumed session** can get a new log that starts with a copy of the earlier one. The figures of `cg usage session` then include the copied requests; those of `cg usage` don't.
 - **Other charges:** paid tools such as web search, and the surcharge for inference in the US only, aren't included.
 - **The 5-hour and weekly limits.** Only the status line receives them.
-- **Another config folder.** Run the command with the same `CLAUDE_CONFIG_DIR` as the session.
+- **Another config folder.** A run reads only the one it runs under (`CLAUDE_CONFIG_DIR`). Their records land in the same place, and `--by config` tells them apart.
+- **Logs deleted before they were recorded.** A session that nobody recorded for about 30 days is lost.
+- **A compaction with no request after it** isn't counted in `cg usage`.
 - **A `set-context` after some shell arithmetic.** In the same command, a shift such as `let x=1<<2`, or one in arithmetic over several lines, reads as the start of a here-document and hides the call.
 - **A `set-context` for another session.** A call with another session's `--session-id` counts for the session that ran it.
 - **Other agents.** Only Claude Code's logs are read.
