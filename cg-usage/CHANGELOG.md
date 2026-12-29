@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- **Added:** a `CLAUDE.md` section: at the end of a session, `/wrap` included, the agent runs `cg usage session` and puts its lines in the summary. It captures a draft insight only when there is a finding.
+- **Added:** the note `notes/session-usage.md`: what the figures mean, and what usually helps for each finding.
+
 ## 0.2.0
 
 - **Added:** a record of what the workspace's sessions used, which stays when Claude Code deletes its logs: one line of numbers per request, never text from a session, on this machine and outside the repository.

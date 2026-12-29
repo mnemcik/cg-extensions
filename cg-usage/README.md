@@ -6,8 +6,6 @@ A Consigliere extension that shows what Claude Code sessions used, and where the
 
 A session's status line shows a live cost and context, but nothing says what they were spent on: a cache rewritten after a long pause, a context that is read again and again, short wakes, or long text. The numbers are in Claude Code's own logs, where nobody reads them by hand, and which it deletes after about 30 days. So nobody can say which project, role or habit costs the most, or whether a change helped.
 
-Lines at the end of a session, `/wrap` included, come in the next version ([#97](https://github.com/mnemcik/cg-extensions/issues/97)).
-
 ## Usage
 
 ```sh
@@ -67,6 +65,10 @@ A **finding** is named when it is at least 15% of the session's cost and at leas
 
 A `note:` line names a model that isn't in the price table (its tokens are shown, and the total leaves it out), and says how many logs or lines couldn't be read.
 
+### At the end of a session
+
+The extension adds a short section to the workspace's `CLAUDE.md`: at the end of a session, `/wrap` included, the agent runs `cg usage session`, puts its lines in the summary, and captures a draft insight only when there is a finding. The note `notes/session-usage.md` explains the figures and what usually helps for each finding. The wrap skill itself isn't changed.
+
 ## Mechanism
 
 `bin/cg-usage` (Python, standard library only) reads a session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It never changes the logs and uses no network. `cg usage session` writes nothing. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters, except for the config folder's path. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links that are there when the command starts aren't followed.
@@ -91,6 +93,8 @@ If the record can't be written (in a sandbox, for example), or while another run
 | Contribution | What |
 |---|---|
 | `commands` | `cg usage`, `cg usage session`, `cg usage collect` (`bin/cg-usage`) |
+| `claude-md-sections` | `session-usage`: the figures at the end of a session |
+| `notes` | `notes/session-usage.md` |
 | `hooks` | SessionStart (`startup`): `hooks/usage-collect.sh` starts `cg usage collect --due` in the background |
 
 ## What it can't see
