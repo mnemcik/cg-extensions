@@ -882,9 +882,19 @@ class Collect(Recorded):
         self.write(Log().user().request("m1", inp=1), sid="zz-first")
         copy = self.write(Log().user().request("m1", inp=1), sid="aa-second")
         os.utime(os.path.join(self.project, "zz-first.jsonl"), (1000, 1000))
+        self.write(Log().user(), sid="empty")
         self.usage("collect")
         self.assertEqual(set(self.files()), {"zz-first"})
         self.assertTrue(os.path.exists(copy))
+        self.assertIn("3 sessions with logs, 0 new or changed", self.usage("collect"))
+        path = os.path.join(self.folder(), "zz-first.jsonl.gz")
+        os.rename(path, path + ".away")
+        with open(path, "wb") as f:
+            f.write(b"damaged")
+        self.usage("collect")
+        os.rename(path + ".away", path)
+        self.usage("collect")
+        self.assertEqual(set(self.files()), {"zz-first"})
 
     def test_resumed_while_a_subagent_works_on(self):  # K6
         second = self.resumed(hours=1)
@@ -934,10 +944,12 @@ class Collect(Recorded):
 
     def test_subagent_logs_left_in_another_folder(self):
         self.write(Log().request("s1", inp=1), agent="agent-a", kind="x")
-        self.project = os.path.join(self.config, "projects", "-moved")
+        self.project = os.path.join(self.config, "projects", "-z-moved")
         os.makedirs(self.project)
         self.write(Log().user().request("m1", inp=1))
         self.assertEqual((self.report()["requests"], json.loads(self.usage("session", SID, "--json"))["requests"]), (2, 2))
+        self.write(Log().request("s1", inp=500), agent="agent-a", kind="x")  # the log next to the main one is newer
+        self.assertEqual((self.report()["tokens"]["input"], json.loads(self.usage("session", SID, "--json"))["tokens"]["input"]), (501, 501))
 
     def test_which_sessions_belong(self):  # [10]
         known, other = self.linked_worktree(os.path.join(self.home, "elsewhere")), os.path.join(self.home, "ws--other")
@@ -959,6 +971,20 @@ class Collect(Recorded):
         self.settings({"worktree": {"prefix": "/x\ud800y"}})
         self.assertIn("1 session with logs", self.usage("collect"))
         self.assertEqual(set(self.files()), {SID})
+
+    def test_odd_paths_in_git_files(self):
+        self.write(Log().user().request("m1", inp=1))
+        self.write(Log().user().request("n1", inp=1), sid="other", cwd=self.home + "/ws--x")
+        self.write(Log().user().request("o1", inp=1), sid="cut", cwd=self.home + "/far")
+        os.mkdir(self.home + "/ws--x")
+        with open(self.home + "/ws--x/.git", "w", encoding="utf-8") as f:
+            f.write("gitdir: /a\0b\n")
+        for name, text in (("a", "/a\0b/.git\n"), ("b", self.home + "/far/\u2028x/.git\n"), ("c", "\n")):
+            os.makedirs(os.path.join(self.ws, ".git", "worktrees", name))
+            with open(os.path.join(self.ws, ".git", "worktrees", name, "gitdir"), "w", encoding="utf-8") as f:
+                f.write(text)
+        self.usage("collect")
+        self.assertEqual(set(self.files()), {SID, "other"})
 
     def test_settings_that_are_no_plain_file(self):
         self.write(Log().user().request("m1", inp=1))

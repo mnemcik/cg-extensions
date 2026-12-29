@@ -653,6 +653,8 @@ def agent_type(log):
 def load_session(session_id, config, main, folders):
     """A session from its main log (None: only the subagents' logs, from these folders). Raises OSError when the main log can't be opened."""
     session = Session(session_id, config)
+    # The subagents' logs next to the main log come first: of two logs with the same request, the first one counts.
+    folders = sorted(folders, key=lambda folder: main is None or folder != os.path.join(main[:-len(".jsonl")], "subagents"))
     if main is not None and not session.read_log(main):
         raise FileNotFoundError(main)
 
@@ -974,8 +976,9 @@ def small_file(path):
 
 
 def first_line(path):
-    """The first line of a small file of git's, or None."""
-    return ((small_file(path) or "").splitlines() or [None])[0]
+    """The first line of a small file of git's, or None. It holds a path, so one that can't be a path is none."""
+    line = (small_file(path) or "").split("\n", 1)[0].rstrip("\r")
+    return line if line and usable_path(line) else None
 
 
 def usable_path(text):
@@ -1230,7 +1233,7 @@ class State:
         self.path, self.config = path, config
         self.attempt = self.complete = None
         self.others = self.unread = 0   # sessions that aren't the workspace's, main logs that can't be opened
-        self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines]
+        self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines, has it a file in the record?]
         try:
             f = open_log(path)
             if f is None:
@@ -1242,8 +1245,10 @@ class State:
             times = [None if saved[k] is None else float(typed(saved[k], (int, float))) for k in ("attempt", "complete")]
             counts = [typed(saved[k], int, optional=False) for k in ("others", "unread")]
             sessions = typed(saved["sessions"], dict, optional=False)
-            for signature, logs, lines in sessions.values():
-                typed(signature, str, optional=False), typed(logs, int, optional=False), typed(lines, int, optional=False)
+            for values in sessions.values():
+                for value, kind in zip(values, (str, int, int, bool)):
+                    typed(value, kind, optional=False)
+                _, _, _, _ = values
             for when in times:
                 moment(when)
             self.config = config or typed(saved["config"], str, optional=False)
@@ -1399,7 +1404,8 @@ def collect_locked(workspace, config):
         mark = signature(main, places)
         done = state.sessions.get(session_id)
         there = os.path.lexists(file_of(session_id))
-        if done and done[0] == mark and there and not done[1]:  # a deleted file comes back, and a log that couldn't be opened is tried again
+        # A log that couldn't be opened is tried again, and a file that is gone is written again.
+        if done and done[0] == mark and not done[1] and there == done[3]:
             sessions[session_id] = done
             continue
         known = done is not None or there
@@ -1419,7 +1425,7 @@ def collect_locked(workspace, config):
                 unread += closed
                 continue
             session = load_session(session_id, config, None, places)
-        sessions[session_id] = [mark, session.unread_logs + closed, session.unread_lines]
+        sessions[session_id] = [mark, session.unread_logs + closed, session.unread_lines, there]
         changed.append(Changed(session, main is not None, written))
 
     # Which other file holds a request that is about to be written?
@@ -1445,6 +1451,7 @@ def collect_locked(workspace, config):
         new_head, lines = session.merged(head, recorded, elsewhere)
         if lines and (new_head != head or lines != list(recorded.values())):
             write_file(path, gzip.compress(b"".join(dumps(line) + b"\n" for line in (new_head, *lines)), mtime=0))
+        sessions[session.id][3] = bool(lines)
         for line in lines:
             holder[line["id"]] = session.id
     state.sessions, state.others, state.unread, state.complete = sessions, others, unread, time.time()
