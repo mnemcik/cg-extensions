@@ -924,6 +924,73 @@ class Collect(Recorded):
         self.assertEqual((head["name"], [line.get("first", False) for line in lines]), ("old", [True, False, False]))
         self.assertTrue(all(line["gap"] > 0 for line in lines[1:]))
 
+    def test_a_lost_log_that_held_no_whole_request(self):  # K4
+        """It is noticed by its size in the state, also in later runs: nothing of what was recorded gets less."""
+        thinking = Log().user().request("m0", inp=1).request("m1", [{"type": "thinking"}], usage={"input_tokens": 1, "output_tokens": 9})
+        rest = Log()
+        rest.now = thinking.now
+        rest.request("m1", [{"type": "text", "text": "b" * 50}], usage={"input_tokens": 1, "output_tokens": 90}).request("m2", inp=1)
+        first = Log().user().request("m1", [{"type": "text", "text": "a" * 100}], out=1)
+        last = Log()
+        last.now = first.now
+        last.request("m1", [{"type": "text", "text": "b" * 50}], out=500)
+        question = Log().user().request("m1", inp=1)
+        compacted = Log()
+        compacted.now = question.now
+        compacted.add(type="custom-title", customTitle="kept").add(type="system", subtype="compact_boundary")
+        question.wait(hours=2).request("m2", w1=50_000)
+        for old, new, gone in ((first, last, 1), (question, compacted, 1), (thinking, rest, 0)):
+            shutil.rmtree(self.state, ignore_errors=True)
+            shutil.rmtree(os.path.join(self.config, "projects"))
+            self.project = os.path.join(self.config, "projects", "-ws")
+            os.makedirs(self.project)
+            path = self.write(old)
+            os.utime(path, (1000, 1000))
+            self.second_folder()
+            other = self.write(new)
+            self.usage("collect")
+            before = self.lines()
+            left, log = ((path, old), (other, new))[1 - gone]
+            os.unlink((path, other)[gone])
+            self.usage("collect")
+            self.assertEqual(self.lines(), before)
+            self.project = os.path.dirname(left)
+            self.write(log.wait(hours=1).request("m9", inp=1))
+            self.usage("collect")
+            head, *lines = self.lines()
+            self.assertEqual((head, lines[-1]["id"]), (before[0], cg_usage.short_hash("m9")))
+            self.assertEqual([dict(line, turn_requests=0) for line in lines[:-1]], [dict(line, turn_requests=0) for line in before[1:]])
+
+    def test_a_log_that_fails_halfway(self):
+        path, new = self.two_logs()
+        real = cg_usage.open_log
+
+        class Failing(io.BytesIO):
+            def __next__(self):
+                line = super().__next__()
+                if b'"m2"' in line:
+                    raise OSError(5, "Input/output error")
+                return line
+
+        def fake(name):
+            if name != path:
+                return real(name)
+            with open(name, "rb") as f:
+                return Failing(f.read())
+        with unittest.mock.patch.object(cg_usage, "open_log", fake):
+            session = cg_usage.load_session(SID, "/c", [path], [])
+            self.assertEqual((session.main_read, session.unread_logs, session.unread_mains), (False, 1, 1))
+            session = cg_usage.load_session(SID, "/c", [path, self.write(new)], [])
+            self.assertEqual((session.main_read, session.unread_logs, session.unread_mains), (True, 1, 1))
+
+    def test_a_copy_of_a_file_holds_no_requests(self):  # K6
+        self.write(Log().user().request("m1", inp=1).request("m2", inp=1))
+        self.usage("collect")
+        path = os.path.join(self.folder(), SID + ".jsonl.gz")
+        os.rename(path, os.path.join(self.folder(), "old-" + SID + ".jsonl.gz"))
+        shown = self.report()
+        self.assertEqual((shown["requests"], shown["unread_record_files"]), (2, ["old-" + SID + ".jsonl.gz"]))
+
     def test_the_counts_of_a_split_request_stay(self):  # K4
         for gone in (0, 1):
             shutil.rmtree(self.state, ignore_errors=True)
@@ -1099,10 +1166,47 @@ class Collect(Recorded):
         self.assertEqual(os.listdir(away), [])
         os.unlink(upper)
         os.chmod(self.state, 0o777)
-        self.assertIn("every user can replace folders in", self.usage("collect", code=1))
+        self.assertIn("another user can replace folders in", self.usage("collect", code=1))
         self.assertEqual(os.listdir(self.state), [])
         os.chmod(self.state, 0o1777)
         self.usage("collect")
+
+    def test_the_folders_above_the_record(self):  # K3
+        above = os.path.join(self.home, "above")
+        place = os.path.join(above, "state")
+        os.makedirs(place)
+        for mode, accepted in ((0o777, False), (0o1777, True), (0o775, True), (0o755, True)):
+            os.chmod(above, mode)
+            if accepted:
+                self.assertTrue(cg_usage.check_place(place))
+            else:
+                self.assertRaisesRegex(cg_usage.Failure, "another user can replace", cg_usage.check_place, place)
+        self.assertFalse(cg_usage.check_place(os.path.join(place, "missing")))
+        real = os.stat
+
+        def owned_by(uid):
+            def fake(path, *args, **more):
+                info = real(path, *args, **more)
+                return os.stat_result(info[:4] + (uid,) + info[5:]) if path == os.path.realpath(above) else info
+            return fake
+        for uid, accepted in ((os.getuid() + 1, False), (0, True), (cg_usage.NOBODY, True)):
+            with unittest.mock.patch.object(os, "stat", owned_by(uid)):
+                if accepted:
+                    self.assertTrue(cg_usage.check_place(place))
+                else:
+                    self.assertRaisesRegex(cg_usage.Failure, "another user can replace", cg_usage.check_place, place)
+
+    def test_another_users_lock(self):
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        real, lock = os.fstat, os.stat(os.path.join(self.folder(), "lock"))
+
+        def fake(fd):
+            info = real(fd)
+            return os.stat_result(info[:4] + (info.st_uid + 1,) + info[5:]) if os.path.samestat(info, lock) else info
+        with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=self.state, CLAUDE_CONFIG_DIR=self.config), \
+                unittest.mock.patch.object(os, "fstat", fake), self.assertRaisesRegex(cg_usage.Failure, "`lock` belongs to another user"):
+            cg_usage.collect(cg_usage.Workspace())
 
     def test_due_looks_at_the_folders_first(self):  # K7
         self.write(Log().user().request("m1", inp=1))

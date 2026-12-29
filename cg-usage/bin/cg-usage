@@ -449,7 +449,7 @@ class Session:
         self.name = self.role = self.item = None
         self.requests = []       # in the order of the logs, the main one first
         self.compactions = 0
-        self.unread_logs = self.unread_lines = 0
+        self.unread_logs = self.unread_mains = self.unread_lines = 0
         self._by_id = {}
         self._early = {}         # (log, message id) -> what lines without tokens had, until a line with tokens comes
         self._log = 0            # which log is being read: 0 for the main ones, which count as one
@@ -463,7 +463,7 @@ class Session:
         self._previous_end = None
 
     def read_mains(self, paths):
-        """Reads the main logs as one, in the order of their lines' times. False when none of them could be opened."""
+        """Reads the main logs as one, in the order of their lines' times. False when none of them could be read."""
         logs = []
         for path in paths:
             try:
@@ -472,16 +472,19 @@ class Session:
                 pass  # deleted since the folder was listed
             except OSError:
                 self.unread_logs += 1
+                self.unread_mains += 1
         logs = [log for log in logs if log is not None]
+        failed = []
         try:
-            entries = [self._parsed(log) for log in logs]
+            entries = [self._parsed(log, failed) for log in logs]
             # A session can go back to an earlier log, so the order of the files doesn't give that of the requests.
             self._read(entries[0] if len(entries) == 1 else
                        (entry for _, entry in heapq.merge(*map(with_times, entries), key=lambda pair: pair[0])), None)
         finally:
             for log in logs:
                 log.close()
-        return bool(logs)
+        self.unread_mains += len(failed)
+        return len(failed) < len(logs)
 
     def read_subagent(self, path, agent):
         try:
@@ -494,10 +497,10 @@ class Session:
         if log is not None:
             self._log += 1
             with log:
-                self._read(self._parsed(log), agent)
+                self._read(self._parsed(log, []), agent)
 
-    def _parsed(self, log):
-        """The log's lines as dicts; None for one that is none."""
+    def _parsed(self, log, failed):
+        """The log's lines as dicts; None for one that is none. A log that can't be read to its end is added to failed."""
         try:
             for line in log:
                 if line.strip():
@@ -508,6 +511,7 @@ class Session:
                     yield entry
         except OSError:
             self.unread_logs += 1
+            failed.append(log)
 
     def _read(self, entries, agent):
         seen = set()
@@ -1173,6 +1177,7 @@ def short_hash(text):
 
 SCHEMA = 1
 MAX_NAMED = 5
+NOBODY = 65534  # whom root's folders seem to belong to in a Linux sandbox that maps only this user
 DAY, HOUR = 86_400, 3600
 STORED_ID_RE = re.compile(rb'^\{"id":"([0-9a-f]{16})"', re.M)
 COUNTS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "thinking", "text_chars", "tool_chars")
@@ -1241,6 +1246,14 @@ def record_bytes(path):
         raise Unreadable from None
 
 
+def is_foreign_copy(path, data):
+    """Does the file name another session than its first line, as a copy of a session's file does?"""
+    try:
+        return json.loads(data.split(b"\n", 1)[0])["session"] + ".jsonl.gz" != os.path.basename(path)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
 def check_head(head):
     if typed(head, dict, optional=False).get("schema") != SCHEMA:
         raise Malformed
@@ -1301,6 +1314,27 @@ def make_folders(path):
                 raise
 
 
+def check_place(place):
+    """Refuses a place where another user could replace the record's folder, in any folder up to the root. False when it doesn't exist.
+
+    Each has to belong to this user or to root, and must not let every user write, except with the sticky bit, as in /tmp. One
+    that a group can write to is accepted, since some systems create a user's own folders like that.
+    """
+    folder = os.path.realpath(place)
+    try:
+        while True:
+            info = os.stat(folder)
+            if info.st_uid not in (os.geteuid(), 0, NOBODY) or info.st_mode & 0o002 and not info.st_mode & stat.S_ISVTX:
+                raise Failure("won't use the record: another user can replace folders in " + clean(folder))
+            if folder == os.path.dirname(folder):
+                return True
+            folder = os.path.dirname(folder)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise Failure("won't use the record: {} can't be checked: {}".format(clean(folder), error.strerror)) from None
+
+
 def check_folders(workspace, purpose):
     """Refuses a record whose folder, or the one above it, is a link, another user's, or can't be checked or closed to others (K3).
 
@@ -1314,14 +1348,8 @@ def check_folders(workspace, purpose):
     place = os.path.dirname(upper)
     if purpose == "write":
         make_folders(place)
-    try:
-        info = os.stat(place)
-        if info.st_mode & 0o002 and not info.st_mode & stat.S_ISVTX:
-            raise Failure("won't use the record: every user can replace folders in " + clean(place))
-    except FileNotFoundError:
+    if not check_place(place):
         return True
-    except OSError as error:
-        raise Failure("won't use the record: {} can't be checked: {}".format(clean(place), error.strerror)) from None
     for folder in (upper, workspace.record):
         if purpose == "write":
             try:
@@ -1381,7 +1409,7 @@ class State:
         self.path, self.config = path, config
         self.attempt = self.complete = None
         self.others = self.unread = 0   # sessions that aren't the workspace's, main logs that can't be opened
-        self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines, has it a file in the record?]
+        self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines, has it a file in the record?, its main logs' sizes]
         try:
             f = open_own(path)
             if f is None:
@@ -1394,9 +1422,11 @@ class State:
             counts = [typed(saved[k], int, optional=False) for k in ("others", "unread")]
             sessions = typed(saved["sessions"], dict, optional=False)
             for values in sessions.values():
-                for value, kind in zip(values, (str, int, int, bool)):
+                for value, kind in zip(values, (str, int, int, bool, dict)):
                     typed(value, kind, optional=False)
-                _, _, _, _ = values
+                _, _, _, _, sizes = values
+                for value in sizes.values():
+                    typed(value, int, optional=False)
             for when in times:
                 moment(when)
             self.config = config or typed(saved["config"], str, optional=False)
@@ -1448,6 +1478,20 @@ def all_logs(config):
     return {k: sorted(v) for k, v in mains.items()}, {k: sorted(v) for k, v in folders.items()}, unread
 
 
+def main_sizes(mains, known):
+    """(the largest size that each main log ever had, is one of them gone or shorter now?), by a hash of its path.
+
+    A log that is gone stays in the list, since what is left never says again what it said.
+    """
+    now = {}
+    for path in mains:
+        try:
+            now[short_hash(path)] = os.lstat(path).st_size
+        except OSError:
+            pass  # deleted since the folder was listed
+    return {**known, **{k: max(v, known.get(k, 0)) for k, v in now.items()}}, any(now.get(k, 0) < v for k, v in known.items())
+
+
 def signature(mains, folders):
     """Changes when a log of the session, or the file with a subagent's type, does."""
     paths = list(mains)
@@ -1465,37 +1509,45 @@ def signature(mains, folders):
 
 
 def start_folder(mains):
-    """The folder a session started in: the first one its logs name. Raises OSError when none names one and one can't be opened."""
+    """The folder a session started in: the first one its logs name. Raises OSError when none names one and one can't be read."""
     failed, found = None, []
     for path in mains:
         try:
-            log = open_log(path)
+            named = first_folder(path)
         except FileNotFoundError:
             continue
         except OSError as error:
             failed = error
             continue
-        if log is not None:
-            with log:
-                for line in log:
-                    if b'"cwd"' in line:
-                        try:
-                            entry = json.loads(line)
-                            folder = entry.get("cwd")
-                        except (ValueError, AttributeError, RecursionError):
-                            continue
-                        if usable_path(folder) and os.path.isabs(folder):
-                            found.append((time_of(entry) or 0, len(found), folder))
-                            break
+        if named:
+            found.append(named)
     if failed and not found:
         raise failed
-    return min(found)[2] if found else None
+    return min(found, key=lambda named: named[0])[1] if found else None
+
+
+def first_folder(path):
+    """(time, folder) of the first line that names one, or None."""
+    log = open_log(path)
+    if log is not None:
+        with log:
+            for line in log:
+                if b'"cwd"' in line:
+                    try:
+                        entry = json.loads(line)
+                        folder = entry.get("cwd")
+                    except (ValueError, AttributeError, RecursionError):
+                        continue
+                    if usable_path(folder) and os.path.isabs(folder):
+                        return time_of(entry) or 0, folder
+    return None
 
 
 class Changed:
     """A session whose logs are new or have changed, as the lines to be stored."""
 
-    def __init__(self, session, written):
+    def __init__(self, session, written, lost):
+        self.lost = lost  # is a main log gone, shorter or unread?
         self.id, self.has_main, self.first_call = session.id, session.main_read, session.first_call()
         self.head = {"schema": SCHEMA, "session": session.id, "name": session.name, "role": session.role, "item": session.item,
                      "config": clean(session.config)}
@@ -1510,13 +1562,14 @@ class Changed:
         lines = {key: dict(line) for key, line in recorded.items()}
         by_time = sorted(recorded.values(), key=lambda line: line["time"])
         times = [line["time"] for line in by_time]
-        # Some of the main logs can be gone, or one was replaced by a shorter one: then the logs don't say all that the record does.
+        # When a main log is gone or was replaced, the logs don't say all that the record does. Without the state of the last run,
+        # that shows only where a recorded request is missing or its turn comes earlier.
         ids = {line["id"] for line in self.lines}
         before = [line for line in by_time if "agent" not in line]
         before_times = [line["time"] for line in before]
         # A turn of the logs that has a recorded request is that request's turn; the others come after all recorded ones.
         turns = {line["turn"]: recorded[line["id"]]["turn"] for line in self.lines if "turn" in line and "turn" in recorded.get(line["id"], {})}
-        partly = self.has_main and (any(line["id"] not in ids for line in before) or any(now < then for now, then in turns.items()))
+        partly = self.has_main and (self.lost or any(line["id"] not in ids for line in before) or any(now < then for now, then in turns.items()))
         after = max((line.get("turn", 0) for line in before), default=0) + 1
         for line in self.lines:
             old = recorded.get(line["id"])
@@ -1558,6 +1611,9 @@ class Changed:
             line.update((key, old[key]) for key in keys if key in old)
             line["time"] = min(line["time"], old["time"])
             line.update((key, max(line.get(key) or 0, old[key])) for key in COUNTS if old.get(key))
+            line.pop("undivided", None)
+            if old.get("undivided") and not line.get("thinking"):
+                line["undivided"] = True
         elif "turn" in line:
             k = bisect.bisect_left(before, line["time"])
             if k and line["time"] - before[k - 1] < line.get("gap", math.inf):
@@ -1574,6 +1630,8 @@ def collect(workspace, only_due=False):
         check_folders(workspace, "write")
         lock = os.open(os.path.join(workspace.record, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
+            if os.fstat(lock).st_uid != os.geteuid():
+                raise Failure("won't use the record: its file `lock` belongs to another user; delete it")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -1620,16 +1678,20 @@ def collect_locked(workspace, config):
             if not ours:
                 others += 1
                 continue
+        sizes, lost = main_sizes(logs, done[4] if done else {})
         session = load_session(session_id, config, logs, places)
-        sessions[session_id] = [mark, session.unread_logs, session.unread_lines, there]
-        changed.append(Changed(session, mains[session_id][-1][0] if logs else 0))
+        sessions[session_id] = [mark, session.unread_logs, session.unread_lines, there, sizes]
+        changed.append(Changed(session, mains[session_id][-1][0] if logs else 0, lost or session.unread_mains > 0))
 
     # Which other file holds a request that is about to be written?
     wanted = {line["id"].encode() for session in changed for line in session.lines}
     holder = {}
     for path in record_files(workspace, ".jsonl.gz") if wanted else []:
         try:
-            for found in STORED_ID_RE.findall(record_bytes(path)):
+            data = record_bytes(path)
+            if is_foreign_copy(path, data):
+                continue
+            for found in STORED_ID_RE.findall(data):
                 if found in wanted:
                     holder[found.decode()] = os.path.basename(path)[:-len(".jsonl.gz")]
         except Unreadable:
