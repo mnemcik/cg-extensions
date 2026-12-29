@@ -13,6 +13,7 @@ import bisect
 import errno
 import fcntl
 import gzip
+import heapq
 import hashlib
 import json
 import math
@@ -359,6 +360,30 @@ def seconds(value):
         raise Malformed from None
 
 
+def time_of(entry):
+    try:
+        return seconds(entry.get("timestamp"))
+    except (Malformed, AttributeError):
+        return None
+
+
+def with_times(entries):
+    """(time, line) of a log's lines, never going back. A line without a time has that of the one before it, or of the first that has one."""
+    latest, waiting = None, []
+    for entry in entries:
+        when = time_of(entry)
+        if latest is None and when is None:
+            waiting.append(entry)
+            continue
+        latest = when if latest is None else max(latest, when or 0)
+        for early in waiting:
+            yield latest, early
+        waiting = []
+        yield latest, entry
+    for early in waiting:
+        yield 0, early
+
+
 def blocks(message):
     """The parts of a message; text on its own is one part."""
     content = message.get("content")
@@ -426,9 +451,8 @@ class Session:
         self.compactions = 0
         self.unread_logs = self.unread_lines = 0
         self._by_id = {}
-        self._main_lines = set()  # the ids of the main logs' lines, since a newer log can start with a copy of an older one
         self._early = {}         # (log, message id) -> what lines without tokens had, until a line with tokens comes
-        self._log = self._logs = 0  # which log is being read, and how many subagents' logs there were
+        self._log = 0            # which log is being read: 0 for the main ones, which count as one
         self._custom_title = self._agent_name = None
         self._calls = []         # (time, project, area) of each set-context that succeeded
         self._pending = {}       # tool call id -> (time, calls), until its result
@@ -438,30 +462,66 @@ class Session:
         self._compacted = False
         self._previous_end = None
 
-    def read_log(self, path, agent=None):
-        """Reads one log; agent is a subagent's type, None for the main log. False when it is no regular file."""
-        log = open_log(path)
-        if log is None:
-            return False
-        if agent is None:
-            self._log, seen = 0, self._main_lines  # the main logs count as one
-        else:
-            self._logs += 1
-            self._log, seen = self._logs, set()
-        with log:
+    def read_mains(self, paths):
+        """Reads the main logs as one, in the order of their lines' times. False when none of them could be opened."""
+        logs = []
+        for path in paths:
+            try:
+                logs.append(open_log(path))
+            except FileNotFoundError:
+                pass  # deleted since the folder was listed
+            except OSError:
+                self.unread_logs += 1
+        logs = [log for log in logs if log is not None]
+        try:
+            entries = [self._parsed(log) for log in logs]
+            # A session can go back to an earlier log, so the order of the files doesn't give that of the requests.
+            self._read(entries[0] if len(entries) == 1 else
+                       (entry for _, entry in heapq.merge(*map(with_times, entries), key=lambda pair: pair[0])), None)
+        finally:
+            for log in logs:
+                log.close()
+        return bool(logs)
+
+    def read_subagent(self, path, agent):
+        try:
+            log = open_log(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.unread_logs += 1
+            return
+        if log is not None:
+            self._log += 1
+            with log:
+                self._read(self._parsed(log), agent)
+
+    def _parsed(self, log):
+        """The log's lines as dicts; None for one that is none."""
+        try:
             for line in log:
-                if not line.strip():
-                    continue
-                try:
-                    entry = typed(json.loads(line), dict, optional=False)
-                    uid = typed(entry.get("uuid"), str)
-                    if uid is not None and uid in seen:
-                        continue  # the same line again
-                    self._entry(entry, agent)
-                    seen.add(uid)
-                except (ValueError, RecursionError, Malformed):
-                    self.unread_lines += 1
-        return True
+                if line.strip():
+                    try:
+                        entry = typed(json.loads(line), dict, optional=False)
+                    except (ValueError, RecursionError, Malformed):
+                        entry = None
+                    yield entry
+        except OSError:
+            self.unread_logs += 1
+
+    def _read(self, entries, agent):
+        seen = set()
+        for entry in entries:
+            try:
+                uid = typed((entry or {}).get("uuid"), str)
+                if uid is not None and uid in seen:
+                    continue  # the same line again, also from a log that starts with a copy of another one
+                if entry is None:
+                    raise Malformed
+                self._entry(entry, agent)
+                seen.add(uid)
+            except (ValueError, RecursionError, Malformed):
+                self.unread_lines += 1
 
     def first_call(self):
         """When the first set-context was run; a request up to then takes its project from it only for want of an earlier one."""
@@ -668,23 +728,14 @@ def load_session(session_id, config, mains, folders):
     """
     session = Session(session_id, config)
 
-    def read(log, agent=None):
-        try:
-            return session.read_log(log, agent)
-        except FileNotFoundError:
-            return False  # deleted since the folder was listed
-        except OSError:
-            session.unread_logs += 1
-            return False
-
     def unread():
         session.unread_logs += 1
-    session.main_read = any([read(log) for log in mains])
+    session.main_read = session.read_mains(mains)
     # The subagents' logs next to the newest main log come first: of two logs with the same request, the first one counts.
     newest = os.path.join(mains[-1][:-len(".jsonl")], "subagents") if mains else None
     for folder in sorted(folders, key=lambda folder: folder != newest):
         for log in subagent_logs(folder, unread):
-            read(log, agent_type(log))
+            session.read_subagent(log, agent_type(log))
     session.finish()
     return session
 
@@ -1181,7 +1232,7 @@ def check_line(line):
 
 def record_bytes(path):
     try:
-        f = open_log(path)
+        f = open_own(path)
         if f is None:
             raise Unreadable
         with f, gzip.GzipFile(fileobj=f) as unpacked:
@@ -1205,6 +1256,8 @@ def read_record(path, since=None):
     lines = record_bytes(path).splitlines()
     try:
         head = check_head(json.loads(lines[0] if lines else b""))
+        if head["session"] + ".jsonl.gz" != os.path.basename(path) or not ID_RE.fullmatch(head["session"]):
+            raise Malformed
         # The lines are in the order of their times, so the last one tells whether the others matter.
         if since and lines[1:] and local_day(check_line(json.loads(lines[-1]))["time"]) < since:
             return head, {}
@@ -1248,30 +1301,61 @@ def make_folders(path):
                 raise
 
 
-def check_folders(workspace, reading=False):
-    """Closes the record's folder, and the one above it, to other users; refuses a link, another user's, and what can't be checked or closed (K3).
+def check_folders(workspace, purpose):
+    """Refuses a record whose folder, or the one above it, is a link, another user's, or can't be checked or closed to others (K3).
 
     Nothing is written to a refused record, and nothing from it is shown. The upper folder comes first: once it is closed,
-    nobody else can swap the one below it. reading: a folder that others can only read is left as it is, since this may be a
-    sandbox that allows no changes.
+    nobody else can swap the one below it. purpose:
+    - "write": missing folders are created, and other users' rights are taken away.
+    - "read": a folder that others can only read is left as it is, since this may be a sandbox that allows no changes.
+    - "look": nothing is changed. False when others could have written there.
     """
-    for folder in (os.path.dirname(workspace.record), workspace.record):
+    upper = os.path.dirname(workspace.record)
+    place = os.path.dirname(upper)
+    if purpose == "write":
+        make_folders(place)
+    try:
+        info = os.stat(place)
+        if info.st_mode & 0o002 and not info.st_mode & stat.S_ISVTX:
+            raise Failure("won't use the record: every user can replace folders in " + clean(place))
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        raise Failure("won't use the record: {} can't be checked: {}".format(clean(place), error.strerror)) from None
+    for folder in (upper, workspace.record):
+        if purpose == "write":
+            try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass
         try:
             fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 info = os.fstat(fd)
                 if info.st_uid != os.geteuid():
                     raise Failure("won't use the record: {} belongs to another user".format(clean(folder)))
-                if info.st_mode & (0o022 if reading else 0o077):
+                if info.st_mode & (0o077 if purpose == "write" else 0o022):
+                    if purpose == "look":
+                        return False
                     os.fchmod(fd, 0o700)
             finally:
                 os.close(fd)
         except FileNotFoundError:
-            return
+            return True
         except OSError as error:
             reason = "is a link or no folder" if error.errno in (errno.ELOOP, errno.ENOTDIR) else \
                 "can't be checked and closed to other users: {}".format(error.strerror)
             raise Failure("won't use the record: {} {}".format(clean(folder), reason)) from None
+    return True
+
+
+def open_own(path):
+    """A file of the record, or None when it is a link, no regular file or another user's."""
+    f = open_log(path)
+    if f is not None and os.fstat(f.fileno()).st_uid != os.geteuid():
+        f.close()
+        return None
+    return f
 
 
 def record_files(workspace, ending):
@@ -1299,7 +1383,7 @@ class State:
         self.others = self.unread = 0   # sessions that aren't the workspace's, main logs that can't be opened
         self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines, has it a file in the record?]
         try:
-            f = open_log(path)
+            f = open_own(path)
             if f is None:
                 return
             with f:
@@ -1381,8 +1465,8 @@ def signature(mains, folders):
 
 
 def start_folder(mains):
-    """The folder a session started in: the first one its oldest log names. Raises OSError when no log names one and one can't be opened."""
-    failed = None
+    """The folder a session started in: the first one its logs name. Raises OSError when none names one and one can't be opened."""
+    failed, found = None, []
     for path in mains:
         try:
             log = open_log(path)
@@ -1396,14 +1480,16 @@ def start_folder(mains):
                 for line in log:
                     if b'"cwd"' in line:
                         try:
-                            folder = json.loads(line).get("cwd")
+                            entry = json.loads(line)
+                            folder = entry.get("cwd")
                         except (ValueError, AttributeError, RecursionError):
                             continue
                         if usable_path(folder) and os.path.isabs(folder):
-                            return folder
-    if failed:
+                            found.append((time_of(entry) or 0, len(found), folder))
+                            break
+    if failed and not found:
         raise failed
-    return None
+    return min(found)[2] if found else None
 
 
 class Changed:
@@ -1427,6 +1513,7 @@ class Changed:
         # Some of the main logs can be gone, or one was replaced by a shorter one: then the logs don't say all that the record does.
         ids = {line["id"] for line in self.lines}
         before = [line for line in by_time if "agent" not in line]
+        before_times = [line["time"] for line in before]
         # A turn of the logs that has a recorded request is that request's turn; the others come after all recorded ones.
         turns = {line["turn"]: recorded[line["id"]]["turn"] for line in self.lines if "turn" in line and "turn" in recorded.get(line["id"], {})}
         partly = self.has_main and (any(line["id"] not in ids for line in before) or any(now < then for now, then in turns.items()))
@@ -1441,7 +1528,7 @@ class Changed:
             if partly:
                 if "turn" in line:
                     line["turn"] = turns.get(line["turn"], after + line["turn"])
-                self._complete(line, old, before)
+                self._complete(line, old, before_times)
             if by_time and not old and (not self.has_main or partly and line["time"] <= self.first_call):
                 k = bisect.bisect_left(times, line["time"])
                 nearest = min(by_time[max(0, k - 1):k + 1], key=lambda other: abs(other["time"] - line["time"]))
@@ -1469,21 +1556,22 @@ class Changed:
             for key in keys:
                 line.pop(key, None)
             line.update((key, old[key]) for key in keys if key in old)
-        elif line.get("first"):
-            earlier = [other["time"] for other in before if other["time"] < line["time"]]
-            if earlier:
-                del line["first"]
-                line["gap"] = round(line["time"] - earlier[-1], 3)
+            line["time"] = min(line["time"], old["time"])
+            line.update((key, max(line.get(key) or 0, old[key])) for key in COUNTS if old.get(key))
+        elif "turn" in line:
+            k = bisect.bisect_left(before, line["time"])
+            if k and line["time"] - before[k - 1] < line.get("gap", math.inf):
+                line.pop("first", None)
+                line["gap"] = round(line["time"] - before[k - 1], 3)
 
 
 def collect(workspace, only_due=False):
     """Brings the record up to date (K4). Returns (state, how many sessions had changed), or None when no run is due."""
     config = config_folder()
-    if only_due and not state_of(workspace, config).due(time.time()):
+    if only_due and check_folders(workspace, "look") and not state_of(workspace, config).due(time.time()):
         return None
     try:
-        make_folders(workspace.record)
-        check_folders(workspace)
+        check_folders(workspace, "write")
         lock = os.open(os.path.join(workspace.record, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             try:
@@ -1696,7 +1784,7 @@ def report_command(args):
     try:
         collect(workspace)
     except Failure as failure:
-        check_folders(workspace, reading=True)
+        check_folders(workspace, "read")
         problem = str(failure)
     heads, requests, unreadable = stored_requests(workspace, since, until)
     states = [State(path) for path in record_files(workspace, ".json")]
@@ -1719,7 +1807,7 @@ def print_report(by, since, until, heads, whole, rows, states):
         return "no price" if figure["unpriced"] and not figure["cost"]["total"] else money(figure["cost"]["total"])
 
     def label(key):
-        name, after = (heads[key]["name"], " ({})".format(key[:8])) if by == "session" and heads[key].get("name") else (key, "")
+        name, after = (heads[key]["name"], " ({})".format(clean(key[:8]))) if by == "session" and heads[key].get("name") else (key, "")
         name = clean(name)
         return (name if len(name) <= MAX_LABEL else name[:MAX_LABEL - 1] + "…") + after
     print("{} to {} · {}".format(since, until, "{} · {}".format(plural(len(heads), "session", "sessions"), cost_text(whole))

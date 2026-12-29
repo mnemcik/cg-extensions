@@ -859,6 +859,89 @@ class Collect(Recorded):
         new.now = old.now
         return path, new.wait(hours=1).user().request("m3", w1=50_000)
 
+    def second_folder(self):
+        self.project = os.path.join(self.config, "projects", "-a")
+        os.makedirs(self.project)
+
+    def test_back_to_an_earlier_log(self):  # K1
+        """The logs are read in the order of their lines' times, so a request's pause is the one before it, whichever log that is in."""
+        first = self.project
+        a = Log().user().set_context("a1", "alpha").request("a2", inp=1)
+        path = self.write(a)
+        self.second_folder()
+        b = Log()
+        b.now = a.now
+        for k in range(30):
+            b.wait(minutes=4).request("b%d" % k, inp=1)
+        other = self.write(b)
+        for recorded_before in (False, True):
+            shutil.rmtree(self.state, ignore_errors=True)
+            self.write(b)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(a.lines) + "\n")
+            if recorded_before:
+                self.usage("collect")
+            back = Log()
+            back.lines, back.now = list(a.lines), b.now
+            back.user().request("a3", w1=50_000)
+            self.project = first
+            self.write(back)
+            self.project = os.path.dirname(other)
+            for gone in (False, True):
+                if gone:
+                    os.unlink(other)
+                self.usage("collect")
+                lines = self.lines()[1:]
+                self.assertEqual((len(lines), [k for k, line in enumerate(lines) if line.get("first")]), (33, [0]))
+                self.assertEqual((lines[-1]["gap"], lines[-1]["project"], lines[-1]["turn"]), (1, "alpha", 1))
+                self.assertTrue(all(0 < line["gap"] < 300 for line in lines[1:]))
+                self.assertEqual(self.report()["idle_rewrites"]["count"], 0)
+                if not gone:
+                    self.assertEqual(json.loads(self.usage("session", SID, "--json"))["idle_rewrites"]["count"], 0)
+
+    def test_the_other_log_goes_before_the_return_is_recorded(self):  # K1, K4
+        a = Log().user().request("a1", inp=1)
+        path, first = self.write(a), self.project
+        self.second_folder()
+        b = Log()
+        b.now = a.now
+        other = self.write(b.wait(hours=2).request("b1", inp=1))
+        self.usage("collect")
+        os.unlink(other)
+        a.now = b.now
+        self.project = first
+        self.assertEqual(self.write(a.request("a2", w1=50_000)), path)
+        self.usage("collect")
+        self.assertEqual([line.get("gap") for line in self.lines()[1:]], [None, 7201, 1])
+
+    def test_an_older_log_that_was_written_last(self):  # K1
+        """Copied or restored without its times, for example."""
+        path, new = self.two_logs()
+        os.utime(self.write(new), (1000, 1000))
+        os.utime(path)
+        self.usage("collect")
+        head, *lines = self.lines()
+        self.assertEqual((head["name"], [line.get("first", False) for line in lines]), ("old", [True, False, False]))
+        self.assertTrue(all(line["gap"] > 0 for line in lines[1:]))
+
+    def test_the_counts_of_a_split_request_stay(self):  # K4
+        for gone in (0, 1):
+            shutil.rmtree(self.state, ignore_errors=True)
+            shutil.rmtree(os.path.join(self.config, "projects"))
+            self.project = os.path.join(self.config, "projects", "-ws")
+            os.makedirs(self.project)
+            old = Log().user().request("m1", inp=1).request("m2", [{"type": "text", "text": "a" * 100}], out=1)
+            path, new = self.two_logs(old)
+            new.lines, new.now = [], old.now
+            new.request("m2", [{"type": "text", "text": "b" * 50}], out=500).request("m3", inp=1)
+            other = self.write(new)
+            self.usage("collect")
+            before = self.lines()
+            os.unlink((path, other)[gone])
+            self.usage("collect")
+            self.assertEqual(self.lines(), before)
+            self.assertEqual((before[2]["output"], before[2]["text_chars"]), (500, 150))
+
     def test_one_of_two_main_logs_goes(self):  # K4
         """What the older log said about the requests stays, for those that were recorded and for later ones."""
         path, new = self.two_logs()
@@ -1003,6 +1086,52 @@ class Collect(Recorded):
                     self.assertRaisesRegex(cg_usage.Failure, "is a link"):
                 cg_usage.report_command(args)
             self.assertEqual(closed[:1], [True])
+
+    def test_nothing_is_written_behind_a_refused_folder(self):  # K3
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        upper, away = os.path.dirname(self.folder()), os.path.join(self.home, "away")
+        shutil.rmtree(upper)
+        os.mkdir(away)
+        os.symlink(away, upper)
+        for args in (("collect",), ("collect", "--due"), ()):
+            self.assertIn("won't use the record: ", self.usage(*args, code=1))
+        self.assertEqual(os.listdir(away), [])
+        os.unlink(upper)
+        os.chmod(self.state, 0o777)
+        self.assertIn("every user can replace folders in", self.usage("collect", code=1))
+        self.assertEqual(os.listdir(self.state), [])
+        os.chmod(self.state, 0o1777)
+        self.usage("collect")
+
+    def test_due_looks_at_the_folders_first(self):  # K7
+        self.write(Log().user().request("m1", inp=1))
+        self.usage("collect")
+        folder = self.folder()
+        os.chmod(folder, 0o755)
+        self.usage("collect", "--due")
+        self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o755)  # nothing is due, so nothing changes
+        os.chmod(folder, 0o777)  # others could have written that nothing is due
+        self.usage("collect", "--due")
+        self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+        os.rename(folder, folder + ".away")
+        os.symlink(folder + ".away", folder)
+        self.assertIn("is a link", self.usage("collect", "--due", code=1))
+
+    def test_files_that_are_not_the_programs(self):  # K3, U6
+        self.write(Log().add(type="custom-title", customTitle="one").user().request("m1", inp=1))
+        self.usage("collect")
+        path = os.path.join(self.folder(), SID + ".jsonl.gz")
+        for session in ("other", "\x1b[31m", "../x"):
+            head, line = self.lines()
+            head["session"] = session
+            with open(os.path.join(self.folder(), "copy.jsonl.gz"), "wb") as f:
+                f.write(gzip.compress((json.dumps(head) + "\n" + json.dumps(line) + "\n").encode()))
+            shown = self.report()
+            self.assertEqual((shown["requests"], shown["unread_record_files"]), (1, ["copy.jsonl.gz"]))
+        cg_usage.read_record(path)
+        with unittest.mock.patch.object(os, "geteuid", lambda: os.getuid() + 1), self.assertRaises(cg_usage.Unreadable):
+            cg_usage.read_record(path)
 
     def test_a_recorded_request_stays_without_the_main_log(self):  # K4
         path = self.write(Log().user().set_context("m1", "alpha"))

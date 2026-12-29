@@ -89,7 +89,9 @@ the logs are gone, and shows where the tokens went.
   up to date, each written atomically. A request in a readable log of its own session is worked out again and replaces its
   line, so a `set-context` or a last line that came later counts. One that is in no such log any more keeps its line. When
   the session's main log is gone, its first line and all its recorded requests stay as they are, and only new requests are
-  added, with the project and area of the recorded request nearest in time. Running it again changes nothing. Two runs at
+  added, with the project and area of the recorded request nearest in time. When one of several
+  main logs is gone or was replaced by a shorter one, the recorded requests keep their project, pause, turn and wake, also
+  those that are still in a log; a `set-context` that came later still gives a project to one that had none. Running it again changes nothing. Two runs at
   once: the second ends without doing anything. Nothing deletes records; the README says how.
 - **K5** A session is the workspace's when it started in or below the main checkout, one of its worktrees, or a folder with
   cg's name for this workspace's worktrees (`<prefix>--<slug>`, `worktree.prefix` included), since they are removed later.
@@ -112,7 +114,8 @@ the logs are gone, and shows where the tokens went.
   only in the row that holds it.
 - **U3** Below the table: the four figures of S3 as shares of the whole, without thresholds, and the cost without a project.
 - **U4** When the record can't be written (in a sandbox, for example) or while another collection runs, it shows what is
-  stored and says so.
+  stored and says so. A record folder that is a link, belongs to another user, or can't be checked or closed to others is
+  refused: `cg usage` ends with an error and shows nothing from it. One that others can only read is still shown.
 - **U5** `--json` prints the same rows with their tokens by kind.
 - **U6** Control and invisible characters in names print as `?`.
 
