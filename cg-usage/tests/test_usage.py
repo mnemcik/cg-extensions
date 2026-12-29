@@ -892,6 +892,24 @@ class Collect(Recorded):
             self.assertEqual({(line["turn"], line["turn_requests"], line.get("wake")) for line in self.lines()[1:]}, {(0, 9, True)})
         self.assertEqual(self.report()["short_wakes"]["count"], 0)
 
+    def test_a_wake_whose_message_went_with_the_older_log(self):  # K4
+        path, new = self.two_logs(Log().user().request("m1", inp=1).user("<task-notification>x"))
+        new.lines = [line for line in new.lines if json.loads(line)["type"] != "user"]  # it starts with the answer
+        self.write(new)
+        self.usage("collect")
+        os.unlink(path)
+        self.usage("collect")
+        self.assertEqual([line.get("wake", False) for line in self.lines()[1:]], [False, True])
+        self.assertEqual(self.report()["short_wakes"]["count"], 1)
+        # A line that was edited by hand and lacks an optional number.
+        head, first, last = self.lines()
+        del first["turn_requests"]
+        with open(os.path.join(self.folder(), SID + ".jsonl.gz"), "wb") as f:
+            f.write(gzip.compress("".join(json.dumps(line) + "\n" for line in (head, first, last)).encode()))
+        self.write(new.request("m4", inp=1))
+        self.usage("collect")
+        self.assertEqual([line["turn_requests"] for line in self.lines()[1:]], [1, 2, 2])
+
     def test_a_set_context_after_one_of_two_logs_went(self):  # K4, R7
         """It counts for recorded requests that had no project; one recorded before it counts for new requests up to it."""
         for old, expected in ((Log().user().request("m1", inp=1), ["beta"] * 4), (None, ["alpha", "alpha", "alpha", "beta"])):
@@ -948,15 +966,18 @@ class Collect(Recorded):
         for args in (("collect",), ()):
             self.assertIn("won't use the record: ", self.usage(*args, code=1))  # and shows nothing from there
         with unittest.mock.patch.dict(os.environ, CG_EXTENSION_WORKSPACE=self.ws, XDG_STATE_HOME=self.state, CLAUDE_CONFIG_DIR=self.config):
-            workspace, args = cg_usage.Workspace(), unittest.mock.Mock(since=None, until=None)
-            # A folder that can't be closed doesn't keep the one below it from being checked.
-            os.chmod(folders[0], 0o755)
-            with unittest.mock.patch.object(os, "fchmod", side_effect=PermissionError(1, "refused")), self.assertRaisesRegex(cg_usage.Failure, "is a link"):
-                cg_usage.report_command(args)
+            args = unittest.mock.Mock(since=None, until=None)
+            os.chmod(folders[0], 0o777)
             for name, change, message in (("geteuid", {"return_value": os.getuid() + 1}, "another user"),
-                                          ("open", {"side_effect": PermissionError(13, "Permission denied")}, "can't be checked")):
+                                          ("fchmod", {"side_effect": PermissionError(1, "refused")}, "can't be checked and closed"),
+                                          ("open", {"side_effect": PermissionError(13, "Permission denied")}, "can't be checked and closed")):
                 with unittest.mock.patch.object(os, name, **change), self.assertRaisesRegex(cg_usage.Failure, message):
                     cg_usage.report_command(args)
+            closed = []  # the upper folder is closed before the one below it is looked at
+            with unittest.mock.patch.object(os, "fchmod", lambda fd, mode: closed.append(os.path.samestat(os.fstat(fd), os.stat(folders[0])))), \
+                    self.assertRaisesRegex(cg_usage.Failure, "is a link"):
+                cg_usage.report_command(args)
+            self.assertEqual(closed[:1], [True])
 
     def test_a_recorded_request_stays_without_the_main_log(self):  # K4
         path = self.write(Log().user().set_context("m1", "alpha"))

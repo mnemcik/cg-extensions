@@ -1248,30 +1248,29 @@ def make_folders(path):
                 raise
 
 
-def check_folders(workspace, close=False):
-    """Refuses a record whose folder, or the one above it, is a link, another user's, or can't be checked (K3).
+def check_folders(workspace):
+    """Closes the record's folder, and the one above it, to other users; refuses a link, another user's, and what can't be checked or closed (K3).
 
-    Nothing is written there then, and nothing from there is shown. close: takes other users' rights away, once both are checked.
+    Nothing is written to a refused record, and nothing from it is shown. The upper folder comes first: once it is closed,
+    nobody else can swap the one below it.
     """
-    opened = []
-    try:
-        for folder in (os.path.dirname(workspace.record), workspace.record):
+    for folder in (os.path.dirname(workspace.record), workspace.record):
+        try:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                break
-            except OSError as error:
-                reason = "is a link or no folder" if error.errno in (errno.ELOOP, errno.ENOTDIR) else "can't be checked: " + error.strerror
-                raise Failure("won't use the record: {} {}".format(clean(folder), reason)) from None
-            opened.append(fd)
-            if os.fstat(fd).st_uid != os.geteuid():
-                raise Failure("won't use the record: {} belongs to another user".format(clean(folder)))
-        for fd in opened if close else ():
-            if os.fstat(fd).st_mode & 0o077:
-                os.fchmod(fd, 0o700)
-    finally:
-        for fd in opened:
-            os.close(fd)
+                info = os.fstat(fd)
+                if info.st_uid != os.geteuid():
+                    raise Failure("won't use the record: {} belongs to another user".format(clean(folder)))
+                if info.st_mode & 0o077:
+                    os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            reason = "is a link or no folder" if error.errno in (errno.ELOOP, errno.ENOTDIR) else \
+                "can't be checked and closed to other users: {}".format(error.strerror)
+            raise Failure("won't use the record: {} {}".format(clean(folder), reason)) from None
 
 
 def record_files(workspace, ending):
@@ -1456,7 +1455,7 @@ class Changed:
                     whole.setdefault(line["turn"], []).append(line)
             for turn in whole.values():
                 wake = any(line.get("wake") for line in turn)
-                count = max(len(turn), *(line["turn_requests"] for line in turn))
+                count = max(len(turn), *(line.get("turn_requests") or 0 for line in turn))
                 for line in turn:
                     line.update(turn_requests=count, **({"wake": True} if wake else {}))
         return new_head, sorted(lines.values(), key=lambda line: (line["time"], line["id"]))
@@ -1465,7 +1464,7 @@ class Changed:
     def _complete(line, old, before):
         """Gives a request what a log that is gone said about it: from its recorded line, or from the one before it."""
         if old:
-            keys = ("gap", "first", "after_compaction") + (("project", "area") if "project" in old else ())
+            keys = ("gap", "first", "after_compaction", "wake") + (("project", "area") if "project" in old else ())
             for key in keys:
                 line.pop(key, None)
             line.update((key, old[key]) for key in keys if key in old)
@@ -1483,7 +1482,7 @@ def collect(workspace, only_due=False):
         return None
     try:
         make_folders(workspace.record)
-        check_folders(workspace, close=True)
+        check_folders(workspace)
         lock = os.open(os.path.join(workspace.record, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             try:
