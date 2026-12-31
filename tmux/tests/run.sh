@@ -279,14 +279,17 @@ A
   # A link (OSC 8) printed in a pane reaches an attached terminal that tmux doesn't
   # recognise (a pty from script(1), which answers no query): what tmux sends there
   # is recorded. tmux before 3.4 can't pass links on, and must still show the text.
+  # tmux may send the text in pieces, down to single characters, each with its own
+  # link, cursor and colour sequences. So the record is read as a terminal reads it.
   sock5="cg-tmux-test5-$$"
   cat > "$T/print-link" <<'A'
 #!/bin/sh
-printf '\033]8;;https://example.com/cg-link\033\\link text\033]8;;\033\\\n'
+printf '\033]8;;https://example.com/cg-link\033\\linktext\033]8;;\033\\\n'
 sleep 1
 tmux detach-client
 A
   tmux -L "$sock5" -f "$CONF" new-session -d -s t 'sleep 60'
+  tmux -L "$sock5" set -g status off # tmux can draw it between two pieces of the text
   printf '#!/bin/sh\nexec env -u TMUX TERM=xterm-256color tmux -L "%s" attach -t "=t" \\; new-window "%s"\n' "$sock5" "$T/print-link" > "$T/attach-link"
   chmod +x "$T/print-link" "$T/attach-link"
   if script --version 2>/dev/null | grep -q util-linux; then
@@ -294,9 +297,35 @@ A
   else # BSD / macOS
     script -q "$T/link.out" "$T/attach-link" </dev/null >/dev/null 2>&1
   fi
-  grep -aq 'link text' "$T/link.out" && ok || bad "real tmux: the link's text doesn't reach the attached terminal"
-  if [ "$(tmux -L "$sock5" display -p -t t '#{e|>=|f|0:#{s/[^0-9.]//:version},3.4}' 2>/dev/null)" = 1 ]; then
-    grep -aq ']8;[^;]*;https://example.com/cg-link' "$T/link.out" && ok || bad "real tmux: the link doesn't reach the attached terminal, only its text"
+  # shown <record> [url]: the text without its escape sequences; with a url, only
+  # what is shown while a link to it is open
+  shown() {
+    LC_ALL=C awk -v url="${2-}" '
+      BEGIN { RS = "\033" } # so a record is what follows an ESC, up to the next one
+      {
+        kind = NR == 1 ? "" : substr($0, 1, 1); text = $0
+        if (kind == "]" && substr($0, 2, 2) == "8;") { # a link starts, or ends (no url)
+          link = substr($0, 4); link = substr(link, index(link, ";") + 1); next
+        } else if (kind == "]") { # a title or a query, ended by BEL or by ESC and a backslash
+          i = index($0, "\007"); text = i ? substr($0, i + 1) : ""
+        } else if (kind == "[") sub(/^.[^A-Za-z@~]*./, "", text) # cursor, colour, clearing
+        else if (kind == "(" || kind == ")") text = substr($0, 3) # character set
+        else if (NR > 1) text = substr($0, 2)
+        if (url == "" || link == url) { gsub(/[[:cntrl:]]/, "", text); out = out text }
+      }
+      END { print out }' "$1"
+  }
+  case "$(shown "$T/link.out")" in
+    *linktext*) ok ;; *) bad "real tmux: the link's text doesn't reach the attached terminal" ;;
+  esac
+  # "<version's digits>|<1 from 3.4 on>"; a version without digits (master) counts as new
+  case "$(tmux -L "$sock5" display -p -t t '#{s/[^0-9.]//:version}|#{e|>=|f|0:#{s/[^0-9.]//:version},3.4}' 2>/dev/null)" in
+    [0-9]*'|0') links= ;; *) links=1 ;;
+  esac
+  if [ -n "$links" ]; then
+    case "$(shown "$T/link.out" https://example.com/cg-link)" in
+      *linktext*) ok ;; *) bad "real tmux: the text reaches the attached terminal without its link" ;;
+    esac
   fi
   tmux -L "$sock5" kill-server 2>/dev/null
 fi
