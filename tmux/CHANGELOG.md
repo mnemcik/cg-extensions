@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- **Fixed:** links in the agent's output (OSC 8 hyperlinks, such as a pull request number that links to its page) reach the terminal on tmux 3.4 and later. Before, tmux dropped the link and kept only its text, except in the terminals it recognises by itself (iTerm2, for example). On tmux 3.2 and 3.3, which can't pass links on, nothing changes.
+- **Upgrade:** a tmux server that is already running needs two steps, and neither ends its sessions. Run `tmux -L cg source-file <extension dir>/tmux.conf`. Then detach each attached terminal (`Ctrl+B`, then `d`) and attach it again (`tmux -L cg attach -t <name>`): tmux sets what a terminal can do when it attaches.
+
 ## 0.4.0
 
 - **Added:** when `CLAUDE_CONFIG_DIR` is set, the new tmux session gets it, like `CG_WORKSPACE` (`new-session -e`; on tmux before 3.2, `env CLAUDE_CONFIG_DIR=… <agent>`), and it stays out of the tmux server's own environment. `CLAUDE_CONFIG_DIR=<dir> cg` now starts the agent with that config folder on a server that is already running too, and, on tmux 3.2+, windows opened later in its session (`tmux new-window`) get it, also after reattaching from a terminal without it (before 3.2 it reaches only the agent: later windows get the server's value). Before, every session on a running server got the value of the terminal that started the server.

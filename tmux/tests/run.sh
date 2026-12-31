@@ -262,7 +262,8 @@ A
   done
   [ "$(printf '%s\n' "$ue" | grep -vx 'WARP_[A-Z_]*')" = "$ue0" ] && ok || bad "source-file: tmux's own update-environment entries changed: $ue"
   [ "$(printf '%s\n' "$tf" | grep -cx '\*:RGB')" = 1 ] && ok || bad "source-file twice: terminal-features has *:RGB $(printf '%s\n' "$tf" | grep -cx '\*:RGB') times, want 1"
-  [ "$(printf '%s\n' "$tf" | grep -vx '\*:RGB')" = "$tf0" ] && ok || bad "source-file: tmux's own terminal-features entries changed: $tf"
+  [ "$(printf '%s\n' "$tf" | grep -cx '\*:hyperlinks')" = 1 ] && ok || bad "source-file twice: terminal-features has *:hyperlinks $(printf '%s\n' "$tf" | grep -cx '\*:hyperlinks') times, want 1"
+  [ "$(printf '%s\n' "$tf" | grep -vx -e '\*:RGB' -e '\*:hyperlinks')" = "$tf0" ] && ok || bad "source-file: tmux's own terminal-features entries changed: $tf"
   # a session created after that takes the Warp variables from its client
   rm -f "$T/seat.c"
   env -u TMUX WARP_FOCUS_URL=tab4 CG_TMUX_SOCKET="$sock4" CG_TMUX_ASSUME_TTY=1 CG_TMUX_BIN="$T/tmux-detached" "$LAUNCH" launch -- "$T/agent-seat" c >/dev/null 2>&1
@@ -274,6 +275,30 @@ A
     bad "real tmux, after source-file: session of agent c not found"
   fi
   tmux -L "$sock4" kill-server 2>/dev/null
+
+  # A link (OSC 8) printed in a pane reaches an attached terminal that tmux doesn't
+  # recognise (a pty from script(1), which answers no query): what tmux sends there
+  # is recorded. tmux before 3.4 can't pass links on, and must still show the text.
+  sock5="cg-tmux-test5-$$"
+  cat > "$T/print-link" <<'A'
+#!/bin/sh
+printf '\033]8;;https://example.com/cg-link\033\\link text\033]8;;\033\\\n'
+sleep 1
+tmux detach-client
+A
+  tmux -L "$sock5" -f "$CONF" new-session -d -s t 'sleep 60'
+  printf '#!/bin/sh\nexec env -u TMUX TERM=xterm-256color tmux -L "%s" attach -t "=t" \\; new-window "%s"\n' "$sock5" "$T/print-link" > "$T/attach-link"
+  chmod +x "$T/print-link" "$T/attach-link"
+  if script --version 2>/dev/null | grep -q util-linux; then
+    script -qec "$T/attach-link" "$T/link.out" </dev/null >/dev/null 2>&1
+  else # BSD / macOS
+    script -q "$T/link.out" "$T/attach-link" </dev/null >/dev/null 2>&1
+  fi
+  grep -aq 'link text' "$T/link.out" && ok || bad "real tmux: the link's text doesn't reach the attached terminal"
+  if [ "$(tmux -L "$sock5" display -p -t t '#{e|>=|f|0:#{s/[^0-9.]//:version},3.4}' 2>/dev/null)" = 1 ]; then
+    grep -aq ']8;[^;]*;https://example.com/cg-link' "$T/link.out" && ok || bad "real tmux: the link doesn't reach the attached terminal, only its text"
+  fi
+  tmux -L "$sock5" kill-server 2>/dev/null
 fi
 
 printf '%d passed, %d failed\n' "$pass" "$fail"
